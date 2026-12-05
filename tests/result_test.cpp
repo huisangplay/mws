@@ -116,6 +116,18 @@ static void setup_routes(Server& srv) {
         return Err::not_found("X", "不该被写到响应里");
     });
 
+    // ---- 回归：handler 写了响应之后又抛异常 ----
+    //
+    //    框架默认会写 500 错误响应 ——
+    //    但响应已经发出去了，再写就是 double end（uWS 会崩）。
+    //
+    //    注意：这里**不注册** on_error，因为 on_error 是用户的责任，
+    //    用户自己写的错误处理也要自己判断「响应是否已发」。
+    srv.get("/throw_after_write", [](const Req&, Res& res) {
+        res.text("partial");
+        throw std::runtime_error("boom after write");
+    });
+
     // ---- 带 body 的 Result handler ----
     srv.post("/echo", [](const Req&, Res&, std::string body) -> Result<User> {
         if (body.empty()) {
@@ -270,6 +282,24 @@ static void run_tests(Client& cli) {
             CHECK(r2->body.find("\"ok\":false") == std::string::npos &&
                       r2->body.find("\"ok\": false") == std::string::npos,
                   "double_write_err 没有被写上错误 envelope");
+        }
+    }
+
+    SECTION("回归：写了响应之后抛异常，不能再写 500");
+    {
+        // handler 写了 "partial" 之后抛异常。
+        // 框架默认会写 500 —— 但响应已经发出去了，
+        // 再写就是 double end（uWS 会崩，连接直接断）。
+        //
+        // 期望：客户端能拿到完整的 "partial" 响应，连接不崩。
+        auto r = cli.get("/throw_after_write");
+        CHECK(r.has_value(), "throw_after_write 请求成功（没崩）");
+        if (r) {
+            CHECK(r->status == 200, "throw_after_write 状态码 200（不是 500）");
+            CHECK(r->body.find("partial") != std::string::npos,
+                  "throw_after_write body 是 handler 写的内容");
+            CHECK(r->body.find("boom after write") == std::string::npos,
+                  "throw_after_write 没有被写上 500 错误");
         }
     }
 

@@ -7584,6 +7584,17 @@ private:
     }
 
     void handle_exception(const Req& r, Res& rs, std::exception_ptr eptr) {
+        // ⚠️ 响应已经写出去了就不要再写错误响应 ——
+        //    否则 uWS 会在「已发出的响应上再 end()」，直接崩。
+        //
+        //    典型场景：handler 写了响应之后又抛异常
+        //      res.text("partial");
+        //      throw std::runtime_error("boom");
+        //
+        //    这种情况下 500 写不进去（连接已经结束了），
+        //    能做的只是记日志。
+        const bool already_sent = rs.responded();
+
         if (error_handler_) {
             try {
                 error_handler_(r, rs, eptr);
@@ -7592,6 +7603,8 @@ private:
                 // error_handler 自己抛了，落到下面
             }
         }
+        if (already_sent) return;
+
         try {
             std::rethrow_exception(eptr);
         } catch (const std::exception& e) {
