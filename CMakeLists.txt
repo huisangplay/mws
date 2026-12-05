@@ -1,9 +1,23 @@
-cmake_minimum_required(VERSION 3.20)
+﻿cmake_minimum_required(VERSION 3.20)
 project(cpp_web_demo LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# ---------------------------------------------------------------------------
+# CTest 集成
+#
+#   ctest --test-dir build --output-on-failure
+#
+# 每个测试二进制都会自动注册（见 mws_add_test 里的 _mws_register_test），
+# 「手动服务器」类的测试会自动跳过。
+#
+# ⚠️ enable_testing() 必须在 add_test() **之前**调用，
+#    所以放在这里（add_test 在文件后面）。
+# ---------------------------------------------------------------------------
+include(CTest)
+enable_testing()
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
@@ -300,12 +314,109 @@ endif()
 # ---------------------------------------------------------------------------
 # 可执行程序
 #
-# 用一个辅助函数代替 24 段一模一样的 add_executable + target_link_libraries：
-#   mws_add_exe(<名字> <源文件> [说明])
+# 分两类：
+#   mws_add_exe(<名字> <源文件>)   —— 演示 / 工具程序，**不注册**到 ctest
+#   mws_add_test(<名字> <源文件>)  —— 测试程序，**自动注册**到 ctest
+#
+# 为什么要分开？
+#   演示程序（mws_demo / demo / min_srv）启动后会一直挂着，
+#   注册进 ctest 会让 ctest 干等到超时。
+#   测试程序则要注册 —— 否则 CI 里没法一条命令跑完全部测试。
+#
+# ⚠️ 老的 mws_add_exe 现在**不会**注册测试了（语义变了）。
+#    历史上所有测试都用 mws_add_exe 建，为了不漏，
+#    这里保持 mws_add_exe = 不注册，测试统一改成 mws_add_test。
 # ---------------------------------------------------------------------------
 function(mws_add_exe name source)
   add_executable(${name} ${source})
   target_link_libraries(${name} PRIVATE mws)
+endfunction()
+
+function(mws_add_test name source)
+  add_executable(${name} ${source})
+  target_link_libraries(${name} PRIVATE mws)
+  _mws_register_test(${name} ${source})
+endfunction()
+
+# ---------------------------------------------------------------------------
+# mws_add_bench(<名字> <源文件>)
+#
+#   压测 / 基准程序 —— **不注册**到 ctest，另有一个 `bench` target 跑它们。
+#
+#   ctest --test-dir build                      # 只跑单元测试（快）
+#   cmake --build build --target bench          # 只跑压测
+#
+# 为什么压测不进 ctest？
+#   load_test 一次打 20000 个请求，要跑几十秒，而且结果受机器负载影响 ——
+#   放在默认测试集里会拖慢每次 CI，压测结果也不该当「门禁」。
+#   它有独立价值（能发现并发问题），所以保留、只是不进 ctest。
+#
+# ⚠️ 为什么不用 ctest 的标签机制（-L / -LE）？
+#   ctest 4.x 移除了对 CTestCustom.cmake 的支持，没法设「默认排除某标签」。
+#   而 ctest 的 -LE 是命令行参数 —— 想默认排除，就得每次都记得加参数，
+#   很容易忘。与其依赖「记得加参数」，不如**根本不注册**。
+#   要跑压测就用 `cmake --build build --target bench`，更直白。
+# ---------------------------------------------------------------------------
+function(mws_add_bench name source)
+  add_executable(${name} ${source})
+  target_link_libraries(${name} PRIVATE mws)
+  # 记下来，最后生成 bench target
+  set_property(GLOBAL APPEND PROPERTY MWS_BENCH_TARGETS ${name})
+endfunction()
+
+# ---------------------------------------------------------------------------
+# _mws_register_test(<target> <source>)
+#
+#   把测试注册到 ctest，并**自动识别**「手动服务器」—— 那类测试
+#   启动服务器后会一直挂着（没有 std::thread），跑 ctest 会永远超时。
+#
+# 判定规则（和 run_tests.ps1 一致）：
+#   源码里有 `run("127.0.0.1", ...)` / `run("0.0.0.0", ...)` / `run("localhost...")`
+#   **且**没有 `std::thread`
+#   -> 判定为手动服务器，跳过注册（但仍然会编译出来，供手工运行）
+#
+# 为什么要自动判定而不是手工维护名单？
+#   手工名单必然会漏 —— 加了新测试却忘了加进名单，
+#   ctest 就会挂在那儿等超时（90 秒）。
+#   自动判定保证「新增测试不用改 CMakeLists」。
+#
+# 超时设 90 秒：正常测试都在 1~5 秒内跑完，
+#   90 秒足够慢机器（CI 冷启动）跑完，又不会让卡死的测试挂到天荒地老。
+# ---------------------------------------------------------------------------
+function(_mws_register_test target source)
+  if(NOT EXISTS "${source}")
+    return()
+  endif()
+
+  file(READ "${source}" _src)
+
+  # 判定「会不会一直挂着」
+  #
+  # ⚠️ CMake 字符串里的引号必须写成 \" —— 但在正则里 \" 又会被当成
+  #    「引号字符」而不是「字面量引号」，正则引擎看到未闭合的组会报错：
+  #      RegularExpression::compile(): Error in compile.
+  #
+  #    所以这里用变量拼：把引号单独存起来，再放进正则。
+  set(_q "\"")
+  string(REGEX MATCH
+    "run[ \t]*\\([ \t]*${_q}(127\\.0\\.0\\.1|0\\.0\\.0\\.0|localhost)"
+    _has_run "${_src}")
+  string(REGEX MATCH "std::thread" _has_thread "${_src}")
+
+  if(_has_run AND NOT _has_thread)
+    message(STATUS "ctest: 跳过 ${target}（手动服务器 / 基准测试，会一直挂着）")
+    return()
+  endif()
+
+  add_test(NAME ${target} COMMAND ${target})
+  set_tests_properties(${target} PROPERTIES
+    TIMEOUT 90
+    # 失败时把测试自己的输出打出来（默认 ctest 只在失败时打印）
+    #
+    # ⚠️ CMake 的正则**不支持** \f 之类的转义，
+    #    方括号要写成 \\[ 和 \\]（反斜杠 + 字符）。
+    FAIL_REGULAR_EXPRESSION "\\[FAIL\\]"
+  )
 endfunction()
 
 # ---- 演示程序（examples/）----
@@ -318,111 +429,112 @@ mws_add_exe(bench_test examples/bench_test.cpp)
 
 # ---- 测试程序（tests/）----
 # 全面自检
-mws_add_exe(audit_test tests/audit_test.cpp)
+mws_add_test(audit_test tests/audit_test.cpp)
 # 新增功能测试
-mws_add_exe(feature_test tests/feature_test.cpp)
+mws_add_test(feature_test tests/feature_test.cpp)
 # 服务器端增强功能测试（拦截器 / 自定义方法 / Expect / 线程池 / 多绑定）
-mws_add_exe(feature2_test tests/feature2_test.cpp)
+mws_add_test(feature2_test tests/feature2_test.cpp)
 # M5 功能测试
-mws_add_exe(m5_test tests/m5_test.cpp)
+mws_add_test(m5_test tests/m5_test.cpp)
 # 优雅退出测试
-mws_add_exe(shutdown_test tests/shutdown_test.cpp)
+mws_add_test(shutdown_test tests/shutdown_test.cpp)
 # 限流专项测试
-mws_add_exe(ratelimit_test tests/ratelimit_test.cpp)
+mws_add_test(ratelimit_test tests/ratelimit_test.cpp)
 # 访问日志接入 logger.hpp 的验证（mws_logging.hpp 可选胶水）
-mws_add_exe(logging_test tests/logging_test.cpp)
+mws_add_test(logging_test tests/logging_test.cpp)
 # HTTP 客户端测试
-mws_add_exe(client_test tests/client_test.cpp)
+mws_add_test(client_test tests/client_test.cpp)
 # 客户端增强测试（重试 / Retry-After / Cookie jar）
-mws_add_exe(client_enhanced_test tests/client_enhanced_test.cpp)
+mws_add_test(client_enhanced_test tests/client_enhanced_test.cpp)
 # 客户端流式响应测试（chunked / Content-Length / SSE / 中止）
-mws_add_exe(stream_client_test tests/stream_client_test.cpp)
+mws_add_test(stream_client_test tests/stream_client_test.cpp)
 # 流式响应测试（SSE / Content Provider / Range / 目录列表）
-mws_add_exe(stream_test tests/stream_test.cpp)
+mws_add_test(stream_test tests/stream_test.cpp)
 # WebSocket 测试
-mws_add_exe(ws_test tests/ws_test.cpp)
+mws_add_test(ws_test tests/ws_test.cpp)
 # WebSocket 客户端测试
-mws_add_exe(ws_client_test tests/ws_client_test.cpp)
+mws_add_test(ws_client_test tests/ws_client_test.cpp)
 # WS 子协议协商 + permessage-deflate 测试
-mws_add_exe(ws_proto_test tests/ws_proto_test.cpp)
+mws_add_test(ws_proto_test tests/ws_proto_test.cpp)
 # SSE Hub 测试（多订阅者广播 / Last-Event-ID 断线重连）
-mws_add_exe(sse_hub_test tests/sse_hub_test.cpp)
+mws_add_test(sse_hub_test tests/sse_hub_test.cpp)
 # SSE 生命周期回归测试（write_mtx_ 悬垂 / socket 指针悬垂 / 断开回调泄漏）
-mws_add_exe(sse_lifecycle_test tests/sse_lifecycle_test.cpp)
+mws_add_test(sse_lifecycle_test tests/sse_lifecycle_test.cpp)
 # Res 断开回调回归测试（onAborted 单槽覆盖导致 on_abort 永不触发）
-mws_add_exe(res_abort_test tests/res_abort_test.cpp)
+mws_add_test(res_abort_test tests/res_abort_test.cpp)
 # 压缩测试（gzip / deflate / br / zstd）
-mws_add_exe(compress_test tests/compress_test.cpp)
+mws_add_test(compress_test tests/compress_test.cpp)
 # 请求元数据快照回归测试（POST/PUT 的 method/path 曾经是空的）
-mws_add_exe(snapshot_test tests/snapshot_test.cpp)
+mws_add_test(snapshot_test tests/snapshot_test.cpp)
 # 连接池 / Keep-Alive 复用测试
-mws_add_exe(pool_test tests/pool_test.cpp)
+mws_add_test(pool_test tests/pool_test.cpp)
 # 代理测试（HTTP CONNECT 隧道）
-mws_add_exe(proxy_test tests/proxy_test.cpp)
+mws_add_test(proxy_test tests/proxy_test.cpp)
 # 请求校验 DSL 测试
-mws_add_exe(validate_test tests/validate_test.cpp)
+mws_add_test(validate_test tests/validate_test.cpp)
 # 服务端 multipart 解析 + 流式请求体测试
-mws_add_exe(multipart_test tests/multipart_test.cpp)
+mws_add_test(multipart_test tests/multipart_test.cpp)
 # multipart 解析器单元测试（畸形边界死循环 / LF-only 分隔符回归）
-mws_add_exe(multipart_parser_test tests/multipart_parser_test.cpp)
+mws_add_test(multipart_parser_test tests/multipart_parser_test.cpp)
 # 退出信号测试（shutdown 回调只跑一次 / 不并发执行）
-mws_add_exe(signal_test tests/signal_test.cpp)
+mws_add_test(signal_test tests/signal_test.cpp)
 # 后置切面（After）+ Res 链式/快捷方式测试
-mws_add_exe(aspect_test tests/aspect_test.cpp)
+mws_add_test(aspect_test tests/aspect_test.cpp)
 # 路由约束 + 路由元数据测试
-mws_add_exe(router_test tests/router_test.cpp)
+mws_add_test(router_test tests/router_test.cpp)
 # 中间件链回归测试（全局中间件在慢路径下不能被跳过 + 执行顺序）
-mws_add_exe(middleware_chain_test tests/middleware_chain_test.cpp)
+mws_add_test(middleware_chain_test tests/middleware_chain_test.cpp)
 # Next 的构造 / 拷贝 / 移动路径回归测试（ctx_ 悬垂 + 空指针解引用）
-mws_add_exe(next_test tests/next_test.cpp)
+mws_add_test(next_test tests/next_test.cpp)
 # 延迟响应模式回归测试（Around 切面在 next() 之后改 header 必须生效）
-mws_add_exe(deferred_test tests/deferred_test.cpp)
+mws_add_test(deferred_test tests/deferred_test.cpp)
 # 静态文件挂载优先级回归测试（通配路由不能顶掉兜底路由）
-mws_add_exe(static_files_test tests/static_files_test.cpp)
+mws_add_test(static_files_test tests/static_files_test.cpp)
 # HTTP 协议工具测试（Content-Type / Range / ETag / 数值解析）
-mws_add_exe(http_test tests/http_test.cpp)
+mws_add_test(http_test tests/http_test.cpp)
 # 带类型取值测试（query_int / header_int / param_int ...）
-mws_add_exe(typed_test tests/typed_test.cpp)
+mws_add_test(typed_test tests/typed_test.cpp)
 # 统一响应格式 + Result<T> 测试（envelope / Result / 校验 details）
-mws_add_exe(result_test tests/result_test.cpp)
+mws_add_test(result_test tests/result_test.cpp)
 # CORS 中间件测试
-mws_add_exe(cors_test tests/cors_test.cpp)
+mws_add_test(cors_test tests/cors_test.cpp)
 # 限流器 GC 测试（内存泄漏防护）
-mws_add_exe(ratelimit_gc_test tests/ratelimit_gc_test.cpp)
+mws_add_test(ratelimit_gc_test tests/ratelimit_gc_test.cpp)
 # 按 IP 限流中间件回归测试（429 是否真的生效）
-mws_add_exe(ratelimit_ip_test tests/ratelimit_ip_test.cpp)
+mws_add_test(ratelimit_ip_test tests/ratelimit_ip_test.cpp)
 # 客户端重定向 URL 解析测试
-mws_add_exe(redirect_test tests/redirect_test.cpp)
+mws_add_test(redirect_test tests/redirect_test.cpp)
 # HTTP 协议辅助函数测试（cookie 匹配 / URL 解析 / Range / Content-Type）
-mws_add_exe(http_proto_test tests/http_proto_test.cpp)
+mws_add_test(http_proto_test tests/http_proto_test.cpp)
 # WS 客户端协议健壮性测试
-mws_add_exe(ws_robust_test tests/ws_robust_test.cpp)
+mws_add_test(ws_robust_test tests/ws_robust_test.cpp)
 # 内容解码（Content-Encoding）测试
-mws_add_exe(decompress_test tests/decompress_test.cpp)
+mws_add_test(decompress_test tests/decompress_test.cpp)
 # JSON 解析健壮性测试（深度保护 / 畸形输入 / 往返）
-mws_add_exe(json_robust_test tests/json_robust_test.cpp)
+mws_add_test(json_robust_test tests/json_robust_test.cpp)
 # JSON DOM 写侧测试（operator[] / set / push_back / dump / value）
-mws_add_exe(json_dom_test tests/json_dom_test.cpp)
+mws_add_test(json_dom_test tests/json_dom_test.cpp)
 # JSON nlohmann 兼容性测试（迁移现有项目时用得上哪些 API）
-mws_add_exe(json_compat_test tests/json_compat_test.cpp)
+mws_add_test(json_compat_test tests/json_compat_test.cpp)
 # C++26 原生反射序列化测试（反射不可用时自动跳过）
-mws_add_exe(json_reflect_test tests/json_reflect_test.cpp)
+mws_add_test(json_reflect_test tests/json_reflect_test.cpp)
 # 优化回归测试：解压炸弹 / JSON 数值溢出 / 类型切换 / Accept-Encoding / 压缩上下文复用
-mws_add_exe(optimization_test tests/optimization_test.cpp)
+mws_add_test(optimization_test tests/optimization_test.cpp)
 # SDK 易用性 / Bug 修复回归测试
-mws_add_exe(sdk_fixes_test tests/sdk_fixes_test.cpp)
+mws_add_test(sdk_fixes_test tests/sdk_fixes_test.cpp)
 # 负载测试（多线程并发压测 —— 评估生产可用性）
 #   注意：这个会监听 18099 端口，跑的时候别和别的测试冲突
-mws_add_exe(load_test tests/load_test.cpp)
-# 最小服务端（压测/手工验证用）
+#   压测 —— 默认 ctest 会跳过（-LE benchmark），要跑用 -L benchmark
+mws_add_bench(load_test tests/load_test.cpp)
+# 最小服务端（压测/手工验证用）—— 启动后一直挂着，不注册到 ctest
 mws_add_exe(min_srv tests/min_srv.cpp)
-# SSE 压力测试（并发订阅 + 广播 + 断开）
-mws_add_exe(sse_load_test tests/sse_load_test.cpp)
+# SSE 压力测试（并发订阅 + 广播 + 断开）—— 压测，默认跳过
+mws_add_bench(sse_load_test tests/sse_load_test.cpp)
 # 临时：验证 Server::stop() 是否能终止 run()
 # 日期 / 时间工具测试（HTTP 日期 / ISO 8601 / 时长 / 闰年）
-mws_add_exe(time_test tests/time_test.cpp)
+mws_add_test(time_test tests/time_test.cpp)
 # 配置文件 / 环境变量解析测试（类型安全 / 错误收集 / .env / INI）
-mws_add_exe(config_test tests/config_test.cpp)
+mws_add_test(config_test tests/config_test.cpp)
 
 
 # 调试构建（-O0 + 符号，用于 gdb）
@@ -463,15 +575,43 @@ add_custom_target(release
 # ---- 不跑冒烟测试的版本（调试生成流程时用）----
 add_custom_target(release_fast
   COMMAND ${CMAKE_COMMAND}
-          -DMWS_SRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include/mws
-          -DMWS_VENDOR_INC=${VENDOR_INC}
-          -DMWS_VENDOR_LIB=${VENDOR_LIB}
-          -DMWS_HAS_BROTLI=${MWS_HAS_BROTLI}
-          -DMWS_HAS_ZSTD=${MWS_HAS_ZSTD}
-          -DMWS_HAS_FREFLECTION=${MWS_HAS_FREFLECTION}
-          -DMWS_SKIP_TEST=1
-          -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/release.cmake
+         -DMWS_SRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include/mws
+         -DMWS_VENDOR_INC=${VENDOR_INC}
+         -DMWS_VENDOR_LIB=${VENDOR_LIB}
+         -DMWS_HAS_BROTLI=${MWS_HAS_BROTLI}
+         -DMWS_HAS_ZSTD=${MWS_HAS_ZSTD}
+         -DMWS_HAS_FREFLECTION=${MWS_HAS_FREFLECTION}
+         -DMWS_SKIP_TEST=1
+         -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/release.cmake
   DEPENDS mws
   COMMENT "生成发布产物（跳过冒烟测试）"
   VERBATIM
 )
+
+# ===========================================================================
+# 压测 target —— 跑所有 mws_add_bench 注册的压测
+#
+#   cmake --build build --target bench
+#
+# ⚠️ 压测**不进 ctest**（理由见 mws_add_bench 的注释）。
+#    ctest 只跑单元测试，秒级完成，适合做 CI 门禁。
+# ===========================================================================
+get_property(_bench_targets GLOBAL PROPERTY MWS_BENCH_TARGETS)
+if(_bench_targets)
+  # 生成一个批处理脚本，顺序跑每个压测（压测之间要错开端口）
+  set(_bench_script "${CMAKE_BINARY_DIR}/run_bench.cmake")
+  file(WRITE "${_bench_script}"
+"# 由 CMakeLists.txt 自动生成 —— 顺序跑所有压测\n")
+  foreach(_bt IN LISTS _bench_targets)
+    file(APPEND "${_bench_script}"
+"message(STATUS \"=== ${_bt} ===\")\nexecute_process(COMMAND \"${CMAKE_BINARY_DIR}/${_bt}\" RESULT_VARIABLE _r)\nif(NOT _r EQUAL 0)\n  message(FATAL_ERROR \"${_bt} 失败（退出码 \${_r}）\")\nendif()\n")
+  endforeach()
+
+  add_custom_target(bench
+    COMMAND ${CMAKE_COMMAND} -P ${_bench_script}
+    DEPENDS ${_bench_targets}
+    COMMENT "跑压测（${_bench_targets}）"
+    VERBATIM
+  )
+  message(STATUS "bench target: ${_bench_targets}")
+endif()

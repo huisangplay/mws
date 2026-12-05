@@ -1577,6 +1577,17 @@ cmake --build build
 
 **依赖已全部本地化，默认离线构建，不需要联网。**
 
+### 构建目标
+
+| 目标 | 作用 |
+|---|---|
+| （默认） | 编译库 + 全部测试 + 演示程序 |
+| `bench` | 只跑压测（`load_test` / `sse_load_test`） |
+| `release` | 生成发布产物（单头文件 + 单静态库），并跑冒烟测试 |
+| `release_fast` | 同上，但跳过冒烟测试（调试生成流程时用） |
+
+测试怎么跑见 [十、测试](#十测试)。
+
 `vendor/` 里放着头文件 + 预编译静态库：
 
 | 目录 | 内容 |
@@ -1696,8 +1707,46 @@ auto resp = cli.get("/ping");
 
 ## 十、测试
 
+### 10.1 一键跑全部（推荐）
+
 ```bash
+cmake -S . -B build
 cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+**43 个单元测试**，约 80 秒跑完（Windows / MinGW GCC 16）。
+
+`ctest` 会自动处理三类程序，**不用手工维护名单**：
+
+| 类别 | 怎么处理 | 例子 |
+|---|---|---|
+| 单元测试 | 自动注册，跑 | `client_test` / `result_test` / … |
+| 手动服务器 | **自动跳过** | `audit_test` / `ws_test` / … |
+| 压测 | **不注册** | `load_test` / `sse_load_test` |
+
+> **手动服务器**的判定是**扫描源码**：有 `run("127.0.0.1", ...)` 调用
+> **且**没有 `std::thread`（= 会一直挂着），就跳过。
+> 新增测试不用改 CMakeLists。
+>
+> **压测**不进 ctest —— `load_test` 一次打 20000 个请求，要跑几十秒，
+> 而且结果受机器负载影响，不该当 CI 门禁。要跑用：
+>
+> ```bash
+> cmake --build build --target bench
+> ```
+
+### 10.2 Windows 批量跑（带摘要）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run_tests.ps1
+```
+
+输出每个测试的断言数汇总（比 ctest 详细）。
+
+### 10.3 手动跑单个测试
+
+```bash
 cd build
 ./client_test          # HTTP 客户端              28
 ./stream_test          # 服务端流式 / SSE / Range  41
@@ -1709,7 +1758,7 @@ cd build
 ./ws_proto_test        # WS 子协议 + 压缩         35
 ./aspect_test          # 后置切面                 38
 ./router_test          # 路由约束                 49
-./compress_test        # 压缩 + Vary 累加        88
+./compress_test        # 压缩 + Vary 累加        107
 ./feature2_test        # 拦截器 / 自定义方法       14
 ./snapshot_test        # 请求元数据快照            32
 ./multipart_test       # multipart 流式解析        36
@@ -1717,7 +1766,7 @@ cd build
 ./client_enhanced_test # 重试 / Cookie jar         26
 ./proxy_test           # HTTP CONNECT 代理         13
 ./sdk_fixes_test       # SDK 易用性 / Bug 修复     71
-./http_test            # HTTP 语义 / 字符串工具   98
+./http_test            # HTTP 语义 / 字符串工具  116
 ./http_proto_test      # 协议辅助函数（纯函数）    70
 ./typed_test           # 带类型取值               31
 ./cors_test            # CORS 中间件              36
@@ -1728,23 +1777,17 @@ cd build
 ./redirect_test        # 客户端重定向 URL 解析     21
 ./ws_robust_test       # WS 客户端协议健壮性      17
 ./signal_test          # 退出信号（只跑一次）      8
+./result_test          # 统一响应格式 / Result<T>  72
+./time_test            # 日期时间工具             108
+./config_test          # 配置解析                  78
 ```
 
-自动化的测试合计 **1237 个断言全部通过**（30 个测试二进制，0 失败）。
-另外还有一批**手动演示服务器**（启动后阻塞，Ctrl+C 退出）：
+### 10.4 手动演示服务器
+
+这些**启动后阻塞**（Ctrl+C 退出），ctest 会自动跳过：
+
 `demo` / `feature_test` / `audit_test` / `m5_test` / `ws_test` /
-`ratelimit_test` / `logging_test` / `bench_test`。
-
-> `run_tests.ps1` 会**自动跳过**上面这些手动服务器 ——
-> 判定方式是扫描源码：有 `run("127.0.0.1", ...)` 调用**且**没有
-> `std::thread`（= 会一直挂着），就跳过并打印 `SKIP` 原因。
-> 不用手工维护名单。
-
-一键跑全部测试（Windows）：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\run_tests.ps1
-```
+`ratelimit_test` / `logging_test` / `bench_test` / `min_srv`
 
 一键全功能演示 + 自检：
 
@@ -1752,10 +1795,6 @@ powershell -ExecutionPolicy Bypass -File .\run_tests.ps1
 ./mws_demo --selftest     # 28 项自检，覆盖服务端/客户端/WS/SSE/校验/约束/AOP
 ./mws_demo                # 交互式启动（Ctrl+C 退出）
 ```
-
-`demo` / `feature_test` / `audit_test` / `m5_test` / `ws_test` /
-`ratelimit_test` / `logging_test` / `bench_test` 是**手动演示服务器**
-（启动后阻塞，用 Ctrl+C 退出）。
 
 ---
 
