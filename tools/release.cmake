@@ -92,6 +92,19 @@ set(MWS_CORE_ORDER
   mws_multipart.hpp
 )
 
+# ---- 统一响应格式（ApiError / Result<T>）----
+#
+# ⚠️ 必须排在 mws.hpp（服务端核心）**之前** ——
+#    mws.hpp 里的 Res::fail() / Server::use() / handler 返回值探测
+#    都直接依赖 ApiError 和 Result<T>。
+#
+#    顺序错了的话，单头文件会报：
+#      'ApiError' does not name a type
+#      'build_ok_envelope' is not a member of 'mws::detail'
+set(MWS_RESULT_ORDER
+  mws_result.hpp
+)
+
 # ---- 内容解码（客户端和服务端共用）----
 # 必须排在 mws_compress.hpp 之前 —— compress 复用它的实现。
 set(MWS_DECOMPRESS_ORDER
@@ -294,6 +307,14 @@ foreach(_f IN LISTS MWS_CORE_ORDER)
 endforeach()
 
 # ---- 服务端核心 ----
+#
+# ⚠️ mws_result.hpp 必须排在 mws.hpp **之前** ——
+#    mws.hpp 直接依赖 ApiError / Result<T>（Res::fail、Server::use、
+#    handler 返回值探测）。
+foreach(_f IN LISTS MWS_RESULT_ORDER)
+  list(APPEND _all_files "${MWS_SRC_DIR}/${_f}")
+endforeach()
+
 list(APPEND _all_files "${MWS_SRC_DIR}/mws.hpp")
 
 # ---- 内容解码 ----
