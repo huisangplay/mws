@@ -1,0 +1,56 @@
+# ---- 构建产物 ----
+build/
+build_*/
+cmake-build-*/
+out/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+
+# ---- 编译数据库 ----
+compile_commands.json
+
+# ---- CMake ----
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Makefile
+!Makefile.am
+
+# ---- 依赖 / 子模块 ----
+# vendor/ 是**有意**提交的（离线构建需要），所以不忽略
+
+# ---- 日志 / 运行时产物 ----
+logs/
+*.log
+
+# ---- 发布产物 ----
+release/
+*.zip
+
+# ---- IDE ----
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---- 系统 ----
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# ---- 临时文件 ----
+*.tmp
+*.bak
+*.orig
+*.rej

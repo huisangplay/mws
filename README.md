@@ -1,0 +1,1760 @@
+﻿# mws —— 单头文件风格的 C++26 Web 框架
+
+基于 [uWebSockets](https://github.com/uNetworking/uWebSockets) / [uSockets](https://github.com/uNetworking/uSockets)
+的易用封装层。目标是「像 cpp-httplib 一样随手就能写，但性能和架构强一档」。
+
+- **事件驱动**：单线程事件循环 + 线程池，不是「一连接一线程」
+- **零拷贝路由**：uWS 原生路由，带约束的路由走内部匹配器
+- **C++26 反射 JSON**：结构体自动序列化 / 反序列化（编译器不支持时可用 ADL 自由函数等效替代）
+- **完整客户端**：连接池、Keep-Alive、重试退避、代理、Cookie jar、WebSocket、流式响应、SSE
+- **AOP**：中间件（Around/Before）+ 后置切面（After）
+- **声明式校验**：query / param / header / body 一行声明，全量错误收集
+- **大文件不占内存**：服务端 multipart 流式落盘 / 流式请求体
+
+> **HTTPS 暂不支持**（`LIBUS_NO_SSL`）。请用 nginx / Caddy 反代终止 TLS。
+
+---
+
+## 一、目录结构
+
+```
+cpp_web_demo/
+├── include/mws/      ← 18 个公开头文件（对外 API）
+├── include/logger.hpp ← 自研日志库（框架不依赖，可选）
+├── vendor/           ← 本地化依赖（头文件 + 预编译静态库）—— 离线构建用
+├── tests/            ← 24 个测试程序
+│   └── release/      ← 发布产物的冒烟测试（只用 build/release/ 编译）
+├── examples/         ← 3 个演示程序
+├── tools/            ← 辅助脚本（压测 / WS 客户端 / vendor 重建 / 发布打包 / include guard）
+├── public/           ← 静态资源（演示用）
+├── CMakeLists.txt
+└── run_tests.ps1     ← 回归测试脚本
+```
+
+### 公开头文件
+
+`include/mws/` 就是 include 路径，所以直接写 `#include "mws.hpp"`。
+
+| 文件 | 内容 | 依赖 |
+|---|---|---|
+| `mws.hpp` | 核心：`Server` / `Req` / `Res` / 路由 / 中间件 / 切面 | 服务端必需 |
+| `mws_client.hpp` | HTTP 客户端：`Client` / `ConnectionPool` / 流式 / 压缩 / 重试 / 代理 | 客户端时 include |
+| `mws_client.hpp` 里的 `mws::http` | HTTP 协议辅助函数（cookie 匹配 / URL 解析 / Location 解析）—— 公开可复用 | 客户端时 include |
+| `mws_multipart.hpp` | multipart/form-data 增量解析器 + 流式落盘 | 用大文件上传时 include |
+| `mws_ws.hpp` | 服务端 WebSocket（主题 pub/sub、连接状态模板、子协议） | 用 WS 时 include |
+| `mws_ws_client.hpp` | 客户端 WebSocket（RFC 6455 握手 + 帧编解码 + 压缩） | 用 WS 客户端时 include |
+| `mws_sse.hpp` | SSE Hub：多订阅者广播 + Last-Event-ID 断线重连 | 用 SSE Hub 时 include |
+| `mws_validate.hpp` | 请求校验 DSL | 用校验时 include |
+| `mws_middleware.hpp` | CORS / 访问日志 / 表单解析 / 限流 / 健康检查 | 可选 |
+| `mws_stream.hpp` | 静态文件服务 / 目录列表 | 可选 |
+| `mws_compress.hpp` | gzip / br / zstd 压缩中间件 | 可选 |
+| `mws_logging.hpp` | 访问日志接入 `logger.hpp` 的适配器（可选胶水） | 可选 |
+| `mws_signal.hpp` | 优雅退出（SIGINT / SIGTERM） | 可选 |
+| `mws_json.hpp` | JSON 解析 / 序列化（纯数据处理） | 内部（`mws.hpp` 已内建） |
+| `mws_time.hpp` | 日期时间工具（HTTP 日期 / ISO 8601 / 时长解析） | 可选（独立可用，零依赖） |
+| `mws_config.hpp` | 配置解析（环境变量 / `.env` / INI + 类型安全 + 错误收集） | 可选（独立可用，零依赖） |
+| `mws_url.hpp` | URL 编解码（纯字符串操作） | 内部（`mws.hpp` 已内建） |
+| `mws_http.hpp` | HTTP 协议头语义（Range / ETag / Content-Type / Content-Encoding 参数） | 内部（`mws.hpp` 已内建） |
+| `mws_decompress.hpp` | 内容解码（gzip / deflate / br / zstd，流式 + 一次性） | 内部（客户端已内建） |
+| `mws_str.hpp` | 内部共用的字符串工具（小写 / trim / base64 / 布尔解析） | 内部（`mws.hpp` 已内建） |
+| `mws_router.hpp` | 路由约束 / 元数据（OpenAPI JSON） | 内部（`mws.hpp` 已内建） |
+
+`include/logger.hpp` 是自研的日志库（spdlog 风格），**框架不依赖它**。
+
+### 依赖分层（重要）
+
+```
+mws_str.hpp ──┐
+mws_url.hpp  ──┼──> mws_json.hpp ──┐
+               │                    │
+               └────────────────────┼──> mws_client.hpp  ← 不依赖 uWS！
+                                    │    mws_ws_client.hpp
+mws_http.hpp ───────────────────────┤
+mws_decompress.hpp ─────────────────┤   （gzip/br/zstd 解压）
+mws_router.hpp ─────────────────────┤
+mws_multipart.hpp ──────────────────┘
+                                    │
+                                    └──> mws.hpp ──> 服务端全部功能
+```
+
+**纯客户端程序**（爬虫、调用第三方 API、CI 脚本）只需要：
+
+```cpp
+#include "mws_client.hpp"     // 不拉进 uWS / 服务端
+```
+
+编译时间从 ~3.1s 降到 ~1.8s，且不需要 uWebSockets 依赖。
+
+> **include guard 约定**：每个头文件除了 `#pragma once`，还带一个
+> **同名宏 guard**（`mws_str.hpp` → `MWS_MOD_STR`）。
+>
+> 为什么要两级？`#pragma once` 只看**文件路径**，所以
+> 「发布的合并版 mws.hpp」和「源码树的 mws_client.hpp」会各自生效，
+> 两份公共代码都被编译进去 → `redefinition`。
+> 用**同一个宏**就没问题：不管哪个先被 include，第二个整段跳过。
+>
+> 这样源码树和发布产物可以**混用**，发布脚本也是靠这个宏做自检。
+
+---
+
+## 二、快速开始
+
+```cpp
+#include "mws.hpp"
+
+int main() {
+    mws::Server srv;
+
+    srv.get("/hello/:name", [](const mws::Req& req, mws::Res& res) {
+        res.text("hello, " + std::string(req.param("name")));
+    });
+
+    srv.listen("0.0.0.0", 8080);
+    srv.run();
+}
+```
+
+CMake：
+
+```cmake
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE mws)
+```
+
+---
+
+## 三、服务端 API
+
+### 3.1 路由
+
+```cpp
+srv.get("/path", handler);
+srv.post("/path", handler);
+srv.put("/path", handler);
+srv.delete("/path", handler);
+srv.patch("/path", handler);
+srv.head("/path", handler);
+srv.options("/path", handler);
+
+// 任意方法
+srv.custom_method("PURGE", "/cache", handler);
+```
+
+Handler 有两种签名（编译期自动识别）：
+
+```cpp
+// 不需要 body
+[](const Req& req, Res& res) { ... }
+
+// 需要 body（自动延迟响应：body 收齐后才跑中间件链和 handler）
+[](const Req& req, Res& res, std::string body) { ... }
+```
+
+**路由分组**：
+
+```cpp
+auto api = srv.group("/api/v1");
+api.get("/ping", ...);
+auto admin = api.group("/admin");
+admin.get("/stats", ...);
+```
+
+### 3.2 路由约束
+
+```cpp
+srv.get("/users/:id<int>", ...);        // 必须是整数
+srv.get("/users/:id<uint>", ...);
+srv.get("/items/:price<float>", ...);
+srv.get("/files/:hash<hex>", ...);
+srv.get("/flags/:on<bool>", ...);
+srv.get("/posts/:slug<slug>", ...);     // 小写字母/数字/连字符
+srv.get("/codes/:code<alnum>", ...);
+srv.get("/uuids/:uid<uuid>", ...);
+srv.get("/names/:name<len=3,20>", ...);
+srv.get("/scores/:s<min=0,max=100>", ...);
+```
+
+约束不满足 → **400 Bad Request**（形状不匹配才是 404）。
+
+配合带类型的取值：
+
+```cpp
+srv.get("/users/:id<int>", [](const Req& req, Res& res) {
+    int id = req.param_int("id");          // std::optional<int>
+    int id2 = req.param_int("id", 0);      // 带默认值
+    double p = req.param_double("price", 0);
+    bool on = req.param_bool("on", false);
+});
+```
+
+**query / header 也有同样的类型化取值**：
+
+```cpp
+srv.get("/search", [](const Req& req, Res& res) {
+    int page  = req.query_int("page", 1);           // 默认 1
+    int size  = req.query_int("size", 20);          // 默认 20
+    double rt = req.query_double("rating", 0);
+    bool asc  = req.query_bool("asc", true);
+
+    int len   = req.header_int("content-length", 0);
+    bool gzip = req.header_bool("accept-gzip", false);
+});
+```
+
+客户端的响应头同理：
+
+```cpp
+auto resp = cli.get("/api/data");
+int  remaining = resp->header_int("x-ratelimit-remaining", 0);
+bool cached    = resp->header_bool("x-cache-hit", false);
+```
+
+> **严格解析**：`"42abc"` 会解析失败（返回 `nullopt`），不会静默变成 `42`。
+> 全 SDK 共用同一份实现（`mws_str.hpp` 的 `detail::num::parse_int`），
+> 所以 query / header / param / 校验规则的行为完全一致。
+
+> **每个类型都有两个重载** —— `optional` 版（可能为空）
+> 和「带默认值」版（失败用兜底值）。
+> 覆盖 `int` / `ll` / `uint` / `double` / `bool` × `param_` / `query_` / `header_`
+> 共 **20 个组合**，客户端 `header_*` 同样齐全 —— 不用再写 `.value_or(...)`。
+
+### 3.3 路由元数据 + OpenAPI
+
+```cpp
+srv.get("/users/:id<int>",
+        handler,
+        mws::RouteBuilder("GET", "/users/:id<int>")
+            .tag("users")
+            .summary("按 ID 查用户"));
+
+// 反射出所有路由
+for (auto& r : srv.routes()) { ... }
+
+// 生成 OpenAPI 3.1 JSON
+std::string doc = srv.openapi_json();
+```
+
+### 3.4 Res 链式 / 快捷方式
+
+```cpp
+// 链式（text/json/html/bytes/error 本身就返回 Res&，可以一路串）
+res.status(201).header("x-id", "42").json_raw(R"({"ok":true})");
+
+// 内容快捷方式
+res.text("plain");
+res.html("<h1>hi</h1>");
+res.json(my_struct);          // C++26 反射自动序列化
+res.bytes(data, "application/octet-stream");
+
+// 状态码快捷方式（错误类默认返回 {"error":"..."}）
+res.ok();
+res.created();
+res.accepted();
+res.no_content();
+res.bad_request("参数错误");
+res.unauthorized();
+res.forbidden();
+res.not_found();
+res.not_implemented();
+res.internal_error();
+res.error(422, "unprocessable");
+```
+
+> 旧名字 `text_()` / `json_()` / `html_()` / `bytes_()` / `error_()` / `send_()`
+> 已移除 —— 现在只有一套统一的链式 API（`text()` / `json()` / …）。
+> 把老代码里的 `_` 版本改成不带 `_` 的即可，语义完全一样。
+
+**重复响应头**用 `add_header()`（`header()` 是「覆盖」语义）：
+
+```cpp
+// header()  —— 同名覆盖（Content-Type 这类只能有一个的头用它）
+res.header("x-id", "42");
+
+// add_header() —— 同名追加（Set-Cookie / Link / Warning 这类必须重复的头）
+res.add_header("set-cookie", "a=1; Path=/");
+res.add_header("set-cookie", "b=2; Path=/");
+```
+
+`res.cookie()` 内部已经用 `add_header()`，所以一次设多个 cookie 不会互相冲掉：
+
+```cpp
+res.cookie("session", sid);
+res.cookie("theme", "dark");
+```
+
+> cookie 的**值会被百分号编码**（RFC 6265 §4.1.1）——
+> 值里的 `;` 不会截断 cookie，值里的 `\r\n` 也不会造成响应头注入。
+
+**`Vary` 头用 `vary()`**（累加语义，不是覆盖）：
+
+```cpp
+// vary() —— 累加 + 自动去重
+res.vary("Origin");            // Vary: Origin
+res.vary("Accept-Encoding");   // Vary: Origin, Accept-Encoding
+res.vary("origin");            // 重复了，不会变成 "Origin, Accept-Encoding, origin"
+```
+
+> `Vary` 是**可以累加**的头（RFC 9110 §8.8.3）。
+> 如果多个中间件各自声明「我的输出依赖这些请求头」，
+> 必须全部列出来 —— 覆盖的话 CDN 会把不同变体的响应**缓存串味**。
+> 框架自带的 CORS 和压缩中间件已经用 `vary()` 了。
+
+**请求头读取大小写不敏感**（HTTP 头本来就不区分大小写）：
+
+```cpp
+req.header("X-Request-Id");   // 和 req.header("x-request-id") 等价
+req.has_header("Content-Type");
+```
+
+### 3.5 中间件（Around / Before）
+
+`Middleware` 的签名按「从宽到窄」自动匹配：
+
+```cpp
+// Around：包住后续所有处理，可以短路
+srv.use([](const Req& req, Res& res, const Next& next) {
+    auto start = now();
+    next();                       // 继续跑后面的链
+    log("%s %s %lldus", req.method().data(), req.path().data(), elapsed);
+});
+
+// Before：只做前置动作（不调 next 也行 —— 框架会自动往下走）
+srv.use([](const Req& req, Res& res) {
+    res.header("x-request-id", new_uuid());
+});
+
+// 只读请求
+srv.use([](const Req& req) {
+    metrics::increment("requests");
+});
+```
+
+按路径前缀生效：
+
+```cpp
+srv.use("/api", [](const Req& req, Res& res, const Next& next) { ... });
+```
+
+优先级（数字小的先执行）：
+
+```cpp
+srv.use(mw, order::HIGH);        // order::HIGH / NORMAL / LOW
+```
+
+**per-route 切面**（只作用于一个路由，优先级高于全局中间件）：
+
+```cpp
+srv.get("/api/user", handler, aspects::AuthAspect{});
+srv.post("/api/order", handler, aspects::AuthAspect{}, aspects::RateLimit{});
+```
+
+### 3.6 后置切面（After）
+
+`after` 在 handler 跑完、响应写出**之前**执行 —— 适合访问日志、耗时统计、响应头改写。
+
+```cpp
+srv.after([](const Req& req, Res& res) {
+    log("%s %s -> %d", req.method().data(), req.path().data(), res.status_code());
+});
+
+// 优先级（小的先执行）
+srv.after(order::HIGH, handler);
+
+// 只对某些路径前缀生效
+srv.after("/api", [](const Req& req, Res& res) { ... });
+```
+
+**404 也会触发 after**（配合 `srv.fallback(...)` 使用）。
+
+多个 after 切面按注册顺序执行（每个都会跑）。
+
+### 3.7 兜底 / 404
+
+```cpp
+srv.fallback([](const Req& req, Res& res) {
+    res.json_raw(R"({"error":"not found"})").status(404);
+});
+```
+
+### 3.8 流式响应
+
+```cpp
+srv.get("/stream", [](const Req&, Res& res) {
+    res.write("chunk1");
+    res.write("chunk2");
+    res.end_stream();
+});
+```
+
+其他：
+- `res.content_provider(total_size, provider, mime)` —— 虚拟文件（自动支持 Range）
+- `res.file(path)` —— 真实文件（自动支持 Range / ETag / 304 / 416）
+- `res.sse()` —— SSE 会话（可搬到别的线程推送）
+
+### 3.9 SSE
+
+```cpp
+srv.get("/events", [](const Req&, Res& res) {
+    auto sse = res.sse();
+    if (!sse) return;
+    sse->send("hello");
+    sse->send_event("tick", "1");
+    sse->id("42");
+    sse->comment("ping");      // 心跳
+    sse->done();
+});
+```
+
+---
+
+## 四、大文件上传（multipart 流式解析）
+
+上传 1GB 文件不应该占 1GB 内存。`mws_multipart.hpp` 提供增量式
+`multipart/form-data` 解析：**边收边解析**，文件 part 可以**直接写盘**。
+
+```cpp
+#include "mws_multipart.hpp"   // mws.hpp 已经自动 include
+
+srv.stream_post("/upload", [](const Req& req, Res& res) {
+    req.multipart([](MultipartPart& part) {
+        if (!part.filename().empty()) {
+            // 边收边写盘 —— 内存占用是常数级的
+            //
+            // 用 safe_filename()：filename 是**客户端给的名字**，
+            // 直接拼进路径就是路径穿越漏洞
+            //（"../../etc/passwd" 那种）。
+            part.stream_to_file("uploads/" + part.safe_filename());
+        } else {
+            std::string value = part.collect_field();
+        }
+        return true;   // 返回 false 中止上传
+    });
+
+    // 响应要等整个 body 收完
+    req.on_stream_end([](const Req&, Res& r) { r.text("uploaded"); });
+});
+```
+
+**流式路由**（`stream_post` / `stream_put` / `stream_patch` / `stream_delete`）
+的 handler 在 body 收集**之前**执行，所以：
+
+- 响应必须延迟到 `req.on_stream_end()` 里发
+  （否则 uWS 会提前关闭接收 socket）
+- 不需要 body 的普通路由写法不变
+
+流式路由**也支持尾参**（路由元数据 / 切面），和普通路由一样：
+
+```cpp
+srv.stream_post("/upload", handler,
+                mws::RouteBuilder("POST", "/upload")
+                    .tag("files")
+                    .summary("上传文件"));
+```
+
+分组里同样能用（前缀自动拼上）：
+
+```cpp
+auto api = srv.group("/api/v1");
+api.stream_post("/upload", handler);   // -> /api/v1/upload
+api.stream_post("/upload", handler,
+                mws::RouteBuilder("POST", "/api/v1/upload").tag("files"));
+```
+
+**只要原始字节流**（不解析 multipart）：
+
+```cpp
+srv.stream_post("/ingest", [](const Req& req, Res& res) {
+    req.body_stream([](std::string_view chunk) {
+        file.write(chunk.data(), chunk.size());   // 边收边处理
+        return true;
+    });
+    req.on_stream_end([](const Req&, Res& r) { r.text("ok"); });
+});
+```
+
+**不用流式时**（小文件）也可以直接拿解析结果：
+
+```cpp
+srv.post("/upload", [](const Req& req, Res& res) {
+    for (const auto& p : req.multipart_parts()) {
+        std::cout << p.name() << " = " << p.content().size() << " bytes\n";
+    }
+    std::string title = req.multipart_field("title");
+    auto file = req.multipart_file("avatar");
+});
+```
+
+`MultipartPart` 的常用接口：
+`name()` / `filename()` / `content_type()` / `headers()` /
+`content()` / `write_to(fd)` / `stream_to_file(path)` / `collect_field()`
+
+---
+
+## 五、SSE Hub（多订阅者广播 + 断线重连）
+
+单连接推事件用 `res.sse()` 就够了。但「一条事件推给 1000 个客户端」需要解决：
+谁订阅了？断线怎么清理？重连后要不要补发？
+
+```cpp
+#include "mws_sse.hpp"
+
+auto hub = std::make_shared<mws::SseHub>(/* buffer_size = */ 256);
+
+srv.get("/events", [&](const Req& req, Res& res) {
+    // 自动处理 Last-Event-ID 断线重连补发
+    hub->attach(req, res, "room:42", user_id);
+});
+
+// 广播给该主题的所有人
+hub->topic("room:42").broadcast("chat", "hi everyone");
+
+// 只发给一个人
+hub->send_to("room:42", user_id, "private", "psst");
+```
+
+**断线重连**：SseHub 为每个 topic 维护**有界环形缓冲**（默认 256 条）。
+客户端重连带上 `Last-Event-ID` 时，自动补发之后的事件。
+断线太久（事件已被挤出缓冲区）时补发全部已知事件。
+
+**线程安全**：所有公开方法都可以从任意线程调用。
+
+---
+
+## 六、请求校验 DSL
+
+```cpp
+#include "mws_validate.hpp"
+
+srv.post("/users/:id", [](const Req& req, Res& res, std::string body) {
+    auto v = validate(req, body)
+                 .param("id",       req_i().min(1))
+                 .query("page",     req_i().min(1).max(100))
+                 .query("keyword", req_s().required().len(1, 64))
+                 .body("name",      req_s().required().len(1, 32))
+                 .body("email",     req_s().required().email())
+                 .body("age",       req_i().min(0).max(150))
+                 .run();
+
+    if (!v.ok()) {
+        res.status(400).json_raw(v.error_json());   // 一次性报出所有错误
+        return;
+    }
+
+    int id = v.get_int("param.id").value_or(0);      // 校验过了，类型也对
+    std::string name = v.get("body.name");
+});
+```
+
+**规则种类**：`req_i()`（整数）、`req_d()`（浮点）、`req_b()`（布尔）、
+`req_s()`（字符串）、`req_any()`（只查存在性）。
+
+**约束**：
+`.required()` / `.optional()` / `.min(n)` / `.max(n)` / `.len(n)` /
+`.len(lo,hi)` / `.regex(pat)` / `.email()` / `.uuid()` / `.one_of(a,b,c)` /
+`.trim()` / `.default_value(v)` / `.message("自定义信息")`
+
+> `.min()` / `.max()` 对浮点规则支持**小数边界**：
+> ```cpp
+> req_d().min(0.5).max(1.0)     // 0.5 <= x <= 1.0
+> ```
+
+**错误输出**：
+```cpp
+v.error_json();   // [{"field":"query.page","message":"不能小于 1"}]
+v.error_text();   // query.page: 不能小于 1
+v.errors();       // std::vector<ValidationError>
+```
+
+---
+
+## 六·五、内置中间件（`mws_middleware.hpp`）
+
+```cpp
+#include "mws_middleware.hpp"
+```
+
+### CORS
+
+```cpp
+mws::mw::cors(srv, "https://example.com");        // 单个 origin
+mws::mw::cors(srv, {"https://a.com", "https://b.com"});
+mws::mw::cors(srv, {"*"});                        // 任意来源
+mws::mw::cors(srv, {"*"}, true);                  // 允许凭据
+```
+
+预检请求（OPTIONS）直接回 204，**不进业务逻辑**。
+
+> **不需要手动注册 OPTIONS 路由** —— `cors()` 会自动注册一个 OPTIONS catch-all。
+>
+> uWS 只把请求分发给「注册过的 method + pattern」，
+> 如果只注册了 `srv.get("/api/data")`，OPTIONS 请求会直接 404 —— 进不了中间件，预检必然失败。
+> `cors()` 自动帮你接住。
+
+`Access-Control-Allow-Origin` 总是**回显具体的 origin**（而不是 `*`），
+这样服务端可以按 origin 做差异化响应，CDN 也能用 `Vary: Origin` 正确区分缓存。
+
+### 访问日志
+
+```cpp
+mws::mw::access_log(srv);                 // 打到 stderr（带缓冲）
+mws::mw::access_log(srv, my_logger);      // 自定义回调
+mws::mw::access_log(srv, {}, 10);         // 采样 1/10
+```
+
+> 默认实现是**带缓冲**的 —— 每请求一次 `write` 系统调用会把吞吐
+> 从 2.7 万 req/s 打到 133 req/s。
+
+**接任意日志系统**（框架不替用户选日志方案）：
+
+```cpp
+mws::mw::access_log_to(srv, [](const mws::mw::AccessLogRecord& r) {
+    spdlog::info("{} {} {} {}us {}", r.method, r.path, r.status,
+                 r.duration_us, r.ip);
+});
+```
+
+接自研的 `logger.hpp`（现成适配器在 `mws_logging.hpp` 里）：
+
+```cpp
+#include "mws_middleware.hpp"
+#include "mws_logging.hpp"
+#include "logger.hpp"
+
+lg::init("app.log");
+mws::mw::access_log_to_logger(srv);
+```
+
+> `mws_middleware.hpp` **不 include** 任何日志库 —— 换成 spdlog / zlog
+> / 自己写的都行，只要给一个回调。
+
+### 表单解析
+
+```cpp
+// application/x-www-form-urlencoded
+auto fields = mws::mw::FormParser::parse_urlencoded(body);
+
+// multipart/form-data（整个 body 已在内存里）
+auto parts = mws::mw::FormParser::parse_multipart(body, req.content_type());
+```
+
+> 大文件上传请用流式方案：`mws::multipart::MultipartParser`（逐块喂）。
+
+### 限流
+
+```cpp
+using namespace mws::mw;
+
+auto limiter = std::make_shared<ratelimit::TokenBucket>(10, 20);   // 10/秒，突发 20
+rate_limit_by_ip(srv, limiter);                                     // 按 IP
+
+// 自定义维度（按用户 / API key ...）
+rate_limit(srv, limiter, [](const Req& r) { return r.header("x-api-key"); });
+```
+
+三种算法：`TokenBucket`（允许突发）/ `FixedWindow`（简单，有边界突刺）/
+`SlidingWindow`（精确，不突刺）。
+
+被限流时返回 429，带 `Retry-After` 和 `X-RateLimit-Remaining` 头。
+
+> **内存自动回收**：内置的三种限流器都会为每个 key（每个 IP）留一条记录。
+> `rate_limit()` 会起一个后台线程，每 60 秒清理一次闲置超过 5 分钟的条目 ——
+> 不清理的话，公网服务上 IP 是无限的，内存会一直涨。
+>
+> 自定义限流器（比如 Redis 版）实现 `gc()` 即可接到这个清理循环里；
+> 不实现的话基类默认是空操作，不会有副作用。
+
+### 健康检查
+
+```cpp
+auto health = std::make_shared<mws::mw::HealthState>();
+mws::mw::health_check(srv, health);
+//   GET /healthz -> {"status":"ok"}       （存活探针）
+//   GET /readyz  -> {"status":"ready"}    （就绪探针）
+
+health->set_draining();   // 下线时 readyz 返回 503，LB 会把流量切走
+```
+
+### 静态文件 / 目录列表
+
+```cpp
+#include "mws_stream.hpp"
+
+mws::staticfiles::StaticFiles files{"./public"};
+files.index("index.html");        // 目录默认首页
+files.directory_listing(true);    // 没有首页时列出目录内容
+files.cache_control("max-age=3600");
+srv.use(files);                   // 挂到服务器上
+```
+
+---
+
+## 七、客户端 API
+
+### 7.1 基本请求
+
+```cpp
+#include "mws_client.hpp"
+
+mws::Client cli("http://api.example.com");
+
+auto r = cli.get("/users/1");
+auto r = cli.post("/users", R"({"name":"x"})", "application/json");
+auto r = cli.put("/users/1", body, "application/json");
+auto r = cli.delete("/users/1");
+auto r = cli.head("/users/1");
+auto r = cli.request("PURGE", "/cache");
+```
+
+自动处理：重定向跟随、gzip/br/zstd 解压、Basic/Bearer 认证、multipart 表单。
+
+**响应头大小写不敏感**，取常用头有快捷方法：
+
+```cpp
+if (r) {
+    r->header("Content-Type");     // 和 r->header("content-type") 等价
+    r->content_type();
+    r->content_length();
+    r->etag();
+    r->location();
+    r->is_redirect();              // 3xx 且带 Location
+    r->is_json();
+    r->text();                     // body 的 string_view
+    r->json<User>();               // 反序列化（失败返回 nullopt）
+    r->parse_json<User>();         // 反序列化（失败抛异常）
+}
+```
+
+**请求头速写** —— `H()` 自动把 key 转小写：
+
+```cpp
+cli.get("/x", mws::Client::H("Authorization", "Bearer " + tok));
+cli.get("/x", mws::Client::H("X-Id", "42", "X-Trace", "abc"));
+
+// 或者用默认头（对所有请求生效）
+cli.default_header("Authorization", "Bearer " + tok);   // 大小写随意
+cli.headers({{"X-Api-Key", key}});
+cli.remove_header("X-Debug");
+```
+
+### 7.2 连接池 + Keep-Alive 复用
+
+```cpp
+mws::Client cli("http://api.example.com");
+cli.keep_alive(8);          // 最多保留 8 条空闲连接
+auto s = cli.pool_stats();  // { idle, created, reused, closed }
+
+// 或者用多线程安全的池
+mws::ConnectionPool pool("http://api.example.com", 8);
+auto r = pool.get("/users/1");
+auto st = pool.stats();    // { created, reused, closed }
+```
+
+`ConnectionPool` **完整转发** `Client` 的请求方法（每个线程一个 Client）：
+
+| 类别 | 方法 |
+|---|---|
+| HTTP 动词 | `get` `post` `put` `patch` `del` `head` `options` `connect` `trace` |
+| 任意方法 | `request(method, path, body, headers, content_type, auth)` |
+| 表单 | `post_form` `post_multipart` |
+| 流式 | `stream` `stream_request` `stream_sse` |
+
+```cpp
+// 任意方法的流式请求（池里也支持）
+pool.stream_request("POST", "/upload", [&](std::string_view chunk, bool last) {
+    ...
+    return true;
+});
+```
+
+> **注意**：`Client::request()` 的参数顺序是
+> `method, path, body, headers, **content_type**, auth`
+> —— `content_type` 在 `auth` **前面**。
+> （内部实现叫 `request_impl`，参数顺序不同，但那是私有的。）
+
+### 7.3 流式响应（不缓冲整个 body）
+
+```cpp
+// 通用：逐块回调
+cli.stream("/download/big.zip", [&](std::string_view chunk, bool last) {
+    file.write(chunk.data(), chunk.size());
+    return true;              // 返回 false 可提前中止
+});
+
+// SSE：自动解析成 (event, data)
+cli.stream_sse("/events", [&](std::string_view event, std::string_view data) {
+    std::cout << "[" << event << "] " << data << "\n";
+    return true;
+});
+```
+
+回调约定：`(chunk, false)` 中间块、`(chunk, true)` 结束块、返回 `false` 中止。
+
+**SSE 的「连接就绪」回调（`on_open`）**
+
+SSE 最容易踩的坑是「什么时候连接算建立了」。
+如果服务端**先发一个心跳、再发业务事件**，或者广播和订阅之间有竞态，
+用「等第一个事件」来判断就绪就会误判。
+
+`on_open` 在**响应头到达**时触发一次，可以立刻开始发第一条消息：
+
+```cpp
+std::atomic<bool> ready{false};
+
+cli.stream_sse("/events",
+    [&](std::string_view event, std::string_view data) {
+        std::cout << "[" << event << "] " << data << "\n";
+        return true;
+    },
+    {}, {},                      // headers, auth
+    [&](int status, const std::map<std::string, std::string>& hdrs) {
+        // 响应头已到 —— 连接确实建立了（事件可能还一个都没来）
+        ready = (status == 200);
+    });
+
+// 另一个线程里等 ready 再广播
+while (!ready) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+hub->broadcast("news", "hello");
+```
+
+`stream()`（通用流式）也支持同样的 `on_open` 参数。
+
+### 7.4 重试 + 指数退避
+
+```cpp
+mws::Client cli("http://api.internal");
+cli.retry(3, std::chrono::milliseconds(100));   // 3 次，100ms 起指数退避
+```
+
+**自动的幂等性判断**（避免重复下单这类事故）：
+
+| 情况 | 是否重试 |
+|---|---|
+| `GET` / `HEAD` / `OPTIONS` / `PUT` / `DELETE` | ✅ |
+| `POST` / `PATCH` | ❌（除非你自己指定） |
+| 连接失败 / 超时（传输层错误） | ✅（任何方法） |
+| `429` / `502` / `503` / `504` | ✅（任何方法） |
+
+退避是 `base * 2^(n-1)`，并带 **±25% jitter**（防止服务恢复时的「惊群」）。
+`Retry-After` 头会被尊重（支持秒数和 HTTP-date 两种格式），
+实际等待时间取 `max(退避值, Retry-After)`。
+
+精细控制用 `retry_policy`：
+
+```cpp
+cli.retry_policy([](const std::string& method, int status) {
+    return (method == "GET" || status == 503) ? 2 : 0;   // 返回重试次数
+});
+```
+
+### 7.5 HTTP 代理（CONNECT 隧道）
+
+```cpp
+mws::Client cli("http://api.example.com");
+cli.proxy("http://127.0.0.1:8080");
+```
+
+内部流程：连代理 → `CONNECT target:port` → 收到 `200 Connection established`
+→ 在同一条 socket 上跑标准 HTTP/1.1（`Host:` 头仍然是**目标主机**）。
+
+### 7.6 Cookie jar（自动存 / 自动发）
+
+```cpp
+mws::Client cli("http://api.example.com");
+cli.cookie_jar(true);
+
+// 之后：
+//   - 响应里的 Set-Cookie 会被自动存下来
+//   - 后续请求会自动带上 path / domain 匹配的 cookie
+cli.clear_cookies();     // 清空
+```
+
+内存实现（name → value + path + domain 匹配）。
+
+> **Cookie 值会被百分号编码**（RFC 6265 §4.1.1）。
+> `res.cookie("token", "a; b")` 发出去是 `token=a%3B%20b`，
+> 客户端 jar 存的是**解码后的原始值** —— 往返一圈不会双重编码。
+> 这样也堵住了 CRLF 造成的**响应头注入**。
+
+### 7.6·一、HTTP 协议辅助函数（`mws::http`）
+
+`mws_client.hpp` 里有一组**公开的纯函数**，实现的是 HTTP 规范本身。
+自己写 cookie jar / 自己跟重定向 / 写代理工具时可以直接复用：
+
+```cpp
+#include "mws_client.hpp"
+
+// Cookie 路径匹配（RFC 6265 §5.1.4）
+mws::http::cookie_path_match("/foo/bar", "/foo");    // true
+mws::http::cookie_path_match("/foobar",  "/foo");    // false（按路径段匹配）
+mws::http::cookie_path_match("/foo/bar", "/foo/");   // true（以 '/' 结尾也匹配）
+
+// Cookie 域名匹配（RFC 6265 §5.1.3）
+mws::http::cookie_domain_match("www.example.com", "example.com");   // true
+mws::http::cookie_domain_match("notexample.com",  "example.com");   // false
+
+// 绝对 URL 解析（query 保留、fragment 去掉、IPv6 正确拆端口）
+std::string host, path, scheme;
+int port = 0;
+mws::http::split_absolute_url("http://[::1]:8080/a?b=1", host, path, port, scheme);
+//   host="[::1]"  path="/a?b=1"  port=8080  scheme="http"
+
+// 重定向 Location 解析（绝对 / 协议相对 / 绝对路径 / 相对路径）
+mws::http::resolve_location("/old/path", "//other.com/new");   // "/new"
+mws::http::resolve_location("/old/path", "/new");              // "/new"
+mws::http::resolve_location("/old/path", "new");               // "/old/new"
+
+// IPv6 连 socket 前要去方括号
+mws::http::strip_ipv6_brackets("[::1]");   // "::1"
+```
+
+这些函数是**纯函数**，不需要起服务器就能单元测试
+（见 `tests/http_proto_test.cpp`）。
+
+### 7.6·二、URL 编解码（`mws::url`）
+
+`mws_url.hpp` 里的一组纯函数，**不依赖 uWS** —— 纯客户端也能直接用
+（`mws_client.hpp` / `mws_ws_client.hpp` 已经包含了它）。
+
+```cpp
+#include "mws_url.hpp"
+
+// 百分号编码
+mws::url::encode("hello world");      // "hello%20world"
+mws::url::encode("a/b", /*encode_slash=*/false);  // "a/b"
+
+// 百分号解码
+mws::url::decode("hello%20world");     // "hello world"
+mws::url::decode("%E4%B8%AD%E6%96%87"); // "中文"
+
+// 拼 query string
+mws::url::make_query({{"a","1"},{"b","hello world"}});
+//   -> "a=1&b=hello%20world"
+
+// 解析 query string / form body
+auto q = mws::url::parse_query("a=1&b=hello%20world");
+//   -> [("a","1"), ("b","hello world")]
+```
+
+#### ⚠️ 「空格」的两种表示 —— 最容易踩的坑
+
+HTTP 里空格有两种表示，而且**两个规范不一样**：
+
+| 表示 | 适用场景 |
+|---|---|
+| `%20` | 通用百分号编码（RFC 3986），**所有地方都能用** |
+| `+` | 只在 `application/x-www-form-urlencoded` 里表示空格（HTML `<form>` 的默认格式） |
+
+**这两个不是互逆的**：
+
+```cpp
+mws::url::encode("a b");                    // "a%20b"  （总是用 %20）
+mws::url::decode("a%20b");                  // "a b"    ✅
+mws::url::decode("a+b", /*plus_as_space=*/true);   // "a b"  ✅
+mws::url::decode("a+b", /*plus_as_space=*/false);  // "a+b"  ← '+' 字面
+```
+
+`plus_as_space` **只影响 `+`**；`%20` 两种模式都解码成空格。
+
+**该怎么选**：
+
+| 场景 | `plus_as_space` | 原因 |
+|---|---|---|
+| 解析 query string (`?a=b`) | `false`（默认） | query 里 `+` 是字面加号 |
+| 解析 form-urlencoded body | `true` | form 约定 `+` = 空格 |
+| 解析 URL path | `false`（默认） | path 里 `+` 是字面加号 |
+
+mws 自己就是这么用的：
+- 服务端解析 form body → `parse_query(body, /*plus_as_space=*/true)`
+- 服务端解析 query → `parse_query(query, /*plus_as_space=*/false)`
+- 客户端发 form → `encode()`（用 `%20`，两边都认）
+
+### 7.7 Unix domain socket
+
+```cpp
+mws::Client cli("http://localhost");
+cli.unix_socket("/var/run/postgresql/.s.PGSQL.5432");
+```
+
+走 uSockets 的 `us_socket_context_connect_unix`，不占端口、不走 TCP 栈。
+
+### 7.8 客户端 WebSocket
+
+```cpp
+#include "mws_ws_client.hpp"
+
+mws::ws::WsClient ws("ws://127.0.0.1:8080/ws");
+
+ws.on_open([]() {
+    ws.send_text("hello");
+});
+ws.on_text([](std::string_view msg) {
+    std::cout << "recv: " << msg << "\n";
+});
+ws.on_binary([](std::string_view data) { /* ... */ });
+ws.on_close([](int code, std::string_view reason) {
+    std::cout << "closed: " << code << "\n";
+});
+ws.on_error([](std::string_view err) { /* ... */ });
+
+if (!ws.connect()) {
+    std::cerr << ws.last_error() << "\n";
+    return 1;
+}
+
+// 方式 A：阻塞收一条（带超时）
+if (auto msg = ws.recv(1000ms)) {
+    std::cout << "got: " << msg->payload << "\n";
+}
+
+// 方式 B：自己 poll
+while (ws.connected()) {
+    if (auto msg = ws.recv(50ms)) { /* ... */ }
+}
+
+ws.close();
+```
+
+支持 text / binary / ping / pong / close 帧，自动回应 ping。
+
+**子协议协商**（RFC 6455 §4.1）：
+
+```cpp
+mws::ws::WsClient ws("ws://127.0.0.1:8080/graphql");
+ws.subprotocols({"graphql-transport-ws", "graphql-ws"});
+ws.connect();
+std::cout << ws.subprotocol() << "\n";   // 服务端选中的
+```
+
+客户端会**严格校验**服务端返回的协议 —— 返回了不在候选列表里的协议，
+或者提了候选但服务端一个都没选，握手都会失败。
+
+**permessage-deflate 压缩**（RFC 7692）：
+
+```cpp
+mws::ws::WsClient ws("ws://127.0.0.1:8080/ws");
+ws.deflate(true);        // 握手时请求压缩
+ws.connect();
+if (ws.deflate_active()) {
+    // send_text / send_binary 会自动压缩
+}
+ws.send_text_uncompressed("raw");   // 单独这条不压缩
+```
+
+**服务端对应的配置**：
+
+```cpp
+mws::ws::SimpleWs ws(srv);
+ws.compression(uWS::CompressOptions::DEDICATED_COMPRESSOR);  // ⚠️ 必须在 route() 之前
+ws.route("/ws", { .on_message = ... });
+```
+
+⚠️ `ws.compression(...)` 一定要在 `ws.route(...)` **之前**调用
+—— `route()` 会把当时的配置固化进行为对象里。
+
+**服务端子协议**：
+
+```cpp
+// 方式 1：固定偏好顺序
+ws.route("/graphql", {
+    .subprotocols = {"graphql-transport-ws", "graphql-ws"},
+    .on_message = [](auto& c, std::string_view msg, bool) { /* ... */ },
+});
+
+// 方式 2：自定义选择逻辑
+ws.route("/custom", {
+    .on_negotiate = [](std::string_view offered, std::string& selected) {
+        if (std::string(offered).find("json-rpc") != std::string::npos) {
+            selected = "json-rpc";
+            return true;
+        }
+        return false;   // 拒绝握手（HTTP 400）
+    },
+});
+```
+
+handler 里可以读：
+`c.subprotocol()`（协商结果）、`c.offered_protocols()`（客户端原始候选列表）。
+
+**服务端消息类型：两种写法**
+
+`on_message` 的第三个参数是 `bool is_text`（历史 API），
+`on_message_typed` 用的是 `mws::ws::MsgType` —— 和客户端的 `WsMessage` 一致：
+
+```cpp
+ws.route("/ws", {
+    // 旧写法（bool）
+    .on_message = [](auto& c, std::string_view msg, bool is_text) { /* ... */ },
+
+    // 新写法（MsgType，和客户端统一）
+    .on_message_typed = [](auto& c, std::string_view msg, mws::ws::MsgType type) {
+        if (type == mws::ws::MsgType::binary) {
+            c.send_binary("binary payload");
+        }
+    },
+});
+```
+
+两个可以**同时设**，都会被调用（`on_message` 先）。
+新代码建议用 `on_message_typed` —— 两端词汇统一，不用记「bool 是 true 还是 false」。
+
+---
+
+## 八、C++26 反射 JSON
+
+### 8.0 两条路径：反射（省事） vs ADL（通用）
+
+JSON 序列化有**两条独立**的路径，**任选其一**：
+
+| | **路径 A：C++26 反射** | **路径 B：ADL 自由函数** |
+|---|---|---|
+| 需要写代码吗 | ❌ 不用 | ✅ 每个类型写 1~2 个函数 |
+| 编译器要求 | GCC 16+ 且 `-freflection` | **任何 C++17+ 编译器** |
+| 支持的类型 | 聚合体（public 成员） | **任何类型**（含非聚合体） |
+| 字段名怎么定 | 成员名 | 你自己定 |
+| 适合 | 纯数据 DTO | 有特殊逻辑 / 老编译器 / 非聚合体 |
+
+**两条路径可以混用** —— 反射能处理的自定义类型走反射，
+不能处理的走 ADL，互不干扰。
+
+#### 路径 A：反射（推荐）
+
+```cpp
+struct User {
+    int id;
+    std::string name;
+    std::vector<std::string> tags;
+};
+
+res.json(User{1, "alice", {"admin"}});
+// -> {"id":1,"name":"alice","tags":["admin"]}
+
+// 反序列化
+auto u = mws::json::from_json<User>(body);
+```
+
+反射路径的规则：
+- 类型必须是**聚合体**（aggregate），成员都是 public
+- 字段名 = 成员名，不能自定义
+- **缺失字段**保留默认值（`T tmp{}` 后再逐个覆盖）
+- **类型不匹配**抛 `std::runtime_error`
+- **未知字段**忽略
+
+> ⚠️ 反射是**可选增强**，不是必需。
+> 编译期用宏 `MWS_HAS_CPP26_REFLECTION` 判断（1 = 可用，0 = 不可用）。
+
+#### 路径 B：ADL 自由函数（任何编译器都可用）
+
+在**类型所在的命名空间**里提供自由函数（ADL 规则）：
+
+```cpp
+namespace app {
+
+struct Money {
+    long long cents;
+};
+
+// 序列化
+inline void serialize(std::string& out, const Money& m) {
+    out += "{\"cents\":";
+    out += std::to_string(m.cents);
+    out += "}";
+}
+
+// 反序列化（可选 —— 不写就只有序列化）
+inline void from_json(const mws::json::JsonValue& j, Money& m) {
+    if (const auto* v = j.find("cents")) {
+        m.cents = static_cast<long long>(v->number);
+    }
+}
+
+}  // namespace app
+
+// 用起来和反射完全一样
+std::string s = mws::json::to_json(app::Money{1999});
+// -> {"cents":1999}
+```
+
+⚠️ **两个方向是独立的** —— 写了 `serialize()` 不等于自动有 `from_json()`，
+需要反序列化就得自己写 `from_json()`。
+
+也支持 `to_json(const T& v, std::string& out)` 这个签名（参数顺序相反）。
+
+### 8.0.1 怎么知道我的编译器有没有反射？
+
+```cpp
+#if MWS_HAS_CPP26_REFLECTION
+    // 反射可用
+#else
+    // 走 ADL
+#endif
+```
+
+CMake 会自动探测（`check_cxx_compiler_flag("-freflection" ...)`），
+不需要你手动配。
+
+**GCC 16+ 必须加 `-freflection`** —— 只写 `-std=c++26` 不够。
+CMake 已经处理好了；如果你手写编译命令，记得带上。
+
+升级 GCC 后**不需要改代码**：门控是 `>= 202506L` 的下限判断，
+不是精确匹配，编译器报更高的值会自动启用。
+
+### 8.0.2 忘了写 serialize 怎么办？
+
+会得到一个**编译错误**（不是运行时才炸），并且错误信息会告诉你有哪几个方案：
+
+```
+error: static assertion failed: mws: 该类型无法序列化为 JSON。
+  方案 1（推荐，任何编译器都可用）：为该类型提供自由函数（ADL 可找到）：
+      inline void serialize(std::string& out, const YourType& v) { ... }
+    ...
+  方案 3：使用 C++26 原生反射 —— 要求编译器支持且开启反射
+    （GCC 16+ 需加 -freflection；当前构建 MWS_HAS_CPP26_REFLECTION = 0，本构建不支持）。
+```
+
+**这是设计如此** —— 宁可编译期报错，也不要静默写出错误的 JSON。
+
+### 8.1 JSON DOM（手动解析时用）
+
+不需要反射时，可以直接用 DOM 手动取字段。
+`JsonValue` 的字段是 public 的，但**建议用类型化访问器** ——
+直接读 `v.number` 的话，类型不对会**静默**读到错的值
+（字符串 JSON 里塞了 `"number"`，读到的是 `0.0`，看不出来）。
+
+```cpp
+#include "mws_json.hpp"
+
+mws::detail::JsonParser parser(body);
+auto dom = parser.parse();        // 也可以 mws::detail::from_json<JsonValue>(body)
+
+// ---- 类型判断 ----
+dom.is_object();  dom.is_array();  dom.is_string();
+dom.is_number();  dom.is_bool();   dom.is_null();
+
+// ---- 类型化取值（类型不对返回 nullopt）----
+auto n = dom.as_number();              // std::optional<double>
+auto s = dom.as_string();              // std::optional<std::string_view>
+auto b = dom.as_bool();                // std::optional<bool>
+
+// ---- 带默认值的版本（类型不对就用 fallback）----
+double n2 = dom.as_number(0.0);
+std::string_view s2 = dom.as_string("default");
+
+// ---- 数组 / 对象（类型不对返回空容器）----
+const auto& arr = dom.as_array();
+const auto& obj = dom.as_object();     // vector<pair<string, JsonValue>>
+
+// ---- 按 key / 按路径找 ----
+const JsonValue* user = dom.find("user");
+const JsonValue* name = dom.at_path("user.profile.name");   // nullptr = 找不到
+```
+
+> `at_path` 用点号分隔路径；中间任一段不是对象就返回 `nullptr`（不抛异常）。
+
+---
+
+## 八·五、日期时间工具（`mws_time.hpp`）
+
+独立头文件，**零依赖**（只用 `std::chrono`），不拖进 uWebSockets：
+
+```cpp
+#include "mws_time.hpp"
+```
+
+### HTTP 日期（RFC 7231 的 IMF-fixdate）
+
+HTTP 里所有日期头都是这个固定格式 —— 手写每次都要处理闰年、月份天数、
+GMT 拼写，这里一次做对：
+
+```cpp
+using namespace mws::time;
+
+// 格式化
+auto now = time::now();
+std::string s = time::format_http(now);
+// "Sat, 05 Dec 2026 20:36:00 GMT"
+
+// 解析（支持 RFC 7231 要求接收方必须支持的两种格式 + asctime）
+auto t = time::parse_http("Sun, 06 Nov 1994 08:49:37 GMT");   // optional<sys_time>
+auto t2 = time::parse_http("Sunday, 06-Nov-94 08:49:37 GMT");  // RFC 850
+auto t3 = time::parse_http("Sun Nov  6 08:49:37 1994");         // asctime
+```
+
+> 解析失败返回 `std::nullopt`（不抛异常）。
+> 非法日期（如 `31 Feb`、非闰年的 `29 Feb`）会被拒绝。
+
+### ISO 8601 / RFC 3339
+
+```cpp
+std::string iso = time::format_iso8601(now);        // "2026-12-05T20:36:00Z"
+std::string iso2 = time::format_iso8601_ms(now);     // "2026-12-05T20:36:00.123Z"
+
+auto t = time::parse_iso8601("2026-12-05T20:36:00+08:00");   // 自动换算成 UTC
+auto t2 = time::parse_iso8601("2026-12-05");                  // 只有日期
+```
+
+### 时长解析 / 格式化
+
+```cpp
+auto d = time::parse_duration("2h30m");     // 9000000 毫秒
+auto d2 = time::parse_duration("500ms");
+auto d3 = time::parse_duration("1.5h");
+auto d4 = time::parse_duration("90");       // 无单位 -> 秒
+
+std::string s = time::format_duration(d);   // "2h 30m"
+std::string s2 = time::format_duration(d2);  // "500ms"
+```
+
+支持单位：`ms` / `s` / `m` / `h` / `d` / `w`（大小写不敏感，支持小数）。
+格式不对返回 `std::nullopt`。
+
+### 其它
+
+```cpp
+int64_t ts = time::unix_seconds(now);       // Unix 时间戳
+auto t = time::from_unix_seconds(1764956160);
+std::string_view wd = time::weekday_name(now);   // "Saturday"
+int doy = time::day_of_year(now);                // 一年中的第几天（1..366）
+```
+
+> **只处理 UTC**。HTTP 头里的日期一律是 GMT，零依赖做不到本地时区。
+> 需要本地时间请自己用 `std::chrono::localtime`
+> （⚠️ MinGW / MSVC 上它**不是线程安全的**）。
+
+---
+
+## 八·六、配置解析（`mws_config.hpp`）
+
+独立头文件，**零依赖**，不拖进 uWebSockets：
+
+```cpp
+#include "mws_config.hpp"
+```
+
+### 环境变量：类型安全 + 全量错误收集
+
+```cpp
+using namespace mws::config;
+
+auto cfg = config::from_env();
+
+int         port   = cfg.get_int("PORT", 8080);
+std::string host   = cfg.get_str("HOST", "0.0.0.0");
+bool        debug  = cfg.get_bool("DEBUG", false);
+double      ratio  = cfg.get_double("RATIO", 1.0);
+std::vector<std::string> allow = cfg.get_list("ALLOW_HOSTS");  // "a,b,c"
+
+// 必填项：缺失就记错误
+std::string secret = cfg.require_str("SECRET");
+
+// 一次性看到所有问题
+if (!cfg.ok()) {
+    std::fprintf(stderr, "配置错误: %s\n", cfg.error_text().c_str());
+    // 配置错误: PORT: 不是合法整数: abc; SECRET: 缺少必填配置项
+    return 1;
+}
+```
+
+> **设计要点**：`get_*` 在出错时会**记录错误**而不是静默返回默认值 ——
+> 这样「查 20 项，最后统一看 `ok()`」能一次报全所有问题，
+> 而不是改一个错一次。
+> 只想「试探性读一下」就用 `try_int()` / `try_str()` 等（不记录错误）。
+
+### `.env` 文件
+
+```cpp
+auto cfg = config::from_dotenv(".env");
+```
+
+支持的格式：
+
+```ini
+# 注释
+KEY=value
+KEY="双引号的值"        # 引号会被去掉
+KEY='单引号的值'        # 引号会被去掉
+export KEY=value        # export 前缀会被忽略
+EMPTY=                  # 空值
+KEY=value # 行尾注释    # 引号外的 # 是注释
+```
+
+### INI 风格（带段落）
+
+```cpp
+auto cfg = config::from_ini("config.ini");
+```
+
+```ini
+[server]
+port = 8080
+host = 0.0.0.0
+
+[db]
+url = postgres://localhost/app
+```
+
+段落内的键有两种取法：`"server.port"` 和 `"server_port"`（下划线别名）。
+
+### 多来源合并（优先级）
+
+```cpp
+// 环境变量 > .env > INI
+auto cfg = config::from_all(".env", "config.ini");
+
+// 或者手动合并
+Config cfg;
+cfg.merge(config::ini_source("config.ini"));     // 最低
+cfg.merge(config::dotenv_source(".env"));
+cfg.merge(config::env_source());                  // 最高（不覆盖已有的）
+```
+
+### 声明式校验
+
+```cpp
+auto r = config::Validator()
+            .require("SECRET", config::req_str().min_len(16))
+            .require("PORT",   config::req_int().range(1, 65535))
+            .require("MODE",   config::req_str().one_of({"fast", "slow"}))
+            .optional("TIMEOUT", config::req_int())
+            .optional_with_default("DEBUG", config::req_bool(), "false")
+            .run(cfg);
+
+if (!r.ok()) {
+    std::fprintf(stderr, "%s\n", r.error_text().c_str());
+    return 1;
+}
+int port = r.get_int("PORT");   // 校验通过，类型确定
+```
+
+可用的约束：`.min_len(n)` / `.max_len(n)` / `.range(lo, hi)` /
+`.one_of({...})` / `.default_value(v)` / `.message("...")` / `.allow_empty()`。
+
+### 简版入口：`mws::env`
+
+只需要读一两个环境变量时用这个（不记录错误，类型不对就返回 fallback）：
+
+```cpp
+#include "mws.hpp"   // mws::env 已经内建
+
+int port = mws::env::get_int("PORT", 8080);
+bool dbg = mws::env::get_bool("DEBUG", false);
+```
+
+---
+
+## 九、构建
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+**依赖已全部本地化，默认离线构建，不需要联网。**
+
+`vendor/` 里放着头文件 + 预编译静态库：
+
+| 目录 | 内容 |
+|------|------|
+| `vendor/include/uWebSockets/` | uWebSockets 头文件（HTTP / WebSocket） |
+| `vendor/include/uSockets/` | uSockets 头文件（事件循环） |
+| `vendor/include/zlib/` | zlib 头文件 |
+| `vendor/include/libuv/` | libuv 头文件（Windows poll 后端） |
+| `vendor/include/brotli/` | brotli 头文件（`Content-Encoding: br`） |
+| `vendor/include/zstd/` | zstd 头文件（`Content-Encoding: zstd`） |
+| `vendor/lib/*.a` | 上面这些库的预编译静态库 |
+
+依赖版本：
+
+| 依赖 | 版本 |
+|------|------|
+| uSockets | v0.8.8 |
+| uWebSockets | v20.81.0 |
+| zlib | v1.3.1 |
+| libuv | v1.51.0 |
+| brotli | v1.1.0 |
+| zstd | v1.5.7 |
+
+> **注意**：静态库和编译器的 ABI 绑定（当前是 MinGW GCC x86-64 / Release）。
+> 换编译器（MSVC / Clang）或者换架构，需要重新生成 `vendor/`：
+>
+> ```bash
+> powershell -ExecutionPolicy Bypass -File tools/build_vendor.ps1
+> ```
+>
+> 该脚本会联网拉源码、编译出静态库并刷新 `vendor/`。
+> 平时不用跑 —— 仓库里已经有现成的 `vendor/`。
+
+**Windows 说明**：uSockets 在 Windows 上没有内置 poll 后端，CMake 已配置走 libuv。
+
+<details>
+<summary>想改回「联网自动拉源码编译」？</summary>
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DMWS_VENDORED_DEPS=OFF
+```
+
+这时 CMake 会用 `FetchContent` 拉源码自己编（首次需联网）。
+</details>
+
+---
+
+## 九·五、发布（单头文件 + 单静态库）
+
+服务端和客户端**合并成一个** `mws.hpp`。
+
+```bash
+cmake --build build --target release
+```
+
+产物在 `build/release/`：
+
+```
+build/release/
+├── include/
+│   ├── mws.hpp          单头文件（服务端 + 客户端全在里面）
+│   ├── uWebSockets/     uWebSockets 头文件
+│   ├── uSockets/        uSockets 头文件
+│   ├── brotli/          brotli 头文件
+│   ├── zlib.h zstd.h ... zlib / zstd 头文件（平铺）
+│   └── logger.hpp       自研日志库
+├── lib/
+│   └── libmws.a         单静态库（含 uSockets / libuv / zlib / brotli / zstd）
+└── README.md            发布说明
+```
+
+用法：
+
+```cmake
+add_executable(myapp main.cpp)
+target_include_directories(myapp PRIVATE mws_release/include)
+target_link_directories(myapp PRIVATE mws_release/lib)
+target_link_libraries(myapp PRIVATE mws
+    ws2_32 iphlpapi advapi32 userenv psapi dbghelp shell32 ole32 user32)
+```
+
+```cpp
+#include "mws.hpp"   // 一个头文件，服务端 + 客户端都有
+```
+
+```cpp
+// 服务端
+mws::Server srv;
+srv.get("/ping", [](const mws::Req&, mws::Res& res) {
+    res.json(std::map<std::string, int>{{"pong", 1}});
+});
+srv.run("127.0.0.1", 8080);
+
+// 客户端
+mws::Client cli("http://127.0.0.1:8080");
+auto resp = cli.get("/ping");
+```
+
+> **纯客户端场景**（爬虫 / 调用第三方 API / CI 脚本）如果不想拖进
+> uWebSockets，源码树里的 `include/mws/mws_client.hpp` 仍然可以单独用。
+> 发布包里为了「一个文件」的简洁性，把客户端也合并进来了。
+
+**实现要点**（`tools/release.cmake` + `tools/amalgamate.cmake`）：
+
+- 按**拓扑序**合并 `include/mws/*.hpp`（19 个模块），
+  内联本地 include，保留外部 `<...>`。
+- 每个模块包在自己的 `#ifndef MWS_MOD_XXX` guard 里 ——
+  这样用户即使同时 include 发布的 `mws.hpp` 和源码树的 `mws_client.hpp`
+  （两边共享 `str / url / http / json`），也不会重复定义。
+- 合并时清掉 UTF-8 BOM（源文件带 BOM，合并后会出现在文件中间导致编译失败）。
+- `libmws.a` 是**打平**的：先解包所有 `.a` 的成员再重新打包 ——
+  直接 `ar rcs out.a a.a b.a` 会得到嵌套归档，GNU ld 找不到里面的符号。
+- 生成后**自动跑冒烟测试**（`tests/release/smoke_test.cpp`）：
+  只用产物编译 + 链接 + 跑端到端请求，产物不可用则构建失败。
+
+---
+
+## 十、测试
+
+```bash
+cmake --build build
+cd build
+./client_test          # HTTP 客户端              28
+./stream_test          # 服务端流式 / SSE / Range  41
+./stream_client_test   # 客户端流式响应            37
+./sse_hub_test         # SSE Hub / Last-Event-ID  49
+./validate_test        # 校验 DSL                 50
+./pool_test            # 连接池                   32
+./ws_client_test       # 客户端 WebSocket         33
+./ws_proto_test        # WS 子协议 + 压缩         35
+./aspect_test          # 后置切面                 38
+./router_test          # 路由约束                 49
+./compress_test        # 压缩 + Vary 累加        88
+./feature2_test        # 拦截器 / 自定义方法       14
+./snapshot_test        # 请求元数据快照            32
+./multipart_test       # multipart 流式解析        36
+./multipart_parser_test # multipart 解析器单元测试  43
+./client_enhanced_test # 重试 / Cookie jar         26
+./proxy_test           # HTTP CONNECT 代理         13
+./sdk_fixes_test       # SDK 易用性 / Bug 修复     71
+./http_test            # HTTP 语义 / 字符串工具   98
+./http_proto_test      # 协议辅助函数（纯函数）    70
+./typed_test           # 带类型取值               31
+./cors_test            # CORS 中间件              36
+./ratelimit_gc_test    # 限流器 GC（内存泄漏防护） 49
+./ratelimit_ip_test    # 按 IP 限流（429 真的生效）14
+./json_robust_test     # JSON 健壮性              89
+./decompress_test      # 内容解码 / 解压炸弹防护   52
+./redirect_test        # 客户端重定向 URL 解析     21
+./ws_robust_test       # WS 客户端协议健壮性      17
+./signal_test          # 退出信号（只跑一次）      8
+```
+
+自动化的测试合计 **1237 个断言全部通过**（30 个测试二进制，0 失败）。
+另外还有一批**手动演示服务器**（启动后阻塞，Ctrl+C 退出）：
+`demo` / `feature_test` / `audit_test` / `m5_test` / `ws_test` /
+`ratelimit_test` / `logging_test` / `bench_test`。
+
+> `run_tests.ps1` 会**自动跳过**上面这些手动服务器 ——
+> 判定方式是扫描源码：有 `run("127.0.0.1", ...)` 调用**且**没有
+> `std::thread`（= 会一直挂着），就跳过并打印 `SKIP` 原因。
+> 不用手工维护名单。
+
+一键跑全部测试（Windows）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run_tests.ps1
+```
+
+一键全功能演示 + 自检：
+
+```bash
+./mws_demo --selftest     # 28 项自检，覆盖服务端/客户端/WS/SSE/校验/约束/AOP
+./mws_demo                # 交互式启动（Ctrl+C 退出）
+```
+
+`demo` / `feature_test` / `audit_test` / `m5_test` / `ws_test` /
+`ratelimit_test` / `logging_test` / `bench_test` 是**手动演示服务器**
+（启动后阻塞，用 Ctrl+C 退出）。
+
+---
+
+## 十·五、最近一轮优化（API 一致性 / 易用性）
+
+这一轮不改行为，只**补齐 API 家族**和**消除易踩的坑**。
+
+### 1. `ConnectionPool` 补全转发方法
+
+以前池里**缺**几个 `Client` 上有的方法 —— 用池的代码只能绕开池，
+或者自己手写一遍转发。现在池**完整转发**：
+
+```cpp
+pool.options("/x");                        // 以前没有
+pool.connect("/x");                        // 以前没有
+pool.trace("/x");                          // 以前没有
+pool.post_form("/x", {{"a","1"}});         // 以前没有
+pool.post_multipart("/x", form);           // 以前没有
+pool.stream_request("POST", "/x", cb);     // 以前没有（只能 GET 流式）
+```
+
+### 2. `Client::request()` 的参数顺序歧义 —— 已消除
+
+**这是本轮最重要的 bug 修复。**
+
+以前 `Client` 上有**两个** `request()` 重载，参数顺序**相反**：
+
+```cpp
+// 公开的那个
+request(method, path, body, headers, content_type, auth)
+
+// 内部的那个（private）
+request(method, path, body, headers, auth, content_type)
+```
+
+两个只靠参数类型区分。写下面这种代码 ——
+
+```cpp
+cli.request("GET", "/x", "", {}, "application/json");
+```
+
+—— `content_type` 会被**隐式转换成 `AuthInfo`**，
+**编译通过**，但语义完全错了（Content-Type 没设，认证信息错了）。
+
+现在内部那个改名成 `request_impl`（私有），**只剩一个 `request()`**，
+不可能再搞混：
+
+```cpp
+// 唯一公开的 request()，content_type 在 auth 前面
+cli.request(method, path, body, headers, content_type, auth);
+```
+
+### 3. 流式路由支持路由元数据 / 切面
+
+以前 `stream_post` 等**不接受尾参** —— 加不了 `.tag()` / `.summary()`，
+也不支持切面。现在和普通路由完全一致：
+
+```cpp
+srv.stream_post("/upload", handler, .tag("files").summary("上传文件"));
+```
+
+另外**分组里也能用**流式路由了（前缀自动拼上）：
+
+```cpp
+auto api = srv.group("/api/v1");
+api.stream_post("/upload", handler);   // -> /api/v1/upload
+```
+
+### 4. WebSocket 服务端支持 `MsgType`
+
+以前服务端 `on_message` 第三个参数是 `bool is_text`，
+而**客户端**用的是 `MsgType` —— 两套词汇，容易记混。
+现在服务端多了一个 `on_message_typed`（用 `MsgType`，和客户端统一）：
+
+```cpp
+ws.route("/ws", {
+    .on_message_typed = [](auto& c, std::string_view msg, mws::ws::MsgType type) {
+        if (type == mws::ws::MsgType::binary) { /* ... */ }
+    },
+});
+```
+
+`on_message`（bool）**保留** —— 完全向后兼容，两个可以同时设。
+
+### 5. `JsonValue` 类型化访问器
+
+`JsonValue` 的字段是 public 的。直接读 `v.number` 的话，
+类型不对会**静默**读到错的值（字符串 JSON 里塞了 `"number"`，
+读到的是 `0.0`，根本看不出来）。
+
+现在有一组类型化访问器，**类型不匹配返回 `nullopt`**：
+
+```cpp
+auto n = dom.as_number();              // optional<double>
+auto s = dom.as_string();              // optional<string_view>
+double n2 = dom.as_number(0.0);        // 带默认值
+const JsonValue* name = dom.at_path("user.profile.name");  // nullptr = 找不到
+```
+
+### 6. `Client` 补 `connect()` / `trace()`
+
+```cpp
+cli.connect("/host:443");   // CONNECT —— 建隧道（配合 proxy()）
+cli.trace("/x");            // TRACE —— 诊断用
+```
+
+### 7. `url::` 的文档补齐（空格到底怎么表示）
+
+`%20` 和 `+` **不是互逆的** —— 详见 [7.6·二](#76二url-编解码-mwsurl)。
+
+---
+
+## 十一、已知限制
+
+| 限制 | 说明 |
+|---|---|
+| 无 HTTPS / HTTP/2 | 按需求明确不做，请用反代 |
+| 无 Cookie 签名 / Session | 应用层自行实现（cookie jar 只做存取，不做签名） |
+| 无数据库层 | 按需求明确不做 |
+| 无模板引擎 | 应用层自行选择 |
+| 无内建 Prometheus 指标 | 需要的话可以自己在 `srv.after` 里埋点 |
+| `Res::sse()` 的 session 不能活得比 socket 久 | 客户端断开后会自动置位，务必检查 `closed()` |
+| C++26 反射**不是必需的** | 编译器不支持反射（或没加 `-freflection`）时，用 ADL 自由函数 `serialize()` / `from_json()` 即可 —— 功能完全等价，见 [八、](#八c26-反射-json)。JSON 的其他能力（DOM、解析、压缩）**不受影响** |
+
+---
+
+## 十二、与 cpp-httplib 的对比
+
+见 [COMPARISON_httplib.md](COMPARISON_httplib.md)。

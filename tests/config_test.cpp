@@ -1,0 +1,367 @@
+// ===========================================================================
+// config_test.cpp —— mws_config.hpp 单元测试
+//
+// 验证点：
+//   * 类型安全读取（int / double / bool / str / list）
+//   * 全量错误收集（一次报出所有问题）
+//   * .env 解析（引号 / 注释 / export / 空值）
+//   * INI 解析（段落 / 别名 / 注释）
+//   * 声明式校验（Validator）
+//   * 优先级合并（env > dotenv > ini）
+// ===========================================================================
+
+#include "mws/mws_config.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+using namespace mws;
+using namespace mws::config;
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, desc)                                                       \
+    do {                                                                        \
+        if (cond) { ++g_pass; }                                                 \
+        else {                                                                 \
+            ++g_fail;                                                           \
+            std::printf("  [FAIL] %s\n", desc);                                 \
+            std::printf("         at %s:%d\n", __FILE__, __LINE__);              \
+        }                                                                       \
+    } while (0)
+
+#define CHECK_EQ(a, b, desc)                                                    \
+    do {                                                                        \
+        auto _a = (a);                                                          \
+        auto _b = (b);                                                          \
+        if (_a == _b) { ++g_pass; }                                            \
+        else {                                                                 \
+            ++g_fail;                                                           \
+            std::printf("  [FAIL] %s\n", desc);                                 \
+            std::printf("         at %s:%d\n", __FILE__, __LINE__);              \
+        }                                                                       \
+    } while (0)
+
+// 字符串专用（带实际值输出）
+#define CHECK_STR(a, b, desc)                                                   \
+    do {                                                                        \
+        auto _a = (a);                                                          \
+        auto _b = (b);                                                          \
+        if (_a == _b) { ++g_pass; }                                            \
+        else {                                                                 \
+            ++g_fail;                                                           \
+            std::printf("  [FAIL] %s\n", desc);                                 \
+            std::printf("         got:      %s\n", std::string(_a).c_str());     \
+            std::printf("         expected: %s\n", std::string(_b).c_str());     \
+            std::printf("         at %s:%d\n", __FILE__, __LINE__);              \
+        }                                                                       \
+    } while (0)
+
+// ---------------------------------------------------------------------------
+static void test_basic_types() {
+    std::printf("test_basic_types\n");
+    Source src;
+    src["PORT"] = "8080";
+    src["RATIO"] = "0.75";
+    src["DEBUG"] = "true";
+    src["NAME"] = "hello";
+    src["LIST"] = "a, b ,c";
+    src["BAD_INT"] = "notanumber";
+
+    Config cfg(src);
+
+    CHECK(cfg.has("PORT"), "has PORT");
+    CHECK(!cfg.has("NOPE"), "has NOPE == false");
+    CHECK(cfg.size() == 6, "size == 6");
+
+    CHECK_STR(cfg.get_str("NAME"), std::string("hello"), "get_str");
+    CHECK_EQ(cfg.get_int("PORT", 1), 8080, "get_int");
+    CHECK(cfg.get_double("RATIO", 0.0) == 0.75, "get_double");
+    CHECK(cfg.get_bool("DEBUG", false) == true, "get_bool");
+
+    // 缺失 -> fallback
+    CHECK_STR(cfg.get_str("MISSING", "def"), std::string("def"), "缺失用 fallback");
+    CHECK(cfg.get_int("MISSING", 42) == 42, "缺失 int fallback");
+
+    // try_* 不记错误
+    CHECK(!cfg.try_int("MISSING").has_value(), "try_int 缺失返回 nullopt");
+    CHECK(!cfg.try_int("BAD_INT").has_value(), "try_int 非法返回 nullopt");
+
+    // 列表
+    auto list = cfg.get_list("LIST");
+    CHECK(list.size() == 3, "列表 3 项");
+    if (list.size() == 3) {
+        CHECK_STR(list[0], std::string("a"), "列表 0");
+        CHECK_STR(list[1], std::string("b"), "列表 1");
+        CHECK_STR(list[2], std::string("c"), "列表 2");
+    }
+    CHECK(cfg.get_list("MISSING").empty(), "缺失列表为空");
+}
+
+// ---------------------------------------------------------------------------
+static void test_error_collection() {
+    std::printf("test_error_collection\n");
+    Source src;
+    src["BAD_INT"] = "xyz";
+    src["BAD_BOOL"] = "maybe";
+
+    Config cfg(src);
+    // 故意触发多个错误（结果不用，但会记录错误）
+    (void)cfg.get_int("MISSING1");
+    (void)cfg.get_int("BAD_INT");
+    (void)cfg.get_bool("MISSING2");
+    (void)cfg.get_bool("BAD_BOOL");
+
+    CHECK(!cfg.ok(), "有错误时 ok() == false");
+    CHECK(cfg.error_count() == 4, "错误数 == 4");
+
+    // 错误信息可读
+    std::string txt = cfg.error_text();
+    CHECK(txt.find("MISSING1") != std::string::npos, "错误文本含键名");
+    CHECK(txt.find("不是合法整数") != std::string::npos, "错误文本含原因");
+
+    // JSON 格式合法
+    std::string js = cfg.error_json();
+    CHECK(js.front() == '[' && js.back() == ']', "错误 JSON 是数组");
+    CHECK(js.find("\"key\"") != std::string::npos, "错误 JSON 含 key 字段");
+
+    // 清空
+    cfg.clear_errors();
+    CHECK(cfg.ok(), "clear_errors 后 ok()");
+}
+
+// ---------------------------------------------------------------------------
+static void test_dotenv_parsing() {
+    std::printf("test_dotenv_parsing\n");
+    std::string text =
+        "# 这是注释\n"
+        "KEY1=value1\n"
+        "KEY2=\"带引号\"\n"
+        "KEY3='单引号'\n"
+        "export KEY4=exported\n"
+        "KEY5=\n"
+        "KEY6=value with spaces\n"
+        "KEY7=value # 行尾注释\n"
+        "KEY8=has#hash\n"
+        "\n"
+        "   \n"
+        "  SPACED  =  trimmed  \n";
+
+    std::vector<ConfigError> errs;
+    Source src = parse_dotenv(text, &errs);
+
+    CHECK(errs.empty(), "无解析错误");
+    CHECK_STR(src["KEY1"], std::string("value1"), "KEY1");
+    CHECK_STR(src["KEY2"], std::string("带引号"), "KEY2 去双引号");
+    CHECK_STR(src["KEY3"], std::string("单引号"), "KEY3 去单引号");
+    CHECK_STR(src["KEY4"], std::string("exported"), "KEY4 去 export 前缀");
+    CHECK_STR(src["KEY5"], std::string(""), "KEY5 空值");
+    CHECK_STR(src["KEY6"], std::string("value with spaces"), "KEY6 保留空格");
+    CHECK_STR(src["KEY7"], std::string("value"), "KEY7 去行尾注释");
+    CHECK_STR(src["KEY8"], std::string("has#hash"), "KEY8 # 不是注释");
+    CHECK_STR(src["SPACED"], std::string("trimmed"), "SPACED 去空格");
+    CHECK(src.size() == 9, "共 9 项");
+
+    // 非法行
+    std::vector<ConfigError> errs2;
+    Source src2 = parse_dotenv("GOOD=1\nBADLINE\n=novalue\n", &errs2);
+    CHECK(errs2.size() == 2, "2 个错误行");
+    CHECK(src2.size() == 1, "只保留 1 个合法项");
+    CHECK_STR(src2["GOOD"], std::string("1"), "GOOD 保留");
+}
+
+// ---------------------------------------------------------------------------
+static void test_ini_parsing() {
+    std::printf("test_ini_parsing\n");
+    std::string text =
+        "; 注释\n"
+        "# 也是注释\n"
+        "global_key = gv\n"
+        "\n"
+        "[server]\n"
+        "port = 8080\n"
+        "host = 0.0.0.0\n"
+        "\n"
+        "[db]\n"
+        "url = postgres://localhost/app\n"
+        "pool = 10\n";
+
+    std::vector<ConfigError> errs;
+    Source src = parse_ini(text, &errs);
+
+    CHECK(errs.empty(), "无解析错误");
+    CHECK_STR(src["global_key"], std::string("gv"), "段落外键");
+    CHECK_STR(src["server.port"], std::string("8080"), "server.port");
+    CHECK_STR(src["server.host"], std::string("0.0.0.0"), "server.host");
+    CHECK_STR(src["db.url"], std::string("postgres://localhost/app"), "db.url");
+
+    // 下划线别名
+    CHECK_STR(src["server_port"], std::string("8080"), "server_port 别名");
+    CHECK_STR(src["db_pool"], std::string("10"), "db_pool 别名");
+}
+
+// ---------------------------------------------------------------------------
+static void test_alias() {
+    std::printf("test_alias\n");
+    Source src;
+    src["server.port"] = "9000";
+    Config cfg(src);
+    cfg.alias("PORT", "server.port");
+    CHECK(cfg.get_int("PORT", 1) == 9000, "别名能取到值");
+}
+
+// ---------------------------------------------------------------------------
+static void test_merge_priority() {
+    std::printf("test_merge_priority\n");
+    Source low;
+    low["A"] = "low";
+    low["ONLY_LOW"] = "1";
+
+    Source high;
+    high["A"] = "high";
+
+    Config cfg;
+    cfg.merge(low);
+    cfg.merge(high);
+
+    // 先到先得 -> low 胜出（因为 low 先 merge）
+    CHECK_STR(cfg.get_str("A"), std::string("low"), "先 merge 的优先");
+    CHECK_STR(cfg.get_str("ONLY_LOW"), std::string("1"), "只在一个来源的键");
+
+    // set() 是覆盖
+    cfg.set("A", "forced");
+    CHECK_STR(cfg.get_str("A"), std::string("forced"), "set 覆盖");
+}
+
+// ---------------------------------------------------------------------------
+static void test_validator() {
+    std::printf("test_validator\n");
+    Source src;
+    src["SECRET"] = "0123456789abcdef";   // 16 字符
+    src["PORT"] = "8080";
+    src["MODE"] = "fast";
+    src["TIMEOUT"] = "30";
+
+    Config cfg(src);
+
+    auto r = Validator()
+                 .require("SECRET", req_str().min_len(16))
+                 .require("PORT", req_int().range(1, 65535))
+                 .require("MODE", req_str().one_of({"fast", "slow"}))
+                 .optional("TIMEOUT", req_int())
+                 .optional_with_default("DEBUG", req_bool(), "false")
+                 .run(cfg);
+
+    CHECK(r.ok(), "校验通过");
+    CHECK_STR(r.get_str("SECRET"), std::string("0123456789abcdef"), "SECRET");
+    CHECK(r.get_int("PORT") == 8080, "PORT");
+    CHECK(r.get_bool("DEBUG") == false, "DEBUG 用默认值");
+
+    // 失败情况
+    Source bad;
+    bad["SECRET"] = "short";
+    bad["PORT"] = "99999";
+    bad["MODE"] = "medium";
+    Config cfg2(bad);
+
+    auto r2 = Validator()
+                  .require("SECRET", req_str().min_len(16))
+                  .require("PORT", req_int().range(1, 65535))
+                  .require("MODE", req_str().one_of({"fast", "slow"}))
+                  .run(cfg2);
+
+    CHECK(!r2.ok(), "校验失败");
+    CHECK(r2.error_count() == 3, "3 个错误");
+    CHECK(r2.error_text().find("SECRET") != std::string::npos, "错误含 SECRET");
+
+    // 缺失必填项
+    Source empty;
+    Config cfg3(empty);
+    auto r3 = Validator().require("NOPE", req_str()).run(cfg3);
+    CHECK(!r3.ok(), "缺失必填项失败");
+    CHECK(r3.error_count() == 1, "1 个错误");
+
+    // 类型不匹配
+    Source badtype;
+    badtype["N"] = "abc";
+    Config cfg4(badtype);
+    auto r4 = Validator().require("N", req_int()).run(cfg4);
+    CHECK(!r4.ok(), "类型不匹配失败");
+
+    // 可选项缺失不算错
+    auto r5 = Validator().optional("NOT_THERE", req_int()).run(cfg);
+    CHECK(r5.ok(), "可选项缺失不算错");
+}
+
+// ---------------------------------------------------------------------------
+static void test_rule_types() {
+    std::printf("test_rule_types\n");
+
+    // bool 字面量
+    CHECK(req_bool().check("true").has_value() == false, "bool true 通过");
+    CHECK(req_bool().check("1").has_value() == false, "bool 1 通过");
+    CHECK(req_bool().check("off").has_value() == false, "bool off 通过");
+    CHECK(req_bool().check("maybe").has_value() == true, "bool maybe 失败");
+
+    // 长度
+    CHECK(req_str().min_len(3).check("abc").has_value() == false, "长度够");
+    CHECK(req_str().min_len(3).check("ab").has_value() == true, "长度不够");
+    CHECK(req_str().max_len(3).check("abcd").has_value() == true, "长度超");
+    CHECK(req_str().min_len(1).max_len(5).check("abc").has_value() == false, "长度区间内");
+
+    // 空字符串
+    CHECK(req_str().check("").has_value() == true, "空串失败（默认不允许）");
+    CHECK(req_str().allow_empty().check("").has_value() == false, "allow_empty 通过");
+
+    // 范围
+    CHECK(req_int().range(1, 10).check("5").has_value() == false, "范围内");
+    CHECK(req_int().range(1, 10).check("0").has_value() == true, "范围外");
+    CHECK(req_int().range(1, 10).check("11").has_value() == true, "范围外上界");
+
+    // one_of
+    CHECK(req_str().one_of({"a", "b"}).check("a").has_value() == false, "one_of 命中");
+    CHECK(req_str().one_of({"a", "b"}).check("c").has_value() == true, "one_of 未命中");
+
+    // 自定义错误信息
+    auto r = req_int().range(1, 10).message("端口必须在 1-10").check("99");
+    CHECK(r.has_value() && *r == "端口必须在 1-10", "自定义错误信息");
+}
+
+// ---------------------------------------------------------------------------
+static void test_env_source() {
+    std::printf("test_env_source\n");
+    // 设置一个环境变量再读
+#if defined(_WIN32)
+    _putenv_s("MWS_TEST_VAR", "hello_env");
+#else
+    setenv("MWS_TEST_VAR", "hello_env", 1);
+#endif
+    Source src = env_source();
+    auto it = src.find("MWS_TEST_VAR");
+    CHECK(it != src.end(), "找到环境变量");
+    if (it != src.end()) {
+        CHECK_STR(it->second, std::string("hello_env"), "环境变量值");
+    }
+
+    Config cfg(src);
+    CHECK_STR(cfg.get_str("MWS_TEST_VAR"), std::string("hello_env"), "Config 读环境变量");
+}
+
+// ---------------------------------------------------------------------------
+int main() {
+    std::printf("=== mws_config.hpp 测试 ===\n");
+    test_basic_types();
+    test_error_collection();
+    test_dotenv_parsing();
+    test_ini_parsing();
+    test_alias();
+    test_merge_priority();
+    test_validator();
+    test_rule_types();
+    test_env_source();
+
+    std::printf("\n通过 %d，失败 %d\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

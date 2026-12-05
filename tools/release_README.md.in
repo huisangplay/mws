@@ -1,0 +1,181 @@
+# mws —— 发布包
+
+**单头文件 + 单静态库**，只需拷贝两个文件即可使用。
+不需要 FetchContent，不需要联网，不需要任何第三方头文件。
+
+## 内容
+
+| 文件 | 大小 | 说明 |
+|---|---|---|
+| `include/mws.hpp` | ~1.5 MB | **单头文件**（服务端 + 客户端 + 全部第三方头文件内容） |
+| `lib/libmws.a` | ~2.9 MB | 单静态库（uSockets / libuv / zlib / brotli / zstd 的实现） |
+
+**就这两个文件。** 拷贝到任何地方都能直接编译。
+
+> 第三方库（uWebSockets / uSockets / zlib / brotli / zstd）的
+> **头文件内容已经全部内联进 `mws.hpp`**，
+> **实现全部在 `libmws.a`**。
+> 所以不需要 `include/uWebSockets/`、`include/zlib.h` 之类的额外目录，
+> 也不需要配置任何第三方 include 路径。
+
+## 用法
+
+### CMake
+
+```cmake
+add_executable(myapp main.cpp)
+target_include_directories(myapp PRIVATE mws_release/include)
+target_link_directories(myapp PRIVATE mws_release/lib)
+target_link_libraries(myapp PRIVATE mws
+    ws2_32 iphlpapi advapi32 userenv psapi dbghelp shell32 ole32 user32)
+```
+
+> Windows 上要链这些系统库（socket / 进程 / 目录服务）；
+> Linux/macOS 上改成 `pthread` 即可。
+
+### 手写编译命令
+
+```bash
+g++ -std=c++26 -O2 -I mws_release/include main.cpp mws_release/lib/libmws.a -o myapp \
+    -lws2_32 -liphlpapi -ladvapi32 -luserenv -lpsapi -ldbghelp -lshell32 -lole32 -luser32
+```
+
+### 代码
+
+```cpp
+#include <mws.hpp>   // 一个头文件，服务端 + 客户端都有
+```
+
+服务端：
+
+```cpp
+mws::Server srv;
+srv.get("/ping", [](const mws::Req&, mws::Res& res) {
+    res.json_raw(R"({"pong":1})");
+});
+srv.run("127.0.0.1", 8080);
+```
+
+客户端：
+
+```cpp
+mws::Client cli("http://127.0.0.1:8080");
+auto resp = cli.get("/ping");
+```
+
+> **纯客户端场景**（爬虫 / 调用第三方 API / CI 脚本）如果不想拖进
+> uWebSockets，源码树里的 `include/mws/mws_client.hpp` 仍然可以单独用。
+
+## 宏开关
+
+| 宏 | 作用 |
+|---|---|
+| `MWS_WITH_BROTLI=1` | 启用 brotli 压缩（头文件已内联，开关即用） |
+| `MWS_WITH_ZSTD=1` | 启用 zstd 压缩（头文件已内联，开关即用） |
+| `LIBUS_USE_LIBUV` | uSockets 在 Windows 上用 libuv 做 poll 后端（**Windows 必加**） |
+| `LIBUS_NO_SSL` | 关闭 uSockets 的 OpenSSL 支持（**必加**） |
+| `-freflection` | GCC 16 的 C++26 原生反射（只在 GCC 上需要） |
+| `MWS_HAS_CPP26_REFLECTION` | **编译期**自动判定（1 = 反射可用，0 = 不可用） |
+
+> `MWS_WITH_BROTLI` / `MWS_WITH_ZSTD` 必须在**编译用户代码时**也带上，
+> 否则单头文件里的 brotli / zstd 声明不会启用（头文件已内联，不需要额外路径）。
+
+### 关于 C++26 反射（JSON 序列化）
+
+反射**不是必需的**，它是「省掉手写 serialize」的糖：
+
+```cpp
+#if MWS_HAS_CPP26_REFLECTION
+    // 编译器支持反射 -> 结构体直接用
+    res.json(User{1, "alice"});
+#else
+    // 不支持 -> 自己在类型所在命名空间写自由函数（ADL）
+    //   inline void serialize(std::string& out, const User& u) { ... }
+    //   inline void from_json(const mws::json::JsonValue& j, User& u) { ... }
+#endif
+```
+
+- 反射路径和 ADL 路径**功能等价**，可以混用。
+- 忘了写 `serialize()` 会得到**编译期报错**（不是运行时才炸），
+  错误信息里会列出所有可用方案。
+- JSON 的其他能力（DOM 手动解析、`JsonValue`、压缩）**完全不受影响**。
+- 升级 GCC 后**不用改代码** —— 门控是 `>= 202506L` 下限判断，不是精确匹配。
+
+## 注意事项
+
+- 静态库必须用**同一套工具链**编译（MinGW GCC / MSVC），
+  换编译器或换 ABI 就得重新编译依赖。
+- `libmws.a` 里已经包含了所有第三方库，**不需要**再单独链接
+  uSockets / zlib / brotli / zstd。
+- uWebSockets 是纯模板库，模板在你的翻译单元里实例化，所以编译会稍慢一点。
+- 单头文件较大（~1.5 MB），第一次编译会慢一些；
+  之后有 ccache / 预编译头会明显变快。
+
+## 生产部署须知（重要）
+
+### ⚠️ 本库**不含 TLS** —— 前面必须有反向代理
+
+编译时硬编码了 `LIBUS_NO_SSL`，**不支持 HTTPS**。
+
+生产环境请这样部署：
+
+```
+        Internet
+           │  HTTPS (443)
+           ▼
+    ┌──────────────┐
+    │   nginx /    │   ← TLS 终止、证书管理、限流、静态资源
+    │   Caddy /    │
+    │   云 LB      │
+    └──────┬───────┘
+           │  HTTP (80, 内网)
+           ▼
+    ┌──────────────┐
+    │  mws 应用    │  ← 本库
+    └──────────────┘
+```
+
+必须由前置代理承担：TLS 终止、证书轮转、WAF、请求体大小限制、
+慢连接防护（Slowloris）、真实客户端 IP 透传（`X-Forwarded-For`）。
+
+### 性能特征（实测数据）
+
+在 Windows 11 / MinGW GCC 16 / 单核事件循环下的压测结果：
+
+| 场景 | 线程 | 请求数 | 成功率 | 吞吐 | 内存增长 |
+|---|---|---|---|---|---|
+| HTTP (keep-alive) | 8 | 20,000 | 100% | 512 req/s | +212 KB |
+| HTTP (keep-alive) | 32 | 49,984 | 100% | 2,047 req/s | +716 KB |
+| HTTP (keep-alive) | 64 | 99,968 | 100% | 4,093 req/s | +892 KB |
+| SSE (并发订阅+广播) | 50 客户端 × 15 轮 | 35,824 帧 | 100% | — | +2.1 MB |
+
+> 吞吐数字受单核事件循环和测试机环境影响，仅作参考。
+> 内存增长在长跑下应保持平稳（不持续上涨即无泄漏）。
+
+### 已验证 / 未验证
+
+**已验证：**
+- 39 个单元测试 + 负载测试 + SSE 压力测试全绿
+- 64 线程并发下 0 失败、0 崩溃、内存无持续增长
+- SSE 1000 次连接/断开循环后订阅者被正确回收
+- 优雅停机（Ctrl+C / SIGTERM）
+
+**未验证（上线前请自行评估）：**
+- Linux / macOS 下的行为（本项目在 Windows 上开发验证）
+- ASan / TSan 下的数据竞争（MinGW 不支持这两个 sanitizer）
+- 小时级长时间运行的内存曲线
+- 真实网络抖动 / 丢包 / 半开连接下的表现
+- TLS 终结后的完整链路（需配合反向代理实测）
+
+
+## 重新生成
+
+```bash
+cmake --build build --target release
+```
+
+生成后会**自动跑一遍冒烟测试** —— 在一个**只拷贝这两个文件的隔离目录**里
+编译 + 链接 + 跑端到端请求。产物不可用时构建会直接失败。
+
+隔离目录验证是刻意设计的：如果产物还依赖任何第三方头文件，
+在这个空目录里编译一定失败 —— 这才是「发布包只有两个文件」的**真实验证**。
