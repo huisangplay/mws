@@ -2990,8 +2990,8 @@ class Res {
     //
     // 这些直接生成标准响应，省掉「设状态码 + 写 body」两步：
     //
-    //   res.ok();                       // 200
-    //   res.created();                  // 201
+    //   res.success(data);              // 200 + envelope
+    //   res.created();                  // 201（纯文本）
     //   res.no_content();               // 204（无 body）
     //   res.bad_request("参数错误");     // 400
     //   res.not_found();                // 404
@@ -3000,14 +3000,49 @@ class Res {
     //   res.not_implemented();          // 501
     //   res.internal_error();           // 500
     //
-    // 错误类默认返回 JSON：{"error":"..."}，和 res.error() 一致。
+    // ⚠️ 错误类统一返回 **envelope**：
+    //   {"ok":false,"error":{"code":"NOT_FOUND","message":"not found","status":404}}
+    //
+    // ⚠️ 成功类分两种：
+    //
+    //   * res.success(data) —— **envelope**（{"ok":true,"data":...}）
+    //       用于结构化数据。客户端能用同一套代码处理成功和失败。
+    //
+    //   * res.created() / res.accepted() —— **text/plain**
+    //       纯文本快捷回复。纯文本用 envelope 没意义。
+    //
+    //   * 想发纯文本 200？用 res.text("...")（默认 200）。
+    //       刻意**不提供** res.ok() —— "ok" 这个词和 envelope 里的
+    //       "ok":true 撞车，容易让人以为是 envelope 成功响应。
     // =======================================================================
 
-    // 200/201/202：状态码 + 可选文本 body
+    // 200 + envelope
+    //
+    //   res.success(User{42, "bob"});
+    //   → {"ok":true,"data":{"id":42,"name":"bob"}}
+    //
+    // T 必须能 to_json。
+    template <typename T>
+    Res& success(const T& data) {
+        type(mime::JSON);
+        send_raw(detail::build_ok_envelope(data));
+        return *this;
+    }
+
+    // 200 + envelope（无 data 字段）
+    //
+    //   res.success();
+    //   → {"ok":true}
+    Res& success() {
+        type(mime::JSON);
+        send_raw(detail::build_ok_envelope());
+        return *this;
+    }
+
+    // 201/202：状态码 + 可选文本 body
     //
     // 三者行为完全一致（body 为空时只改状态码），只是状态码不同，
     // 所以共用一个私有实现。
-    Res& ok(std::string_view body = "") { return status_with_text(status::OK, body); }
     Res& created(std::string_view body = "") { return status_with_text(status::CREATED, body); }
     Res& accepted(std::string_view body = "") { return status_with_text(status::ACCEPTED, body); }
 
@@ -3042,9 +3077,24 @@ class Res {
         return error(status::METHOD_NOT_ALLOWED, msg);
     }
 
+    // 406 Not Acceptable
+    Res& not_acceptable(std::string_view msg = "not acceptable") {
+        return error(status::NOT_ACCEPTABLE, msg);
+    }
+
+    // 408 Request Timeout
+    Res& request_timeout(std::string_view msg = "request timeout") {
+        return error(status::REQUEST_TIMEOUT, msg);
+    }
+
     // 409 Conflict
     Res& conflict(std::string_view msg = "conflict") {
         return error(status::CONFLICT, msg);
+    }
+
+    // 410 Gone
+    Res& gone(std::string_view msg = "gone") {
+        return error(status::GONE, msg);
     }
 
     // 413 Payload Too Large
@@ -3052,14 +3102,39 @@ class Res {
         return error(status::PAYLOAD_TOO_LARGE, msg);
     }
 
+    // 414 URI Too Long
+    Res& uri_too_long(std::string_view msg = "uri too long") {
+        return error(status::URI_TOO_LONG, msg);
+    }
+
     // 415 Unsupported Media Type
     Res& unsupported_media_type(std::string_view msg = "unsupported media type") {
         return error(status::UNSUPPORTED_MEDIA_TYPE, msg);
     }
 
+    // 416 Range Not Satisfiable
+    Res& range_not_satisfiable(std::string_view msg = "range not satisfiable") {
+        return error(status::RANGE_NOT_SATISFIABLE, msg);
+    }
+
+    // 417 Expectation Failed
+    Res& expectation_failed(std::string_view msg = "expectation failed") {
+        return error(status::EXPECTATION_FAILED, msg);
+    }
+
+    // 422 Unprocessable Entity（语义不合法 —— 校验失败常用）
+    Res& unprocessable_entity(std::string_view msg = "unprocessable entity") {
+        return error(status::UNPROCESSABLE_ENTITY, msg);
+    }
+
     // 429 Too Many Requests
     Res& too_many_requests(std::string_view msg = "too many requests") {
         return error(status::TOO_MANY_REQUESTS, msg);
+    }
+
+    // 431 Request Header Fields Too Large
+    Res& header_fields_too_large(std::string_view msg = "request header fields too large") {
+        return error(status::REQUEST_HEADER_FIELDS_TOO_LARGE, msg);
     }
 
     // 500 Internal Server Error
@@ -3131,21 +3206,11 @@ class Res {
     //
     //   res.error(400, "参数错误")
     //   → {"ok":false,"error":{"code":"BAD_REQUEST","message":"参数错误","status":400}}
+    //
+    // ⚠️ 保留这个旧名是为了兼容 —— 它现在是 fail() 的别名。
+    //    新代码建议用 fail()（和 fail(ApiError) 呼应）。
     Res& error(int code, std::string_view msg) {
         return fail(Err::make(code, std::string(msg)));
-    }
-
-    // 成功响应（envelope 版本）
-    //
-    //   res.ok({"id": 42})
-    //   → {"ok":true,"data":{"id":42}}
-    //
-    // T 必须能 to_json。
-    template <typename T>
-    Res& ok_data(const T& obj) {
-        type(mime::JSON);
-        send_raw(detail::build_ok_envelope(obj));
-        return *this;
     }
 
     // ---- 流式响应 ----
@@ -3430,9 +3495,15 @@ class Res {
         if (!range_hdr.empty()) {
             if (!br.valid) {
                 // Range 头存在但不可满足 -> 416
+                //
+                // ⚠️ 统一 envelope 格式（和所有其他错误一样）。
+                //    以前这里是空 body。
                 raw->writeStatus(detail::status_line(416));
+                raw->writeHeader("Content-Type", mime::JSON);
                 raw->writeHeader("Content-Range", "bytes */" + std::to_string(total_size));
-                raw->end();
+                raw->end(detail::build_error_envelope(
+                    Err::make(416, "RANGE_NOT_SATISFIABLE",
+                              "requested range not satisfiable")));
                 return true;
             }
             offset = br.offset;
@@ -3559,9 +3630,12 @@ class Res {
                 }
                 uWS::HttpResponse<false>* raw = r_;
                 raw->writeStatus(detail::status_line(416));
+                raw->writeHeader("Content-Type", mime::JSON);
                 raw->writeHeader("Content-Range",
                                  "bytes */" + std::to_string(total_size));
-                raw->end();
+                raw->end(detail::build_error_envelope(
+                    Err::make(416, "RANGE_NOT_SATISFIABLE",
+                              "requested range not satisfiable")));
                 return true;
             }
             partial = true;
@@ -4153,7 +4227,7 @@ private:
 //
 // 框架在 handler 包装层调用它：
 //   * 失败 -> res.fail(e)   （统一错误 envelope）
-//   * 成功 + T != void -> res.ok_data(value)  （统一成功 envelope）
+//   * 成功 + T != void -> res.success(value)  （统一成功 envelope）
 //   * 成功 + T == void -> 什么也不做（handler 自己写响应）
 //
 // ⚠️ 放在这里（而不是 mws_result.hpp）是因为它需要 Res 的完整定义，
@@ -4168,7 +4242,7 @@ void apply_result(Res& res, Result<T> r) {
         return;
     }
     if constexpr (!std::is_void_v<T>) {
-        res.ok_data(r.value());
+        res.success(r.value());
     }
 }
 

@@ -227,7 +227,7 @@ int main() {
     std::printf("== Res 状态快捷方式 ==\n");
     {
         Server srv4;
-        srv4.get("/ok", [](const Req&, Res& res) { res.ok("fine"); });
+        srv4.get("/ok", [](const Req&, Res& res) { res.text("fine"); });
         srv4.get("/created", [](const Req&, Res& res) { res.created(); });
         srv4.get("/nc", [](const Req&, Res& res) { res.no_content(); });
         srv4.get("/bad", [](const Req&, Res& res) { res.bad_request("bad"); });
@@ -241,8 +241,8 @@ int main() {
         Client c4("http://127.0.0.1:" + std::to_string(PORT + 3));
 
         auto r = c4.get("/ok");
-        check(r && r->status == 200, "helper: ok -> 200");
-        check(r && r->body == "fine", "helper: ok body");
+        check(r && r->status == 200, "helper: text -> 200");
+        check(r && r->body == "fine", "helper: text body");
 
         auto r2 = c4.get("/created");
         check(r2 && r2->status == 201, "helper: created -> 201",

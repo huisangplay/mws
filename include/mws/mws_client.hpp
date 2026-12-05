@@ -244,6 +244,73 @@ struct ClientResponse {
         }
     }
 
+    // =======================================================================
+    // Envelope 感知 —— 和服务端的统一响应格式配套
+    //
+    // 服务端返回：
+    //   成功: {"ok":true,"data":<业务数据>}
+    //   失败: {"ok":false,"error":{"code":...,"message":...,"status":...}}
+    //
+    // 客户端可以用同一套代码处理两种情况：
+    //   if (auto d = resp.envelope_data<User>()) {
+    //       render(*d);                       // 成功
+    //   } else {
+    //       showError(resp.envelope_message()); // 失败
+    //   }
+    // =======================================================================
+
+    // envelope 里的业务数据（成功时取 data，失败/格式不对时返回 nullopt）
+    template <typename T>
+    std::optional<T> envelope_data() const {
+        try {
+            auto v = json::parse(body);
+            if (!v.is_object()) return std::nullopt;
+            const auto* ok = v.find("ok");
+            if (!ok || !ok->is_bool() || !ok->as_bool(false)) {
+                return std::nullopt;
+            }
+            const auto* data = v.find("data");
+            if (!data) return std::nullopt;
+            return detail::from_json<T>(*data);
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    // envelope 里的错误消息（失败时返回 message，成功时返回空）
+    std::string envelope_message() const {
+        return envelope_string_field(body, "message");
+    }
+
+    // envelope 里的机器可读错误码（失败时返回 code，成功时返回空）
+    std::string envelope_code() const {
+        return envelope_string_field(body, "code");
+    }
+
+    // 这个响应是不是「业务失败」（envelope 里 ok == false）
+    //
+    // ⚠️ 和 ok() 的区别：
+    //    ok()      -> HTTP 状态码是不是 2xx
+    //    failed()  -> envelope 里有没有 ok:false
+    //    两者通常一致，但不完全等价（比如框架某些路径返回 4xx + 非 envelope）。
+    bool failed() const {
+        try {
+            auto v = json::parse(body);
+            if (!v.is_object()) return false;
+            const auto* ok = v.find("ok");
+            return ok && ok->is_bool() && !ok->as_bool(true);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // 取 envelope->error-><field> 的字符串值
+    //
+    // ⚠️ 放在 struct 末尾的 private 区（见下）——
+    //    放在这里会把后面的公开方法也变成 private。
+    static std::string envelope_string_field(const std::string& body,
+                                             std::string_view field);
+
     // 是不是 JSON 响应
     //
     // 判断依据是 media type：
@@ -270,6 +337,26 @@ struct ClientResponse {
         return ct.ends_with("+json");
     }
 };
+
+// ClientResponse::envelope_string_field 的实现
+//
+// 单独拿出来定义 —— 因为它要访问 detail::JsonValue，
+// 而那需要完整的 JSON 头（而 ClientResponse 定义在它前面）。
+inline std::string ClientResponse::envelope_string_field(
+    const std::string& body, std::string_view field) {
+    try {
+        auto v = json::parse(body);
+        if (!v.is_object()) return {};
+        const auto* err = v.find("error");
+        if (!err || !err->is_object()) return {};
+        const auto* f = err->find(field);
+        if (!f || !f->is_string()) return {};
+        auto s = f->as_string();
+        return s ? std::string(*s) : std::string{};
+    } catch (...) {
+        return {};
+    }
+}
 
 // ===========================================================================
 // multipart 表单

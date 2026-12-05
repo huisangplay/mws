@@ -246,8 +246,23 @@ res.html("<h1>hi</h1>");
 res.json(my_struct);          // C++26 反射自动序列化
 res.bytes(data, "application/octet-stream");
 
-// 状态码快捷方式（错误类默认返回 {"error":"..."}）
-res.ok();
+// ---- 统一响应格式（envelope）----
+//
+// 成功: {"ok":true,"data":<业务数据>}
+// 失败: {"ok":false,"error":{"code":...,"message":...,"status":...}}
+//
+// 客户端用同一套代码处理所有响应：
+//   body = JSON.parse(res.body)
+//   if (!body.ok) showError(body.error.message)
+//   else          render(body.data)
+
+res.success(my_struct);        // 200 + {"ok":true,"data":{...}}
+res.success();                 // 200 + {"ok":true}
+res.fail(404, "USER_NOT_FOUND", "用户不存在");
+res.fail(Err::not_found("USER_NOT_FOUND", "用户不存在"));
+res.fail(Err::unauthorized("AUTH_REQUIRED", "需要登录"));
+
+// 状态码快捷方式（错误类返回统一 envelope）
 res.created();
 res.accepted();
 res.no_content();
@@ -255,10 +270,15 @@ res.bad_request("参数错误");
 res.unauthorized();
 res.forbidden();
 res.not_found();
+res.unprocessable_entity();    // 422（校验失败）
 res.not_implemented();
 res.internal_error();
-res.error(422, "unprocessable");
+res.error(422, "unprocessable");   // error() 是 fail() 的别名
 ```
+
+> **不要用 `res.ok()`** —— 已移除。
+> `"ok"` 这个词和 envelope 里的 `"ok":true` 撞车，容易误解。
+> 要 200 纯文本用 `res.text("...")`，要 200 envelope 用 `res.success(...)`。
 
 > 旧名字 `text_()` / `json_()` / `html_()` / `bytes_()` / `error_()` / `send_()`
 > 已移除 —— 现在只有一套统一的链式 API（`text()` / `json()` / …）。
@@ -405,6 +425,88 @@ srv.get("/events", [](const Req&, Res& res) {
 });
 ```
 
+### 3.10 Result\<T\> —— 用返回值表达成功/失败
+
+`Result<T>` 让 handler **不用手写响应**就能表达业务错误。
+
+```cpp
+#include "mws_result.hpp"   // mws.hpp 已经自动 include
+
+// 成功 -> {"ok":true,"data":{...}}
+// 失败 -> {"ok":false,"error":{"code":...,"message":...,"status":...}}
+srv.get("/users/:id", [](const Req& req) -> Result<User> {
+    auto user = db.find(req.param("id"));
+    if (!user) {
+        return Err::not_found("USER_NOT_FOUND", "用户不存在");
+    }
+    return *user;                 // 隐式转成 Result<User>
+});
+```
+
+`Result<void>` 只判成败，响应自己写：
+
+```cpp
+srv.post("/users", [](const Req& req, Res& res) -> Result<void> {
+    if (!create(req.body())) {
+        return Err::conflict("EMAIL_TAKEN", "邮箱已被占用");
+    }
+    res.status(201).success(new_id);
+    return {};
+});
+```
+
+**中间件也能返回 `Result<void>`** —— 返回错误时框架统一写错误响应：
+
+```cpp
+srv.use("/api/*", [](const Req& req, Res& res, const Next& next) -> Result<void> {
+    if (!auth(req)) {
+        return Err::unauthorized("AUTH_REQUIRED", "需要登录");
+    }
+    next();
+    return {};
+});
+```
+
+> 返回 `Err` 时**不要**调 `next()` —— 不调就意味着「拦截」，
+> 后面的中间件和 handler 都不会执行。
+
+**常用工厂**（`Err::`）：
+
+| 工厂 | 状态码 |
+|---|---|
+| `Err::bad_request` | 400 |
+| `Err::unauthorized` | 401 |
+| `Err::forbidden` | 403 |
+| `Err::not_found` | 404 |
+| `Err::conflict` | 409 |
+| `Err::gone` | 410 |
+| `Err::payload_too_large` | 413 |
+| `Err::unsupported_media_type` | 415 |
+| `Err::range_not_satisfiable` | 416 |
+| `Err::unprocessable` | 422 |
+| `Err::too_many_requests` | 429 |
+| `Err::internal` | 500 |
+| `Err::not_implemented` | 501 |
+| `Err::service_unavailable` | 503 |
+
+每个都有两个重载：`Err::not_found("CODE", "message")`（自定义错误码）和
+`Err::not_found("message")`（错误码自动派生）。
+
+**附加细节**：
+
+```cpp
+ApiError e = Err::validation_failed();
+e.add_detail("query.page", "不能小于 1");
+e.add_detail("body.email", "格式错误");
+res.fail(e);
+// {"ok":false,"error":{...,"details":[
+//   {"field":"query.page","message":"不能小于 1"},
+//   {"field":"body.email","message":"格式错误"}]}}
+```
+
+> 传统写法（`void` 返回 + 自己写响应）**完全兼容**，不受影响。
+> 两种风格可以在同一个项目里混用。
+
 ---
 
 ## 四、大文件上传（multipart 流式解析）
@@ -536,7 +638,10 @@ srv.post("/users/:id", [](const Req& req, Res& res, std::string body) {
                  .run();
 
     if (!v.ok()) {
-        res.status(400).json_raw(v.error_json());   // 一次性报出所有错误
+        // ⚠️ 统一 envelope：字段级错误进 details 数组
+        //    {"ok":false,"error":{"code":"VALIDATION_FAILED","status":422,
+        //     "details":[{"field":"query.page","message":"不能小于 1"}]}}
+        res.fail(v.to_api_error());
         return;
     }
 
@@ -544,6 +649,9 @@ srv.post("/users/:id", [](const Req& req, Res& res, std::string body) {
     std::string name = v.get("body.name");
 });
 ```
+
+> `validate(...).run()` 是**可选**的 —— `v.ok()` 会在没跑过的时候自动跑一次。
+> 忘了 `run()` 也不会让校验静默失效。
 
 **规则种类**：`req_i()`（整数）、`req_d()`（浮点）、`req_b()`（布尔）、
 `req_s()`（字符串）、`req_any()`（只查存在性）。
@@ -560,10 +668,16 @@ srv.post("/users/:id", [](const Req& req, Res& res, std::string body) {
 
 **错误输出**：
 ```cpp
-v.error_json();   // [{"field":"query.page","message":"不能小于 1"}]
-v.error_text();   // query.page: 不能小于 1
-v.errors();       // std::vector<ValidationError>
+v.to_api_error();   // ApiError —— 直接喂给 res.fail()
+v.error_json();     // [{"field":"query.page","message":"不能小于 1"}]（裸数组）
+v.error_text();     // query.page: 不能小于 1
+v.errors();         // std::vector<ValidationError>
 ```
+
+> ⚠️ **别再把 `error_json()` 塞进 `res.error()`** ——
+> 那会把 JSON 数组**转义成字符串**（双重编码），客户端拿到的是
+> `"[{\"field\":...}]"` 而不是数组。
+> 用 `res.fail(v.to_api_error())`（推荐）或 `res.json_raw(v.error_json())`（裸数组）。
 
 ---
 

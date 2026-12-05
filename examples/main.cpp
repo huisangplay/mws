@@ -374,9 +374,20 @@ int main() {
                     if (!r.allowed) {
                         res.status(429);
                         res.header("retry-after", std::to_string(r.retry_after));
-                        res.json(std::map<std::string, std::string>{
-                            {"error", "too many requests"},
-                            {"retry_after", std::to_string(r.retry_after)}});
+                        res.header("x-ratelimit-limit", "0");
+                        res.header("x-ratelimit-remaining", "0");
+
+                        // ⚠️ 统一 envelope 格式。
+                        //    以前是 res.json(map<string,string>)，有两个问题：
+                        //      1. 格式和框架其他错误不一致
+                        //      2. map<string,string> 强制所有值都是字符串 ——
+                        //         "retry_after" 变成 "3" 而不是数字 3
+                        mws::ApiError e = mws::Err::make(429, "TOO_MANY_REQUESTS",
+                                                         "too many requests");
+                        mws::detail::JsonValue d = mws::detail::JsonValue::make_object();
+                        d["retry_after"] = static_cast<double>(r.retry_after);
+                        e.set_details(std::move(d));
+                        res.fail(e);
                         return;
                     }
                     res.header("x-ratelimit-remaining", std::to_string(r.remaining));

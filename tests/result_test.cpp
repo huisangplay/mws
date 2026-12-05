@@ -302,6 +302,67 @@ static void run_tests(Client& cli) {
             CHECK(b.find("hello") != std::string::npos, "echo 回显了 body");
         }
     }
+
+    // -----------------------------------------------------------------------
+    // 客户端 envelope 辅助方法
+    // -----------------------------------------------------------------------
+    SECTION("客户端 envelope_data<T>()");
+    {
+        auto r = cli.get("/ok");
+        CHECK(r.has_value(), "ok 请求成功");
+        if (r) {
+            auto u = r->envelope_data<User>();
+            CHECK(u.has_value(), "envelope_data 解析成功");
+            if (u) {
+                CHECK(u->id == 42, "envelope_data id 正确");
+                CHECK(u->name == "bob", "envelope_data name 正确");
+            }
+            CHECK(!r->failed(), "成功响应 failed() == false");
+            CHECK(r->envelope_message().empty(), "成功响应 message 为空");
+            CHECK(r->envelope_code().empty(), "成功响应 code 为空");
+        }
+    }
+
+    SECTION("客户端 envelope_message() / envelope_code()");
+    {
+        auto r = cli.get("/notfound");
+        CHECK(r.has_value(), "notfound 请求成功");
+        if (r) {
+            CHECK(r->failed(), "失败响应 failed() == true");
+            CHECK(r->envelope_code() == "USER_NOT_FOUND",
+                  "envelope_code 正确");
+            CHECK(r->envelope_message() == "用户不存在",
+                  "envelope_message 正确");
+            // 失败时 envelope_data 必须返回 nullopt
+            CHECK(!r->envelope_data<User>().has_value(),
+                  "失败时 envelope_data 为空");
+        }
+    }
+
+    SECTION("客户端 envelope 对非 envelope 响应是安全的");
+    {
+        // 纯文本响应 -> 不该崩，全部返回空/false
+        ClientResponse plain;
+        plain.status = 200;
+        plain.body = "hello";
+        CHECK(!plain.failed(), "纯文本 failed() == false");
+        CHECK(plain.envelope_message().empty(), "纯文本 message 为空");
+        CHECK(plain.envelope_code().empty(), "纯文本 code 为空");
+        CHECK(!plain.envelope_data<User>().has_value(), "纯文本 data 为空");
+
+        // 空 body
+        ClientResponse empty;
+        empty.status = 204;
+        CHECK(!empty.failed(), "空 body failed() == false");
+        CHECK(empty.envelope_message().empty(), "空 body message 为空");
+
+        // 非法 JSON
+        ClientResponse broken;
+        broken.status = 500;
+        broken.body = "{not json";
+        CHECK(!broken.failed(), "非法 JSON failed() == false");
+        CHECK(broken.envelope_message().empty(), "非法 JSON message 为空");
+    }
 }
 
 // ===========================================================================

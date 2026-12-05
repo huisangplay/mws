@@ -84,7 +84,11 @@ static void setup_server(Server& srv) {
                      .run();
 
         if (!v.ok()) {
-            res.status(400).json_raw(v.error_json());
+            // ⚠️ 统一 envelope 格式。
+            //    以前是 res.status(400).json_raw(v.error_json()) ——
+            //    那样会把「JSON 数组」当成裸 body 发出去，
+            //    格式和框架其他错误（envelope）不一致。
+            res.fail(v.to_api_error());
             return;
         }
         res.json_raw("{\"q\":\"" + v.get("query.q") +
@@ -99,7 +103,7 @@ static void setup_server(Server& srv) {
                      .run();
 
         if (!v.ok()) {
-            res.status(400).json_raw(v.error_json());
+            res.fail(v.to_api_error());
             return;
         }
         res.status(201).json_raw("{\"name\":\"" + v.get("body.name") + "\"}");
@@ -131,7 +135,10 @@ static void setup_server(Server& srv) {
     // 5. 兜底（404 也走 after）
     // -----------------------------------------------------------------------
     srv.fallback([](const Req&, Res& res) {
-        res.status(404).json_raw("{\"error\":\"not found\"}");
+        // ⚠️ 统一 envelope 格式（和其他错误一样）。
+        //    以前是 res.status(404).json_raw("{\"error\":\"not found\"}") ——
+        //    格式和框架其他错误不一致。
+        res.fail(404, "ROUTE_NOT_FOUND", "route not found");
     });
 
     // -----------------------------------------------------------------------

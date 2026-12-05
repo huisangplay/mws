@@ -1555,14 +1555,14 @@ void health_check(S& srv, std::shared_ptr<HealthState> state = nullptr,
     srv.get(std::string(live_path), [](const Req&, Res& res) {
         detail::JsonValue d = detail::JsonValue::make_object();
         d["status"] = std::string_view("ok");
-        res.ok_data(d);
+        res.success(d);
     });
 
     srv.get(std::string(ready_path), [state](const Req&, Res& res) {
         if (state->ready()) {
             detail::JsonValue d = detail::JsonValue::make_object();
             d["status"] = std::string_view("ready");
-            res.ok_data(d);
+            res.success(d);
         } else {
             // 正在下线 -> 503
             res.fail(503, "SERVICE_DRAINING", "service is draining");
