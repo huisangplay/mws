@@ -4585,6 +4585,24 @@ inline AfterHandler as_after(A&& a) {
 }
 
 // 把任意「切面对象」统一适配成 Middleware
+//
+// 支持三种签名：
+//   void(Req, Res, Next)  —— Around（完全控制链）
+//   void(Req, Res)        —— Before（前置）-> 自动 next()
+//   void(Req)             —— Before（只读）-> 自动 next()
+//
+// ⚠️ Before 形态在调 next() 之前必须检查「响应是否已经写了」——
+//    用户的前置切面可能自己终结了请求（比如缓存命中直接返回）：
+//
+//      srv.use([](const Req& req, Res& res) {
+//          if (auto cached = cache.get(req)) {
+//              res.text(*cached);   // <- 响应已经写完了
+//              return;              //    这里不能 next()
+//          }
+//      });
+//
+//    不检查的话，next() 会继续跑 handler，handler 再写一次 ——
+//    uWS 在「已发出的响应上再 end()」会直接崩。
 template <typename A>
     requires AspectLike<A>
 inline Middleware as_middleware(A&& a, int priority = order::NORMAL) {
@@ -4596,10 +4614,11 @@ inline Middleware as_middleware(A&& a, int priority = order::NORMAL) {
             (*shared)(req, res, next);
         } else if constexpr (std::is_invocable_v<const T&, const Req&, Res&>) {
             (*shared)(req, res);
-            next();
+            // ⚠️ 前置切面可能已经终结了请求 —— 别再往下走
+            if (!res.responded()) next();
         } else {
             (*shared)(req);
-            next();
+            if (!res.responded()) next();
         }
     };
 }

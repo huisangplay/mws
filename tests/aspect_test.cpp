@@ -323,6 +323,41 @@ int main() {
         t5.join();
     }
 
+    std::printf("== 回归：Before 切面终结请求后不能再 next() ==\n");
+    {
+        Server srv6;
+        std::atomic<int> handler_hit{0};
+
+        // 前置切面自己终结了请求（模拟「缓存命中直接返回」）
+        srv6.use("/cached", [](const Req&, Res& res) {
+            res.text("from-cache");
+        });
+
+        srv6.get("/cached", [&handler_hit](const Req&, Res& res) {
+            handler_hit.fetch_add(1);
+            res.text("from-handler");
+        });
+
+        std::thread t6([&] { srv6.run("127.0.0.1", PORT + 5); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+        Client c6("http://127.0.0.1:" + std::to_string(PORT + 5));
+
+        auto r = c6.get("/cached");
+        // ⚠️ 如果切面之后还调 next()，handler 会再写一次响应 ——
+        //    uWS 在「已发出的响应上再 end()」会直接崩（连接断）。
+        check(r.has_value(), "before-terminate: request ok");
+        check(r && r->status == 200, "before-terminate: status 200",
+              std::to_string(r ? r->status : -1));
+        check(r && r->body == "from-cache", "before-terminate: body from aspect",
+              r ? r->body : "");
+        check(handler_hit.load() == 0, "before-terminate: handler NOT called",
+              std::to_string(handler_hit.load()));
+
+        srv6.stop();
+        t6.join();
+    }
+
     std::printf("\n结果: %d 通过, %d 失败\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
