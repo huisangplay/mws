@@ -383,6 +383,8 @@ mws_add_exe(static_files_test tests/static_files_test.cpp)
 mws_add_exe(http_test tests/http_test.cpp)
 # 带类型取值测试（query_int / header_int / param_int ...）
 mws_add_exe(typed_test tests/typed_test.cpp)
+# 统一响应格式 + Result<T> 测试（envelope / Result / 校验 details）
+mws_add_exe(result_test tests/result_test.cpp)
 # CORS 中间件测试
 mws_add_exe(cors_test tests/cors_test.cpp)
 # 限流器 GC 测试（内存泄漏防护）

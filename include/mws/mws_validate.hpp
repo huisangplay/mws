@@ -710,11 +710,38 @@ public:
     }
 
     // ---- 结果 ----
-    bool ok() const { return errors_.empty(); }
+    //
+    // ⚠️ ok() 会在「还没跑过」时**自动跑一次**。
+    //
+    // 为什么？
+    //   以前的写法要求用户显式调 run()：
+    //       auto v = validate(req).query("page", req_i().min(1));
+    //       v.run();                    // <- 忘了这行 = 校验完全失效
+    //       if (!v.ok()) { ... }
+    //
+    //   忘了 run() 的话 errors_ 永远是空的 -> ok() 永远返回 true ->
+    //   **校验静默失效**（这是最危险的 bug 类型：看起来在工作，
+    //   实际上什么都没做）。
+    //
+    // 现在 ok() 会先检查「跑过没有」，没跑就跑一次。
+    // 显式调 run() 仍然支持（而且是幂等的）。
+    bool ok() const {
+        const_cast<Validator*>(this)->ensure_run();
+        return errors_.empty();
+    }
 
-    const std::vector<ValidationError>& errors() const { return errors_; }
+    // 跑过一次了吗
+    [[nodiscard]] bool ran() const noexcept { return ran_; }
 
-    size_t error_count() const { return errors_.size(); }
+    const std::vector<ValidationError>& errors() const {
+        const_cast<Validator*>(this)->ensure_run();
+        return errors_;
+    }
+
+    size_t error_count() const {
+        const_cast<Validator*>(this)->ensure_run();
+        return errors_.size();
+    }
 
     // 第一条错误信息（没有错误时返回空）
     std::string first_error() const {
@@ -834,6 +861,7 @@ public:
     const Validator& run() {
         errors_.clear();
         values_.clear();
+        ran_ = true;
         // ⚠️ 跑完之后就**不再需要请求**了 —— 把借用指针清掉。
         //
         //   之后如果有人再调 .query() / .param() / .header()，
@@ -890,6 +918,9 @@ private:
     };
 
     void add(std::string key, Source src, std::string_view name, Rule rule) {
+        // ⚠️ 加了新规则 -> 之前的结果作废（需要重跑）。
+        //    否则「先 ok() 再加规则」的写法会拿到过期的结果。
+        ran_ = false;
         Entry e{src, std::string(name), std::move(rule), {}, false};
         // 现在就把值抓下来（请求此刻一定还活着）。
         switch (src) {
@@ -1016,6 +1047,22 @@ private:
     std::vector<std::pair<std::string, Entry>> entries_;
     std::vector<ValidationError> errors_;
     std::unordered_map<std::string, std::string> values_;
+    // 是否已经跑过校验（ok() 会据此决定要不要自动跑）
+    bool ran_ = false;
+
+    // 确保跑过一次（幂等）
+    //
+    // ⚠️ 用 const_cast 而不是把 ok() 改成非 const ——
+    //    ok() 是最常被调的接口，让它非 const 会破坏现有代码
+    //    （比如在 const Validator& 上调 ok()）。
+    //
+    //    run() 本身是幂等的（重跑会清空 errors_ 重来），
+    //    所以这里直接调它没有副作用。
+    void ensure_run() const {
+        if (!ran_) {
+            const_cast<Validator*>(this)->run();
+        }
+    }
 };
 
 // ===========================================================================

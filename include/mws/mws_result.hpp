@@ -436,6 +436,40 @@ template <typename T = void>
     return Result<T>{Err::make(status, std::move(code), std::move(message))};
 }
 
+// ===========================================================================
+// 类型探测 —— 判断 handler 的返回值是不是 Result<T>
+//
+// 框架在注册路由时用它决定「返回值怎么处理」：
+//   void            -> 传统模式，handler 自己写响应
+//   Result<T>      -> 自动模式，失败转错误响应，成功转 JSON
+//   其他类型        -> 编译错误（或者当作传统模式）
+//
+// 用法：
+//   template <typename R>
+//   constexpr bool is_result_v = is_result_type_v<R>;
+// ===========================================================================
+
+template <typename T>
+struct is_result_type : std::false_type {};
+
+template <typename T>
+struct is_result_type<Result<T>> : std::true_type {};
+
+template <typename T>
+inline constexpr bool is_result_type_v = is_result_type<std::remove_cvref_t<T>>::value;
+
+// 取出 Result<T> 里的 T（不是 Result 时返回 void）
+template <typename T>
+struct result_value_type {
+    using type = void;
+};
+template <typename T>
+struct result_value_type<Result<T>> {
+    using type = T;
+};
+template <typename T>
+using result_value_type_t = typename result_value_type<std::remove_cvref_t<T>>::type;
+
 }  // namespace mws
 
 #endif  // MWS_MOD_RESULT

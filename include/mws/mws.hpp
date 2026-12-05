@@ -4149,6 +4149,32 @@ private:
 };
 
 // ===========================================================================
+// 把 Result 转成响应
+//
+// 框架在 handler 包装层调用它：
+//   * 失败 -> res.fail(e)   （统一错误 envelope）
+//   * 成功 + T != void -> res.ok_data(value)  （统一成功 envelope）
+//   * 成功 + T == void -> 什么也不做（handler 自己写响应）
+//
+// ⚠️ 放在这里（而不是 mws_result.hpp）是因为它需要 Res 的完整定义，
+//    而 mws_result.hpp 要能独立使用（不依赖 mws.hpp）。
+// ===========================================================================
+namespace detail {
+
+template <typename T>
+void apply_result(Res& res, Result<T> r) {
+    if (!r) {
+        res.fail(r.error());
+        return;
+    }
+    if constexpr (!std::is_void_v<T>) {
+        res.ok_data(r.value());
+    }
+}
+
+}  // namespace detail
+
+// ===========================================================================
 // 处理器签名
 //
 // ⚠️ 用 MoveOnlyFn 而不是 std::function 的三个原因：
@@ -4350,13 +4376,59 @@ inline constexpr int LOW = 100;         // 晚（如：访问日志）
 inline constexpr int LOWEST = 1000;     // 最后
 }  // namespace order
 
+// 判断一个 callable 的返回类型是不是 Result<T>
+//
+// ⚠️ 必须用**嵌套的 requires**（而不是 `&&`）：
+//    `A && B` 里的 B 仍然会被实例化 —— 就算 A 是 false。
+//    而 std::invoke_result_t<F, Args...> 对「不可调用」的 F
+//    没有 `type` 成员 -> 直接编译错误。
+//
+//    写成嵌套形式：
+//        requires { typename std::invoke_result_t<F, Args...>; }
+//        requires is_result_type_v<std::invoke_result_t<F, Args...>>
+//    第二个 requires 只有在第一个满足时才被检查。
+//
+// ⚠️ 这里的 typename 是必需的 ——
+//    std::invoke_result_t 是**类型别名**（不是表达式），
+//    在 requires 表达式里必须写成 typename std::invoke_result<...>::type。
+template <typename F, typename... Args>
+concept ReturnsResult =
+    requires { typename std::invoke_result<F, Args...>::type; } &&
+    requires { is_result_type_v<std::invoke_result_t<F, Args...>>; } &&
+    is_result_type_v<std::invoke_result_t<F, Args...>>;
+
+template <typename F, typename... Args>
+inline constexpr bool returns_result_v = ReturnsResult<F, Args...>;
+
 // 切面约束：至少支持 Around / Before 两种签名
 //
 // 注意：检查的是 **底层类型 T**（去掉引用和 const），
 // 因为 as_middleware 内部会把切面包进 shared_ptr<T>。
+//
+// ⚠️ 必须排除「返回 Result<T>」的可调用对象：
+//    它们有专门的注册路径（use(F&&) / as_result_middleware），
+//    错误由框架统一写成标准错误响应。
+//    如果这里也匹配上，use(prefix, lambda) 就会**重载歧义**
+//    （AspectLike 版本和 Result 版本同时可行）。
 template <typename A>
 concept AspectLike = [] {
     using T = std::remove_cvref_t<A>;
+
+    // 返回 Result 的不算「普通切面」
+    constexpr bool around_is_result =
+        std::is_invocable_v<const T&, const Req&, Res&, const Next&> &&
+        ReturnsResult<const T&, const Req&, Res&, const Next&>;
+    constexpr bool before_is_result =
+        std::is_invocable_v<const T&, const Req&, Res&> &&
+        ReturnsResult<const T&, const Req&, Res&>;
+    constexpr bool req_only_is_result =
+        std::is_invocable_v<const T&, const Req&> &&
+        ReturnsResult<const T&, const Req&>;
+
+    if (around_is_result || before_is_result || req_only_is_result) {
+        return false;
+    }
+
     return std::is_invocable_v<const T&, const Req&, Res&, const Next&> ||
            std::is_invocable_v<const T&, const Req&, Res&> ||
            std::is_invocable_v<const T&, const Req&>;
@@ -4436,6 +4508,184 @@ inline Middleware as_middleware(A&& a, int priority = order::NORMAL) {
         }
     };
 }
+
+// ===========================================================================
+// Result 感知的中间件 / 切面
+//
+// ---------------------------------------------------------------------------
+// 问题：中间件返回 Result<void> 时，错误怎么传给框架？
+//
+//   srv.use([](const Req& req, Res& res, const Next& next) -> Result<void> {
+//       if (!auth(req)) return Err::unauthorized("AUTH_REQUIRED", "需要登录");
+//       next();
+//       return {};
+//   });
+//
+// 这里有个**结构性的难点**：
+//
+//   Middleware 的类型是 MoveOnlyFn<void(const Req&, Res&, const Next&)>
+//   —— **返回 void**。中间件的错误没有地方「返回」给谁。
+//
+// 两种解法：
+//
+//   A) 让中间件自己写响应（传统方式）
+//        if (!auth(req)) { res.fail(Err::unauthorized(...)); return; }
+//        next();
+//      —— 但这又回到「每个分支手写响应」的老问题。
+//
+//   B) 在**注册时**包一层：框架记住中间件返回了错误，
+//      由框架统一写成标准错误响应。
+//      —— 本文件采用这个。
+//
+// ---------------------------------------------------------------------------
+// 实现方式：
+//
+//   包装后的中间件：
+//       auto r = user_mw(req, res, next);   // 用户代码
+//       if (!r) {
+//           // 出错了 —— 写标准错误响应
+//           res.fail(r.error());
+//       }
+//
+// ⚠️ 关键：用户代码里 `return Err::xxx(...)` 时**没有调用 next()**，
+//    所以后面的中间件和 handler 都不会执行。
+//    这正是「拦截」的语义。
+//
+// ⚠️ 另一个关键：如果用户既调了 next()（handler 已经响应了）
+//    又返回了错误，那错误响应会被框架**覆盖**掉。
+//    为了避免这种困惑，包装层会检查 res.sent()：
+//    已经发过了就不再写错误。
+//
+// ===========================================================================
+
+// ===========================================================================
+// Handler 返回类型探测
+//
+// ⚠️ 难点：handler 的参数列表是**可变**的：
+//
+//    [](const Req&) -> Result<User>                  // 1 个参数
+//    [](const Req&, Res&) -> Result<User>            // 2 个参数
+//    [](const Req&, Res&, std::string) -> Result<X>  // 3 个参数（带 body）
+//
+//    传统模式（void 返回）也是同样的三种形态。
+//
+// 所以不能用单一的 invoke_result_t<F, const Req&, Res&> ——
+// 对只接受 (const Req&) 的 lambda，它没有 type 成员 -> 编译错误。
+//
+// 解法：按「最宽的参数列表」依次尝试，找到第一个能调用的就算。
+//    （invoke_result 的重载决议会自动忽略多余的参数吗？不会 ——
+//      所以要显式枚举。）
+//
+// 优先级（从宽到窄）：
+//    (Req, Res, string) -> (Req, Res) -> (Req)
+// ===========================================================================
+
+// 返回类型（void 或 Result<T>）
+//
+// ⚠️ 必须用 **requires 约束**，否则对不可调用的 F 会直接硬报错
+//    （std::invoke_result_t 在替换失败时是硬错误，不是 SFINAE）。
+//
+//    所以：先用一个 concept 判断「能不能这样调」，
+//    只有能调的重载才参与判断。
+template <typename F, typename... Args>
+concept InvocableWith = requires { typename std::invoke_result<F, Args...>::type; };
+
+// 取出 handler 的返回类型
+//
+// handler 的参数列表可变：
+//    [](const Req&)               { ... }
+//    [](const Req&, Res&)         { ... }
+//    [](const Req&, Res&, string) { ... }
+//
+// 优先按 (Req, Res) 探测（最常见），不行再退到 (Req)。
+//
+// ⚠️ 不能用 std::conditional_t —— 它会**同时实例化两个分支**，
+//    对不可调用的那个分支就是硬错误（不是 SFINAE）。
+//    所以用偏特化（partial specialization）做惰性求值。
+//
+// ⚠️ 这里只处理「不带 body」的两档（(Req) / (Req,Res)）。
+//    带 body 的 handler 走 handler_body_result_t（另一条路）——
+//    因为 (Req,Res,string) 的 lambda 没法按 (Req) 调用，
+//    如果 fallback 分支实例化它就会硬报错。
+template <typename F, bool = InvocableWith<std::remove_cvref_t<F>, const Req&, Res&>>
+struct handler_ret_selector {
+    using type = std::invoke_result_t<std::remove_cvref_t<F>, const Req&, Res&>;
+};
+
+template <typename F>
+struct handler_ret_selector<F, false> {
+    using type = std::invoke_result_t<std::remove_cvref_t<F>, const Req&>;
+};
+
+template <typename F>
+using handler_result_t = typename handler_ret_selector<F>::type;
+
+// 带 body 的 handler 的返回类型
+//
+// ⚠️ 必须单独一个 trait —— 带 body 的 lambda 只能按 (Req,Res,string) 调，
+//    用 handler_result_t 会实例化「按 (Req) 调」的分支 -> 硬报错。
+template <typename F>
+using handler_body_result_t =
+    std::invoke_result_t<std::remove_cvref_t<F>, const Req&, Res&, std::string>;
+
+// 判断 handler 返回的是不是 Result<T>
+template <typename F>
+inline constexpr bool handler_returns_result_v =
+    is_result_type_v<handler_result_t<F>>;
+
+// 把「返回 Result<void> 的中间件」适配成标准 Middleware
+//
+// ⚠️ 调用约定：
+//   * 返回 Ok   -> 什么都不做（用户已经自己 next() 了）
+//   * 返回 Err  -> res.fail(err)（如果响应还没发出去）
+template <typename F>
+inline Middleware as_result_middleware(F&& f) {
+    using Fn = std::remove_cvref_t<F>;
+    return [fn = std::forward<F>(f)](const Req& req, Res& res,
+                                     const Next& next) {
+        auto r = fn(req, res, next);
+        if (!r) {
+            // ⚠️ 响应已经发出去了就不要再写 ——
+            //    否则会 double end（uWS 会崩）。
+            if (!res.sent()) {
+                res.fail(r.error());
+            }
+        }
+    };
+}
+
+// ===========================================================================
+// invoke_handler —— 按 handler 的实际 arity 调用它
+//
+// handler 可以写成：
+//    [](const Req&)               { ... }
+//    [](const Req&, Res&)         { ... }
+//    [](const Req&, Res&, string) { ... }
+//
+// 框架统一按 (Req, Res) 调用 —— 但用户写的 lambda 可能只接受 (Req)。
+// 所以这里按「能调用的最宽形态」分派。
+//
+// ⚠️ 返回值统一按 Result<T> 处理（void 会被包成 Result<void> 的成功态）。
+//    调用方（register_route）用 if constexpr 区分处理。
+// ===========================================================================
+namespace detail {
+
+// 调用 handler，返回它的返回值。
+//
+// ⚠️ 返回类型用 handler_result_t 显式指定 ——
+//    不能用 auto + if constexpr（两个分支的返回类型可能不同，
+//    而且 void 分支会让调用方的 `auto r = ...` 报 "deduced type 'void'"）。
+template <typename F>
+handler_result_t<F> invoke_handler(F&& fn, const Req& req, Res& res) {
+    if constexpr (std::is_invocable_v<F, const Req&, Res&>) {
+        return std::invoke(std::forward<F>(fn), req, res);
+    } else {
+        // 只接受 (const Req&)
+        return std::invoke(std::forward<F>(fn), req);
+    }
+}
+
+}  // namespace detail
 
 // 带优先级的中间件条目
 struct MwEntry {
@@ -5028,13 +5278,33 @@ public:
         cm.pattern = std::move(pattern);
         if constexpr (is_body_handler) {
             cm.wants_body = true;
-            cm.body_handler = [fn = std::forward<F>(f)](const Req& req, Res& res, std::string body) {
-                fn(req, res, std::move(body));
-            };
+            using Ret = handler_body_result_t<Fn>;
+            if constexpr (is_result_type_v<Ret>) {
+                cm.body_handler = [fn = std::forward<F>(f)](const Req& req, Res& res, std::string body) {
+                    auto r = fn(req, res, std::move(body));
+                    detail::apply_result(res, std::move(r));
+                };
+            } else {
+                static_assert(std::is_void_v<Ret>,
+                              "handler 返回值必须是 void 或 Result<T>");
+                cm.body_handler = [fn = std::forward<F>(f)](const Req& req, Res& res, std::string body) {
+                    fn(req, res, std::move(body));
+                };
+            }
         } else {
-            cm.handler = [fn = std::forward<F>(f)](const Req& req, Res& res) {
-                fn(req, res);
-            };
+            using Ret = handler_result_t<Fn>;
+            if constexpr (is_result_type_v<Ret>) {
+                cm.handler = [fn = std::forward<F>(f)](const Req& req, Res& res) {
+                    auto r = detail::invoke_handler(fn, req, res);
+                    detail::apply_result(res, std::move(r));
+                };
+            } else {
+                static_assert(std::is_void_v<Ret>,
+                              "handler 返回值必须是 void 或 Result<T>");
+                cm.handler = [fn = std::forward<F>(f)](const Req& req, Res& res) {
+                    detail::invoke_handler(fn, req, res);
+                };
+            }
         }
         custom_methods_.push_back(std::move(cm));
     }
@@ -5105,6 +5375,50 @@ public:
 
     void use(std::string prefix, Middleware mw, int priority) {
         add_mw(std::move(mw), priority, std::move(prefix));
+    }
+
+    // ---- Result 风格的中间件 ----
+    //
+    //   srv.use([](const Req& req, Res& res, const Next& next) -> Result<void> {
+    //       if (!auth(req)) return Err::unauthorized("AUTH_REQUIRED", "需要登录");
+    //       next();
+    //       return {};
+    //   });
+    //
+    // 返回 Err 时框架统一写错误响应（不用自己调 res.fail）。
+    // 返回 Ok 时什么都不做（用户自己 next() 了）。
+    //
+    // ⚠️ 这些重载和上面的 `use(Middleware)` 重载不冲突 ——
+    //    返回 Result 的 lambda **不能**隐式转成 Middleware
+    //    （返回类型不匹配），所以编译器会选到模板重载。
+    template <typename F>
+        requires(returns_result_v<std::remove_cvref_t<F>&, const Req&, Res&,
+                                   const Next&>)
+    void use(F&& f) {
+        add_mw(as_result_middleware(std::forward<F>(f)), order::NORMAL, {});
+    }
+
+    template <typename F>
+        requires(returns_result_v<std::remove_cvref_t<F>&, const Req&, Res&,
+                                   const Next&>)
+    void use(F&& f, int priority) {
+        add_mw(as_result_middleware(std::forward<F>(f)), priority, {});
+    }
+
+    template <typename F>
+        requires(returns_result_v<std::remove_cvref_t<F>&, const Req&, Res&,
+                                   const Next&>)
+    void use(std::string prefix, F&& f) {
+        add_mw(as_result_middleware(std::forward<F>(f)), order::NORMAL,
+               std::move(prefix));
+    }
+
+    template <typename F>
+        requires(returns_result_v<std::remove_cvref_t<F>&, const Req&, Res&,
+                                   const Next&>)
+    void use(std::string prefix, F&& f, int priority) {
+        add_mw(as_result_middleware(std::forward<F>(f)), priority,
+               std::move(prefix));
     }
 
     // 前缀中间件 + 切面（切面自动包成中间件）
@@ -5836,6 +6150,14 @@ private:
         add_mw(as_middleware(std::forward<A>(a), priority), priority, {});
     }
 
+    // Result 风格的切面（返回 Result<void>）
+    template <typename A>
+        requires(returns_result_v<std::remove_cvref_t<A>&, const Req&, Res&,
+                                   const Next&>)
+    void add_aspect(A&& a, int priority) {
+        add_mw(as_result_middleware(std::forward<A>(a)), priority, {});
+    }
+
     // ---- 注册后置切面 ----
     void add_after(AfterHandler h, int priority, std::string prefix) {
         if (setup_done_) {
@@ -5898,6 +6220,39 @@ private:
     //   * 一个 RouteBuilder —— 路由元数据（tag / summary / description）
     //
     // 三种形态共用这一份实现 —— 之前是三份几乎一样的代码。
+    //
+    // ---------------------------------------------------------------------------
+    // handler 的三种返回形态（自动识别，不用显式指定）：
+    //
+    //   1) void            —— 传统模式，handler 自己写响应
+    //        [](const Req& req, Res& res) { res.json(obj); }
+    //
+    //   2) Result<T>       —— 自动模式
+    //        [](const Req& req) -> Result<User> {
+    //            if (!ok) return Err::not_found("USER_NOT_FOUND", "用户不存在");
+    //            return user;                    // 隐式转 Result<User>
+    //        }
+    //        失败 -> 统一错误 envelope
+    //        成功 -> 统一成功 envelope {"ok":true,"data":<T>}
+    //
+    //   3) Result<void>    —— 自动模式，只判成败，响应自己写
+    //        [](const Req& req, Res& res) -> Result<void> {
+    //            if (!ok) return Err::forbidden("NO_PERM");
+    //            res.text("done");
+    //            return {};
+    //        }
+    //
+    // ⚠️ 为什么不用「多一个重载/模板参数」来区分？
+    //    因为 handler 的返回类型在 C++ 里是**擦除**的 ——
+    //    RouteEntry 存的是 MoveOnlyFn<void(const Req&, Res&)>，
+    //    框架调用时已经看不到原始返回类型了。
+    //    所以必须在**注册时**（模板还没擦除）就把返回值处理掉：
+    //    包装成一个 void lambda，内部调用 apply_result()。
+    //
+    //    这样：
+    //      * RouteEntry 结构不变（不用加字段、不用改类型系统）
+    //      * 运行期零额外开销（void 路径的代码完全没变）
+    //      * 中间件/切面链也不受影响
     template <typename F, typename... Rest>
     void register_route(std::string method, std::string pattern, F&& f,
                         Rest&&... rest) {
@@ -5913,13 +6268,41 @@ private:
         parse_constraints(e);
         if constexpr (is_body_handler) {
             e.wants_body = true;
-            e.body_handler = [fn = std::forward<F>(f)](const Req& req, Res& res, std::string body) {
-                fn(req, res, std::move(body));
-            };
+            using Ret = handler_body_result_t<Fn>;
+            if constexpr (is_result_type_v<Ret>) {
+                // Result 模式：把返回值转成响应
+                e.body_handler = [fn = std::forward<F>(f)](const Req& req, Res& res, std::string body) {
+                    auto r = fn(req, res, std::move(body));
+                    detail::apply_result(res, std::move(r));
+                };
+            } else {
+                // 传统模式：void 返回值
+                static_assert(std::is_void_v<Ret>,
+                              "handler 返回值必须是 void 或 Result<T>"
+                              "（Result 的用法：见 mws_result.hpp）");
+                e.body_handler = [fn = std::forward<F>(f)](const Req& req, Res& res, std::string body) {
+                    fn(req, res, std::move(body));
+                };
+            }
         } else {
-            e.handler = [fn = std::forward<F>(f)](const Req& req, Res& res) {
-                fn(req, res);
-            };
+            // ⚠️ handler 的参数可以是 (Req) / (Req, Res) ——
+            //    返回值探测用 handler_result_t（自动适配各种 arity）。
+            using Ret = handler_result_t<Fn>;
+            if constexpr (is_result_type_v<Ret>) {
+                // Result 模式：把返回值转成响应
+                e.handler = [fn = std::forward<F>(f)](const Req& req, Res& res) {
+                    auto r = detail::invoke_handler(fn, req, res);
+                    detail::apply_result(res, std::move(r));
+                };
+            } else {
+                // 传统模式：void 返回值
+                static_assert(std::is_void_v<Ret>,
+                              "handler 返回值必须是 void 或 Result<T>"
+                              "（Result 的用法：见 mws_result.hpp）");
+                e.handler = [fn = std::forward<F>(f)](const Req& req, Res& res) {
+                    detail::invoke_handler(fn, req, res);
+                };
+            }
         }
 
         // ---- 尾参处理（切面 + 元数据）----
@@ -5963,7 +6346,13 @@ private:
     void attach_tail(RouteEntry& e, X&& x) {
         using Xx = std::remove_cvref_t<X>;
         if constexpr (AspectLike<Xx>) {
-            e.aspects.push_back(as_middleware(std::forward<X>(x)));
+            // ⚠️ 切面返回 Result<void> 时走 Result 适配器 ——
+            //    返回错误时框架统一写错误响应。
+            if constexpr (returns_result_v<Xx&, const Req&, Res&, const Next&>) {
+                e.aspects.push_back(as_result_middleware(std::forward<X>(x)));
+            } else {
+                e.aspects.push_back(as_middleware(std::forward<X>(x)));
+            }
         } else if constexpr (std::same_as<Xx, RouteBuilder>) {
             apply_meta(x);
         }
