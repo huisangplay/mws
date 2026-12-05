@@ -4235,8 +4235,29 @@ private:
 // ===========================================================================
 namespace detail {
 
+// 把 Result 转成响应
+//
+// ⚠️ **必须检查 res.responded()** ——
+//    handler 的签名可以是 (Req) / (Req, Res) / (Req, Res, string)，
+//    其中带 Res 的那种**可能自己已经写了响应**：
+//
+//      srv.get("/x", [](const Req&, Res& res) -> Result<int> {
+//          res.text("already sent");
+//          return 42;          // <- 这里如果再写一次，就是 double end
+//      });
+//
+//    uWS 在「响应已发出后再 end()」会崩（不是静默出错，是直接崩）。
+//
+//    为什么用 responded() 而不是 sent()？
+//    responded() 还覆盖了**延迟模式**（deferred）——
+//    中间件链里的 Around 切面会把响应缓存起来，等整条链退栈后再发。
+//    这时候 sent_ 还是 false，但 deferred_sent_ 已经 true 了。
+//    只看 sent() 会漏掉这种情况，导致缓存的 body 被 Result 的值覆盖。
 template <typename T>
 void apply_result(Res& res, Result<T> r) {
+    // handler 已经自己写完响应了 —— 不能再写
+    if (res.responded()) return;
+
     if (!r) {
         res.fail(r.error());
         return;
@@ -4712,6 +4733,11 @@ inline constexpr bool handler_returns_result_v =
 // ⚠️ 调用约定：
 //   * 返回 Ok   -> 什么都不做（用户已经自己 next() 了）
 //   * 返回 Err  -> res.fail(err)（如果响应还没发出去）
+//
+// ⚠️ 用 responded() 而不是 sent() 判断「响应是否已经写了」——
+//    responded() 还覆盖延迟模式（deferred）。
+//    Around 切面把响应缓存起来等整条链退栈后再发，
+//    这时候 sent_ 还是 false，但内容已经定了 —— 再写会覆盖它。
 template <typename F>
 inline Middleware as_result_middleware(F&& f) {
     using Fn = std::remove_cvref_t<F>;
@@ -4721,7 +4747,7 @@ inline Middleware as_result_middleware(F&& f) {
         if (!r) {
             // ⚠️ 响应已经发出去了就不要再写 ——
             //    否则会 double end（uWS 会崩）。
-            if (!res.sent()) {
+            if (!res.responded()) {
                 res.fail(r.error());
             }
         }

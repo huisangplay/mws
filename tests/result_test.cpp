@@ -95,6 +95,27 @@ static void setup_routes(Server& srv) {
         return Err::forbidden("NO_PERM", "没有权限");
     });
 
+    // ---- 回归：handler 自己写了响应 + 返回 Result ----
+    //
+    // ⚠️ 这是**双写**场景：
+    //    handler 签名带 Res，说明它可能自己写响应。
+    //    如果它写了，框架就不能再写一次 ——
+    //    否则 uWS 会在「已发出的响应上再 end()」，直接崩。
+    //
+    //    框架必须先检查 res.responded()。
+    srv.get("/double_write", [](const Req&, Res& res) -> Result<int> {
+        res.text("handler-wrote-this");
+        return 42;   // <- 框架不能把这个 42 再写出去
+    });
+
+    // ---- 回归：handler 自己写了响应 + 返回失败的 Result ----
+    //
+    //    同样不能写错误响应（响应已经发出去了）。
+    srv.get("/double_write_err", [](const Req&, Res& res) -> Result<int> {
+        res.text("handler-wrote-this");
+        return Err::not_found("X", "不该被写到响应里");
+    });
+
     // ---- 带 body 的 Result handler ----
     srv.post("/echo", [](const Req&, Res&, std::string body) -> Result<User> {
         if (body.empty()) {
@@ -223,6 +244,32 @@ static void run_tests(Client& cli) {
                       b.find("\"ok\": false") != std::string::npos,
                   "void_err ok:false");
             CHECK(b.find("NO_PERM") != std::string::npos, "void_err 含错误码");
+        }
+    }
+
+    SECTION("回归：handler 自己写了响应，框架不能再写");
+    {
+        // 成功返回 —— 框架不能把 42 写出去（会覆盖 handler 的 body）
+        auto r = cli.get("/double_write");
+        CHECK(r.has_value(), "double_write 请求成功");
+        if (r) {
+            CHECK(r->status == 200, "double_write 状态码 200");
+            CHECK(r->body.find("handler-wrote-this") != std::string::npos,
+                  "double_write body 是 handler 写的");
+            CHECK(r->body.find("42") == std::string::npos,
+                  "double_write body 不含 Result 的值（没被覆盖）");
+        }
+
+        // 失败返回 —— 框架不能写错误响应（响应已经发出去了）
+        auto r2 = cli.get("/double_write_err");
+        CHECK(r2.has_value(), "double_write_err 请求成功");
+        if (r2) {
+            CHECK(r2->status == 200, "double_write_err 状态码 200（不是 404）");
+            CHECK(r2->body.find("handler-wrote-this") != std::string::npos,
+                  "double_write_err body 是 handler 写的");
+            CHECK(r2->body.find("\"ok\":false") == std::string::npos &&
+                      r2->body.find("\"ok\": false") == std::string::npos,
+                  "double_write_err 没有被写上错误 envelope");
         }
     }
 
