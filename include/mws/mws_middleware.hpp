@@ -206,7 +206,8 @@ void cors(S& srv, CorsOptions opts) {
         // 回 405（该路径不支持 OPTIONS），比 404 更准确。
         //
         // ⚠️ 用 fail() 而不是 text()：保持和所有其他错误一样的 envelope 格式。
-        res.fail(405, "METHOD_NOT_ALLOWED", "method not allowed");
+        res.fail(status::METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED",
+                 "method not allowed");
     });
 }
 
@@ -1565,7 +1566,8 @@ void health_check(S& srv, std::shared_ptr<HealthState> state = nullptr,
             res.success(d);
         } else {
             // 正在下线 -> 503
-            res.fail(503, "SERVICE_DRAINING", "service is draining");
+            res.fail(status::SERVICE_UNAVAILABLE, "SERVICE_DRAINING",
+                     "service is draining");
         }
     });
 }
