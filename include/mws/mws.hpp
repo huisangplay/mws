@@ -84,6 +84,11 @@ extern "C" void us_loop_pump(struct us_loop_t* loop);
 // 日期 / 时间工具（HTTP 日期、ISO 8601、时长解析）
 #include "mws_time.hpp"
 
+// 统一响应模型（ApiError / Result<T> / envelope 构造）
+//
+// 放在 mws_json.hpp 之后 —— ApiError::to_json() 需要 JsonValue。
+#include "mws_result.hpp"
+
 // 路由约束 + 路由元数据（ParamConstraint / RouteMeta / RouteBuilder）
 //
 // 注意：本文件不 include mws.hpp（避免循环依赖），
@@ -3072,14 +3077,74 @@ class Res {
         return error(status::SERVICE_UNAVAILABLE, msg);
     }
 
-    // 错误响应：{"error": "..."}
-    Res& error(int code, std::string_view msg) {
-        std::string body = "{\"error\":";
-        detail::json_escape(body, msg);
-        body += "}";
-        status(code);
+    // =======================================================================
+    // 错误响应（统一 envelope 格式）
+    //
+    // 框架**所有**错误响应都用同一个形状：
+    //
+    //   {
+    //     "ok": false,
+    //     "error": {
+    //       "code": "NOT_FOUND",        // 机器可读
+    //       "message": "not found",     // 人读
+    //       "status": 404,              // HTTP 状态码
+    //       "details": [...]            // 可选
+    //     }
+    //   }
+    //
+    // 和成功响应的形状对称：
+    //
+    //   { "ok": true, "data": <业务数据> }
+    //
+    // 这样客户端可以用**同一套代码**处理所有响应：
+    //   body = JSON.parse(res.body)
+    //   if (!body.ok) { showError(body.error.message) }
+    //   else { render(body.data) }
+    //
+    // ⚠️ 这是 breaking change：
+    //    旧格式 {"error":"msg"} 不再出现。
+    // =======================================================================
+
+    // 结构化错误（推荐）
+    //
+    //   res.fail(Err::not_found("USER_NOT_FOUND", "用户不存在"));
+    //
+    // ApiError 里带 details 时，错误对象里会多一个 "details" 字段。
+    Res& fail(const ApiError& e) {
+        status(e.status());
         type(mime::JSON);
-        send_raw(body);
+        send_raw(detail::build_error_envelope(e));
+        return *this;
+    }
+
+    // 便捷重载：状态码 + 错误码 + 消息
+    Res& fail(int st, std::string_view code, std::string_view msg) {
+        return fail(ApiError(st, std::string(code), std::string(msg)));
+    }
+
+    // 便捷重载：状态码 + 消息（错误码自动派生）
+    Res& fail(int st, std::string_view msg) {
+        return fail(Err::make(st, std::string(msg)));
+    }
+
+    // 统一错误响应（旧 API 的 envelope 版本）
+    //
+    //   res.error(400, "参数错误")
+    //   → {"ok":false,"error":{"code":"BAD_REQUEST","message":"参数错误","status":400}}
+    Res& error(int code, std::string_view msg) {
+        return fail(Err::make(code, std::string(msg)));
+    }
+
+    // 成功响应（envelope 版本）
+    //
+    //   res.ok({"id": 42})
+    //   → {"ok":true,"data":{"id":42}}
+    //
+    // T 必须能 to_json。
+    template <typename T>
+    Res& ok_data(const T& obj) {
+        type(mime::JSON);
+        send_raw(detail::build_ok_envelope(obj));
         return *this;
     }
 
@@ -6199,9 +6264,15 @@ private:
                     }
                     if (constraint_failed) {
                         // 路径形状对，但类型约束不满足 -> 400
+                        //
+                        // ⚠️ 这里直接操作 uWS 的 res（没有 Res 包装），
+                        //    所以要手写 envelope —— 用同一个构造函数，
+                        //    保证格式和 Res::fail() 完全一致。
                         res->writeStatus(detail::status_line(400));
                         res->writeHeader("Content-Type", mime::JSON);
-                        res->end("{\"error\":\"invalid path parameter\"}");
+                        res->end(detail::build_error_envelope(
+                            Err::bad_request("INVALID_PATH_PARAM",
+                                             "invalid path parameter")));
                         return;
                     }
                 }
@@ -6224,8 +6295,14 @@ private:
                 }
 
                 // 没有兜底路由 -> 404
+                //
+                // ⚠️ 统一 envelope：以前这里是空 body，
+                //    客户端拿到 404 什么信息都没有。
+                //    现在和其他错误一样是 {"ok":false,"error":{...}}。
                 res->writeStatus(detail::status_line(404));
-                res->end();
+                res->writeHeader("Content-Type", mime::JSON);
+                res->end(detail::build_error_envelope(
+                    Err::not_found("ROUTE_NOT_FOUND", "route not found")));
             };
 
             app_->any("/*", [catch_all](uWS::HttpResponse<false>* res,
@@ -6318,8 +6395,10 @@ private:
             }
             if (!allow) {
                 res->writeStatus(detail::status_line(reject_status_));
-                res->writeHeader("Content-Type", mime::TEXT);
-                res->end("forbidden");
+                res->writeHeader("Content-Type", mime::JSON);
+                res->end(detail::build_error_envelope(
+                    Err::make(reject_status_, "CONNECTION_REJECTED",
+                              "connection rejected")));
                 return;
             }
         }
@@ -6602,7 +6681,10 @@ private:
                     parser->bytes_received() + chunk.size() > limit) {
                     *finished = true;
                     res->writeStatus(detail::status_line(413));
-                    res->end("payload too large");
+                    res->writeHeader("Content-Type", mime::JSON);
+                    res->end(detail::build_error_envelope(
+                        Err::make(413, "PAYLOAD_TOO_LARGE",
+                                  "payload too large")));
                     return;
                 }
 
@@ -6611,7 +6693,9 @@ private:
                     // 解析出错（或者用户中止了）
                     *finished = true;
                     res->writeStatus(detail::status_line(400));
-                    res->end(parser->error());
+                    res->writeHeader("Content-Type", mime::JSON);
+                    res->end(detail::build_error_envelope(
+                        Err::bad_request("INVALID_BODY", parser->error())));
                     return;
                 }
                 if (is_last) {
@@ -6647,7 +6731,10 @@ private:
             if (limit > 0 && stream->bytes_received() + chunk.size() > limit) {
                 *finished = true;
                 res->writeStatus(detail::status_line(413));
-                res->end("payload too large");
+                res->writeHeader("Content-Type", mime::JSON);
+                res->end(detail::build_error_envelope(
+                    Err::make(413, "PAYLOAD_TOO_LARGE",
+                              "payload too large")));
                 return;
             }
 
@@ -6656,7 +6743,9 @@ private:
                 // 回调返回 false —— 用户要中止
                 *finished = true;
                 res->writeStatus(detail::status_line(499));
-                res->end();
+                res->writeHeader("Content-Type", mime::JSON);
+                res->end(detail::build_error_envelope(
+                    Err::make(499, "CLIENT_ABORTED", "client aborted")));
                 return;
             }
             if (is_last) {
@@ -6758,7 +6847,9 @@ private:
                 *finished = true;
                 // 直接回 413 并断开，不继续收数据
                 res->writeStatus(detail::status_line(413));
-                res->end("payload too large");
+                res->writeHeader("Content-Type", mime::JSON);
+                res->end(detail::build_error_envelope(
+                    Err::make(413, "PAYLOAD_TOO_LARGE", "payload too large")));
                 return;
             }
 

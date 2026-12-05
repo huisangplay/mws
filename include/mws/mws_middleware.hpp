@@ -204,8 +204,9 @@ void cors(S& srv, CorsOptions opts) {
     srv.options("/*", [](const Req&, Res& res) {
         // 走到这里说明这不是预检（没有 Origin 头）——
         // 回 405（该路径不支持 OPTIONS），比 404 更准确。
-        res.status(status::METHOD_NOT_ALLOWED);
-        res.text("method not allowed");
+        //
+        // ⚠️ 用 fail() 而不是 text()：保持和所有其他错误一样的 envelope 格式。
+        res.fail(405, "METHOD_NOT_ALLOWED", "method not allowed");
     });
 }
 
@@ -1398,10 +1399,21 @@ inline void ratelimit_reject(Res& res, const ratelimit::Result& r,
     res.header("retry-after", std::to_string(retry_after));
     res.header("x-ratelimit-limit", "0");
     res.header("x-ratelimit-remaining", "0");
-    res.json(std::map<std::string, std::string>{
-        {"error", "too many requests"},
-        {"retry_after", std::to_string(retry_after)},
-    });
+
+    // ⚠️ 统一 envelope 格式。
+    //    以前这里是 res.json(map<string,string>)，有两个问题：
+    //      1. 格式和别处的错误不一致（{"error":"..."} vs {"ok":false,...}）
+    //      2. map<string,string> 强制所有值都是**字符串** ——
+    //         "retry_after" 变成 "3" 而不是数字 3
+    //
+    // 现在用 ApiError 的 details 字段承载额外信息，
+    // retry_after 是**数字**（JSON number）。
+    ApiError e = Err::make(status_code, "TOO_MANY_REQUESTS",
+                           "too many requests");
+    detail::JsonValue d = detail::JsonValue::make_object();
+    d["retry_after"] = static_cast<double>(retry_after);
+    e.set_details(std::move(d));
+    res.fail(e);
 }
 
 // 限流通过时写回剩余额度
@@ -1535,16 +1547,25 @@ void health_check(S& srv, std::shared_ptr<HealthState> state = nullptr,
                   std::string_view ready_path = "/readyz") {
     if (!state) state = std::make_shared<HealthState>();
 
+    // ⚠️ 统一 envelope 格式：
+    //    成功 -> {"ok":true,"data":{"status":"ok"}}
+    //    失败 -> {"ok":false,"error":{...}}
+    //
+    // 以前用 res.json(map<string,string>)，格式和别处不一致。
     srv.get(std::string(live_path), [](const Req&, Res& res) {
-        res.json(std::map<std::string, std::string>{{"status", "ok"}});
+        detail::JsonValue d = detail::JsonValue::make_object();
+        d["status"] = std::string_view("ok");
+        res.ok_data(d);
     });
 
     srv.get(std::string(ready_path), [state](const Req&, Res& res) {
         if (state->ready()) {
-            res.json(std::map<std::string, std::string>{{"status", "ready"}});
+            detail::JsonValue d = detail::JsonValue::make_object();
+            d["status"] = std::string_view("ready");
+            res.ok_data(d);
         } else {
-            res.status(status::SERVICE_UNAVAILABLE);
-            res.json(std::map<std::string, std::string>{{"status", "draining"}});
+            // 正在下线 -> 503
+            res.fail(503, "SERVICE_DRAINING", "service is draining");
         }
     });
 }

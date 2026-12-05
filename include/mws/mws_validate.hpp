@@ -731,6 +731,15 @@ public:
     // 错误 JSON（数组）
     //
     //   [{"field":"query.page","message":"不能小于 1"}]
+    //
+    // ⚠️ 这是**裸 JSON 数组**，不是完整响应。
+    //    不要再用它去填 res.error() / res.bad_request() ——
+    //    那样会双重编码（数组被当成字符串塞进 {"error":"..."}）。
+    //
+    //    正确用法：
+    //      res.fail(v.to_api_error());     // <- 推荐
+    //    或者如果你就是想自己拼：
+    //      res.json_raw(v.error_json());   // <- 裸数组，不走 envelope
     std::string error_json() const {
         std::string out = "[";
         for (size_t i = 0; i < errors_.size(); ++i) {
@@ -739,6 +748,37 @@ public:
         }
         out += "]";
         return out;
+    }
+
+    // 转成结构化错误（推荐）
+    //
+    //   res.fail(v.to_api_error());
+    //
+    // 产出：
+    //   {
+    //     "ok": false,
+    //     "error": {
+    //       "code": "VALIDATION_FAILED",
+    //       "message": "参数校验失败",
+    //       "status": 422,
+    //       "details": [
+    //         {"field": "query.page", "message": "不能小于 1"},
+    //         {"field": "body.email",  "message": "格式错误"}
+    //       ]
+    //     }
+    //   }
+    //
+    // ⚠️ 状态码用 **422 Unprocessable Entity** 而不是 400 ——
+    //    语义更准确（语法没问题，是语义不合法）。
+    //    但如果你想保持 400，调用方可以改 error 的 status。
+    ApiError to_api_error(int status = 422,
+                          std::string_view code = "VALIDATION_FAILED",
+                          std::string_view message = "参数校验失败") const {
+        ApiError e(status, std::string(code), std::string(message));
+        for (const auto& err : errors_) {
+            e.add_detail(err.field, err.message);
+        }
+        return e;
     }
 
     // 错误文本（人读）

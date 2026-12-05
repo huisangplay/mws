@@ -399,7 +399,10 @@ public:
             if (!self->negotiate_subprotocol(behavior, proto, selected)) {
                 // 协商失败 -> 拒绝升级
                 res->writeStatus(detail::status_line(400));
-                res->end("unsupported subprotocol");
+                res->writeHeader("Content-Type", mime::JSON);
+                res->end(detail::build_error_envelope(
+                    Err::bad_request("UNSUPPORTED_SUBPROTOCOL",
+                                     "unsupported subprotocol")));
                 return;
             }
             ud.protocol = selected;
@@ -412,7 +415,9 @@ public:
                     // 鉴权失败 -> 拒绝升级
                     // 必须自己响应，否则 uWS 会因为「handler 返回但没响应」而 terminate
                     res->writeStatus(detail::status_line(401));
-                    res->end("unauthorized");
+                    res->writeHeader("Content-Type", mime::JSON);
+                    res->end(detail::build_error_envelope(
+                        Err::unauthorized("UNAUTHORIZED", "unauthorized")));
                     return;
                 }
             }
