@@ -232,6 +232,27 @@ inline ApiError not_found(std::string message) {
     return make(404, std::move(message));
 }
 
+inline ApiError method_not_allowed(std::string code, std::string message) {
+    return make(405, std::move(code), std::move(message));
+}
+inline ApiError method_not_allowed(std::string message) {
+    return make(405, std::move(message));
+}
+
+inline ApiError not_acceptable(std::string code, std::string message) {
+    return make(406, std::move(code), std::move(message));
+}
+inline ApiError not_acceptable(std::string message) {
+    return make(406, std::move(message));
+}
+
+inline ApiError request_timeout(std::string code, std::string message) {
+    return make(408, std::move(code), std::move(message));
+}
+inline ApiError request_timeout(std::string message) {
+    return make(408, std::move(message));
+}
+
 inline ApiError conflict(std::string code, std::string message) {
     return make(409, std::move(code), std::move(message));
 }
@@ -253,6 +274,13 @@ inline ApiError payload_too_large(std::string message) {
     return make(413, std::move(message));
 }
 
+inline ApiError uri_too_long(std::string code, std::string message) {
+    return make(414, std::move(code), std::move(message));
+}
+inline ApiError uri_too_long(std::string message) {
+    return make(414, std::move(message));
+}
+
 inline ApiError unsupported_media_type(std::string code, std::string message) {
     return make(415, std::move(code), std::move(message));
 }
@@ -267,11 +295,28 @@ inline ApiError range_not_satisfiable(std::string message) {
     return make(416, std::move(message));
 }
 
-inline ApiError unprocessable(std::string code, std::string message) {
+inline ApiError expectation_failed(std::string code, std::string message) {
+    return make(417, std::move(code), std::move(message));
+}
+inline ApiError expectation_failed(std::string message) {
+    return make(417, std::move(message));
+}
+
+// ⚠️ 名字和 Res::unprocessable_entity 对齐（HTTP 规范里的正式叫法）。
+//    旧名 Err::unprocessable 保留为别名 —— 见下方。
+inline ApiError unprocessable_entity(std::string code, std::string message) {
     return make(422, std::move(code), std::move(message));
 }
-inline ApiError unprocessable(std::string message) {
+inline ApiError unprocessable_entity(std::string message) {
     return make(422, std::move(message));
+}
+
+// 旧名（别名）—— 保留兼容性
+inline ApiError unprocessable(std::string code, std::string message) {
+    return unprocessable_entity(std::move(code), std::move(message));
+}
+inline ApiError unprocessable(std::string message) {
+    return unprocessable_entity(std::move(message));
 }
 
 // 校验失败（422 + VALIDATION_FAILED）
@@ -289,11 +334,28 @@ inline ApiError too_many_requests(std::string message) {
     return make(429, std::move(message));
 }
 
-inline ApiError internal(std::string code, std::string message) {
+inline ApiError header_fields_too_large(std::string code, std::string message) {
+    return make(431, std::move(code), std::move(message));
+}
+inline ApiError header_fields_too_large(std::string message) {
+    return make(431, std::move(message));
+}
+
+// ⚠️ 名字和 Res::internal_error 对齐。
+//    旧名 Err::internal 保留为别名。
+inline ApiError internal_error(std::string code, std::string message) {
     return make(500, std::move(code), std::move(message));
 }
-inline ApiError internal(std::string message) {
+inline ApiError internal_error(std::string message) {
     return make(500, std::move(message));
+}
+
+// 旧名（别名）—— 保留兼容性
+inline ApiError internal(std::string code, std::string message) {
+    return internal_error(std::move(code), std::move(message));
+}
+inline ApiError internal(std::string message) {
+    return internal_error(std::move(message));
 }
 
 inline ApiError not_implemented(std::string code, std::string message) {
