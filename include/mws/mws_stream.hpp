@@ -375,7 +375,7 @@ public:
             std::string_view path = req.path();
             if (path.size() <= url_prefix.size() ||
                 path.compare(0, url_prefix.size(), url_prefix) != 0) {
-                res.error(status::NOT_FOUND, "not found");
+                res.fail(status::NOT_FOUND, "not found");
                 return;
             }
             std::string_view rel = path.substr(url_prefix.size());
@@ -393,7 +393,7 @@ public:
 
         // ---- 路径穿越防护 ----
         if (path_guard::looks_dangerous(rel)) {
-            res.error(status::FORBIDDEN, "forbidden path");
+            res.fail(status::FORBIDDEN, "forbidden path");
             return true;
         }
 
@@ -401,7 +401,7 @@ public:
         if (!path_guard::resolve_within(root_, rel, full)) {
             // 分不清是「穿越」还是「不存在」——
             // 这里统一报 403，避免通过状态码探测文件系统结构。
-            res.error(status::FORBIDDEN, "forbidden path");
+            res.fail(status::FORBIDDEN, "forbidden path");
             return true;
         }
 
@@ -438,13 +438,13 @@ public:
                     return true;
                 }
             }
-            res.error(status::NOT_FOUND, "not found");
+            res.fail(status::NOT_FOUND, "not found");
             return true;
         }
 
         ec.clear();
         if (!std::filesystem::is_regular_file(full, ec) || ec) {
-            res.error(status::NOT_FOUND, "not found");
+            res.fail(status::NOT_FOUND, "not found");
             return true;
         }
 

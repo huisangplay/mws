@@ -1,4 +1,4 @@
-// ===========================================================================
+﻿// ===========================================================================
 // mws.hpp —— 基于 uWebSockets 的易用 Web 框架（micro web server）
 //
 // 设计目标：
@@ -3204,7 +3204,7 @@ class Res {
 
     // 统一错误响应（旧 API 的 envelope 版本）
     //
-    //   res.error(400, "参数错误")
+    //   res.fail(400, "参数错误")
     //   → {"ok":false,"error":{"code":"BAD_REQUEST","message":"参数错误","status":400}}
     //
     // ⚠️ 保留这个旧名是为了兼容 —— 它现在是 fail() 的别名。
@@ -4291,7 +4291,7 @@ using StreamHandler = MoveOnlyFn<void(const Req&, Res&)>;
 //
 // 用法不变：
 //   void my_mw(const Req& req, Res& res, const Next& next) {
-//       if (!auth(req)) { res.error(401, ""); return; }
+//       if (!auth(req)) { res.fail(401, ""); return; }
 //       next();          // 继续
 //   }
 //
@@ -4422,7 +4422,7 @@ using ErrorHandler = MoveOnlyFn<void(const Req&, Res&, std::exception_ptr)>;
 // 用法 1：作为可调用对象的切面
 //   struct AuthAspect {
 //       void operator()(const mws::Req& req, mws::Res& res, const mws::Next& next) const {
-//           if (!check(req)) { res.error(401, "unauthorized"); return; }
+//           if (!check(req)) { res.fail(401, "unauthorized"); return; }
 //           next();
 //       }
 //   };
@@ -4726,6 +4726,34 @@ inline Middleware as_result_middleware(F&& f) {
             }
         }
     };
+}
+
+// 把任意「中间件形态」统一转成 Middleware
+//
+// 支持三种：
+//   1. Middleware（用户自己写的 std::function 风格）
+//   2. 返回 Result<void> 的可调用对象（错误由框架统一写）
+//   3. 切面（Around / Before）
+//
+// ⚠️ 判定顺序不能改 ——
+//    返回 Result 的 lambda **同时**满足 AspectLike
+//    （切面的 Around 签名也是 (Req, Res, Next)），
+//    必须在 Aspect 之前判定，否则会走错分支：
+//    Result 风格会被当成普通切面，错误就**不会**被框架拦截。
+template <typename F>
+inline Middleware to_middleware(F&& f) {
+    using Fn = std::remove_cvref_t<F>;
+    if constexpr (std::same_as<Fn, Middleware>) {
+        return std::forward<F>(f);
+    } else if constexpr (returns_result_v<Fn&, const Req&, Res&, const Next&>) {
+        return as_result_middleware(std::forward<F>(f));
+    } else if constexpr (AspectLike<Fn>) {
+        return as_middleware(std::forward<F>(f));
+    } else {
+        static_assert(sizeof(F) == 0,
+            "mws: use() 的参数必须是 Middleware、返回 Result<void> 的"
+            "中间件，或切面（Around / Before）");
+    }
 }
 
 // ===========================================================================
@@ -5435,71 +5463,48 @@ public:
 
     // ---- 中间件 / 切面 ----
     //
-    // use(mw)            全局中间件，优先级 NORMAL
-    // use(mw, priority)  全局中间件，指定优先级（小 = 先执行）
-    // use(prefix, mw)    仅对某前缀路径生效
-    // use(prefix, mw, priority)
-    void use(Middleware mw) { add_mw(std::move(mw), order::NORMAL, {}); }
-
-    void use(Middleware mw, int priority) { add_mw(std::move(mw), priority, {}); }
-
-    void use(std::string prefix, Middleware mw) {
-        add_mw(std::move(mw), order::NORMAL, std::move(prefix));
-    }
-
-    void use(std::string prefix, Middleware mw, int priority) {
-        add_mw(std::move(mw), priority, std::move(prefix));
-    }
-
-    // ---- Result 风格的中间件 ----
+    //   use(mw)                       全局，优先级 NORMAL
+    //   use(mw, priority)             全局，指定优先级（小 = 先执行）
+    //   use(prefix, mw)               仅对某前缀路径生效
+    //   use(prefix, mw, priority)
     //
-    //   srv.use([](const Req& req, Res& res, const Next& next) -> Result<void> {
-    //       if (!auth(req)) return Err::unauthorized("AUTH_REQUIRED", "需要登录");
-    //       next();
-    //       return {};
-    //   });
+    // ⚠️ 这一组是「统一模板」而不是一堆重载 ——
+    //    之前有 12 个重载（4 个 Middleware + 4 个 Result + 4 个 Aspect），
+    //    逻辑完全一样，只是最后一步「把 callable 转成 Middleware」不同。
     //
-    // 返回 Err 时框架统一写错误响应（不用自己调 res.fail）。
-    // 返回 Ok 时什么都不做（用户自己 next() 了）。
+    //    现在用一个模板 + detail::to_middleware 收敛（见上）：
+    //      * Middleware  -> 直接用
+    //      * 返回 Result -> as_result_middleware()
+    //      * 切面        -> as_middleware()
     //
-    // ⚠️ 这些重载和上面的 `use(Middleware)` 重载不冲突 ——
-    //    返回 Result 的 lambda **不能**隐式转成 Middleware
-    //    （返回类型不匹配），所以编译器会选到模板重载。
+    //    好处：
+    //      1. 少 11 个重载，编译器报错信息短得多
+    //      2. 新增一种中间件形态只要改 traits 一处
+    //      3. 三种形态的「优先级 / 前缀」处理保证一致
+    //
+    // 判定顺序很重要（Result 优先于 Aspect）：
+    //   返回 Result 的 lambda 同时满足 AspectLike，
+    //   必须在 Aspect 之前判定，否则会走错分支。
     template <typename F>
-        requires(returns_result_v<std::remove_cvref_t<F>&, const Req&, Res&,
-                                   const Next&>)
     void use(F&& f) {
-        add_mw(as_result_middleware(std::forward<F>(f)), order::NORMAL, {});
+        add_mw(to_middleware(std::forward<F>(f)), order::NORMAL, {});
     }
 
     template <typename F>
-        requires(returns_result_v<std::remove_cvref_t<F>&, const Req&, Res&,
-                                   const Next&>)
     void use(F&& f, int priority) {
-        add_mw(as_result_middleware(std::forward<F>(f)), priority, {});
+        add_mw(to_middleware(std::forward<F>(f)), priority, {});
     }
 
     template <typename F>
-        requires(returns_result_v<std::remove_cvref_t<F>&, const Req&, Res&,
-                                   const Next&>)
     void use(std::string prefix, F&& f) {
-        add_mw(as_result_middleware(std::forward<F>(f)), order::NORMAL,
+        add_mw(to_middleware(std::forward<F>(f)), order::NORMAL,
                std::move(prefix));
     }
 
     template <typename F>
-        requires(returns_result_v<std::remove_cvref_t<F>&, const Req&, Res&,
-                                   const Next&>)
     void use(std::string prefix, F&& f, int priority) {
-        add_mw(as_result_middleware(std::forward<F>(f)), priority,
+        add_mw(to_middleware(std::forward<F>(f)), priority,
                std::move(prefix));
-    }
-
-    // 前缀中间件 + 切面（切面自动包成中间件）
-    template <typename A>
-        requires AspectLike<A>
-    void use(std::string prefix, A&& a) {
-        add_mw(as_middleware(std::forward<A>(a)), order::NORMAL, std::move(prefix));
     }
 
     // ---- 路由分组 ----
@@ -6890,7 +6895,7 @@ private:
         //
         // 注意：这里放在 snapshot 之后，因为要读 param 值。
         if (!entry->constraints.empty() && !check_constraints(*entry, ctx->req)) {
-            ctx->res.error(status::BAD_REQUEST, "invalid path parameter");
+            ctx->res.fail(status::BAD_REQUEST, "invalid path parameter");
             return;
         }
 
@@ -7078,7 +7083,7 @@ private:
             pending_params_.clear();
         }
         if (!entry->constraints.empty() && !check_constraints(*entry, ctx->req)) {
-            ctx->res.error(status::BAD_REQUEST, "invalid path parameter");
+            ctx->res.fail(status::BAD_REQUEST, "invalid path parameter");
             return;
         }
 
@@ -7564,9 +7569,9 @@ private:
         try {
             std::rethrow_exception(eptr);
         } catch (const std::exception& e) {
-            rs.error(status::INTERNAL_SERVER_ERROR, e.what());
+            rs.fail(status::INTERNAL_SERVER_ERROR, e.what());
         } catch (...) {
-            rs.error(status::INTERNAL_SERVER_ERROR, "internal error");
+            rs.fail(status::INTERNAL_SERVER_ERROR, "internal error");
         }
     }
 

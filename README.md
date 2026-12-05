@@ -478,19 +478,32 @@ srv.use("/api/*", [](const Req& req, Res& res, const Next& next) -> Result<void>
 | `Err::unauthorized` | 401 |
 | `Err::forbidden` | 403 |
 | `Err::not_found` | 404 |
+| `Err::method_not_allowed` | 405 |
+| `Err::not_acceptable` | 406 |
+| `Err::request_timeout` | 408 |
 | `Err::conflict` | 409 |
 | `Err::gone` | 410 |
 | `Err::payload_too_large` | 413 |
+| `Err::uri_too_long` | 414 |
 | `Err::unsupported_media_type` | 415 |
 | `Err::range_not_satisfiable` | 416 |
-| `Err::unprocessable` | 422 |
+| `Err::expectation_failed` | 417 |
+| `Err::unprocessable_entity` | 422 |
+| `Err::validation_failed` | 422（错误码固定 `VALIDATION_FAILED`）|
 | `Err::too_many_requests` | 429 |
-| `Err::internal` | 500 |
+| `Err::header_fields_too_large` | 431 |
+| `Err::internal_error` | 500 |
 | `Err::not_implemented` | 501 |
 | `Err::service_unavailable` | 503 |
 
 每个都有两个重载：`Err::not_found("CODE", "message")`（自定义错误码）和
 `Err::not_found("message")`（错误码自动派生）。
+
+> 名字和 `Res::` 的快捷方法**一一对应** ——
+> `Err::internal_error` ↔ `Res::internal_error`，
+> `Err::unprocessable_entity` ↔ `Res::unprocessable_entity`。
+> 记一个就行。
+> 旧名 `Err::internal` / `Err::unprocessable` 还在（别名），但别用。
 
 **附加细节**：
 
