@@ -54,13 +54,13 @@ static std::string gzip_pack(const std::string& in) {
                      Z_DEFAULT_STRATEGY) != Z_OK) {
         return {};
     }
-    zs.next_in = (Bytef*)in.data();
-    zs.avail_in = (uInt)in.size();
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
+    zs.avail_in = static_cast<uInt>(in.size());
     std::string out;
     char buf[16384];
     int ret;
     do {
-        zs.next_out = (Bytef*)buf;
+        zs.next_out = reinterpret_cast<Bytef*>(buf);
         zs.avail_out = sizeof(buf);
         ret = deflate(&zs, Z_FINISH);
         out.append(buf, sizeof(buf) - zs.avail_out);
@@ -73,13 +73,13 @@ static std::string gzip_pack(const std::string& in) {
 static std::string zlib_pack(const std::string& in) {
     z_stream zs{};
     if (deflateInit(&zs, Z_DEFAULT_COMPRESSION) != Z_OK) return {};
-    zs.next_in = (Bytef*)in.data();
-    zs.avail_in = (uInt)in.size();
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
+    zs.avail_in = static_cast<uInt>(in.size());
     std::string out;
     char buf[16384];
     int ret;
     do {
-        zs.next_out = (Bytef*)buf;
+        zs.next_out = reinterpret_cast<Bytef*>(buf);
         zs.avail_out = sizeof(buf);
         ret = deflate(&zs, Z_FINISH);
         out.append(buf, sizeof(buf) - zs.avail_out);
@@ -95,13 +95,13 @@ static std::string raw_deflate_pack(const std::string& in) {
                      Z_DEFAULT_STRATEGY) != Z_OK) {
         return {};
     }
-    zs.next_in = (Bytef*)in.data();
-    zs.avail_in = (uInt)in.size();
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
+    zs.avail_in = static_cast<uInt>(in.size());
     std::string out;
     char buf[16384];
     int ret;
     do {
-        zs.next_out = (Bytef*)buf;
+        zs.next_out = reinterpret_cast<Bytef*>(buf);
         zs.avail_out = sizeof(buf);
         ret = deflate(&zs, Z_FINISH);
         out.append(buf, sizeof(buf) - zs.avail_out);

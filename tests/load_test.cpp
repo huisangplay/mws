@@ -74,7 +74,7 @@ std::size_t current_rss_kb() {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS pmc{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
-        return static_cast<std::size_t>(pmc.WorkingSetSize / 1024);
+        return pmc.WorkingSetSize / 1024;
     }
 #endif
     return 0;
@@ -117,8 +117,10 @@ bool response_complete(const std::string& acc) {
             return false;
         }
     }
-    const size_t want = static_cast<size_t>(
-        std::strtoull(head.c_str() + cl_pos + 15, nullptr, 10));
+    // strtoull 返回 unsigned long long；64 位下与 size_t 同宽。
+    // 用 auto + 隐式转换，避免恒等转换触发 -Wuseless-cast。
+    const auto want_u64 = std::strtoull(head.c_str() + cl_pos + 15, nullptr, 10);
+    const size_t want = static_cast<size_t>(want_u64);
     return body.size() >= want;
 }
 
@@ -152,7 +154,7 @@ public:
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
         ::inet_pton(AF_INET, host, &addr.sin_addr);
-        if (::connect(s_, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        if (::connect(s_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
             close_conn();
             return false;
         }
@@ -168,7 +170,7 @@ public:
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
         ::inet_pton(AF_INET, host, &addr.sin_addr);
-        if (::connect(s_, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        if (::connect(s_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
             close_conn();
             return false;
         }

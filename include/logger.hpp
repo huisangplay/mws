@@ -332,7 +332,8 @@ inline bool stderr_is_tty() noexcept {
 // 拿到的经常是毫不相干的值（比如 0，或者「文件不存在」）。
 inline unsigned long last_os_error() noexcept {
 #ifdef _WIN32
-    return static_cast<unsigned long>(::GetLastError());
+    // GetLastError() 返回 DWORD（在 Windows 上就是 unsigned long），无需转换。
+    return ::GetLastError();
 #else
     return static_cast<unsigned long>(errno);
 #endif
@@ -1800,19 +1801,25 @@ private:
         // 这里截成 "Foo::bar" 这样的短名 —— 和旧版 __func__ 的输出保持一致。
         std::string_view func = short_function_name(loc.function_name());
 
+        // ⚠️ std::source_location::line() 返回 uint_least32_t（无符号），
+        //    而 format_into 收的是 int（有符号）。
+        //    源文件行号不可能超过 INT_MAX，所以这里转换是安全的 ——
+        //    但要显式转换，否则 -Wsign-conversion 会报警。
+        const int line_no = static_cast<int>(loc.line());
+
         for (auto& s : *snapshot) {
             if (!s->should_log(lv)) continue;
             try {
                 if (s->wants_color()) {
                     if (!color_done) {
-                        formatter_->format_into(colored, tf, lv, name_, file, loc.line(),
+                        formatter_->format_into(colored, tf, lv, name_, file, line_no,
                                                 func, msg, true);
                         color_done = true;
                     }
                     s->log(lv, colored);
                 } else {
                     if (!plain_done) {
-                        formatter_->format_into(plain, tf, lv, name_, file, loc.line(),
+                        formatter_->format_into(plain, tf, lv, name_, file, line_no,
                                                 func, msg, false);
                         plain_done = true;
                     }

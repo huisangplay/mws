@@ -4,7 +4,11 @@
 
 int main(int argc, char** argv) {
     const char* host = (argc > 1) ? argv[1] : "127.0.0.1";
-    const int port = (argc > 2) ? std::atoi(argv[2]) : 18098;
+    const int port_arg = (argc > 2) ? std::atoi(argv[2]) : 18098;
+    // 端口是 uint16_t（0..65535）—— 夹一下，避免溢出成负数。
+    const uint16_t port = (port_arg > 0 && port_arg <= 65535)
+                              ? static_cast<uint16_t>(port_arg)
+                              : 18098;
 
     mws::Server srv;
     srv.get("/ping", [](const mws::Req&, mws::Res& res) {

@@ -41,13 +41,21 @@ using namespace mws;
 
 static int g_pass = 0, g_fail = 0;
 
+// 注意：msg 可能是 const char* 也可能是 std::string（拼接出来的）。
+// %s 传 std::string 是 UB，所以统一转成 const char*。
+// 用一个小的辅助函数而不是 std::string(msg).c_str() ——
+// 后者在 msg 已经是 const char* 时会触发 -Wuseless-cast（多余的拷贝）。
+inline const char* check_msg(const char* s) { return s; }
+inline const char* check_msg(const std::string& s) { return s.c_str(); }
+
 #define CHECK(cond, msg)                                                    \
     do {                                                                    \
         if (cond) {                                                         \
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", check_msg(msg),           \
+                        __FILE__, __LINE__);                               \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -92,7 +100,7 @@ int main(int argc, char** argv) {
     Server srv;
     setup_routes(srv);
 
-    std::thread server([&] { srv.run("127.0.0.1", port); });
+    std::thread server([&] { srv.run("127.0.0.1", static_cast<uint16_t>(port)); });
 
     std::string base = "http://127.0.0.1:" + std::to_string(port);
     Client probe(base);
@@ -231,14 +239,14 @@ int main(int argc, char** argv) {
                 if (ready.load()) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
-            before = (int)g_hub->total_subscribers();
+            before = static_cast<int>(g_hub->total_subscribers());
             CHECK(before >= 1, "订阅已登记");
             t.join();
         }
 
         // 客户端超时断开 -> 服务端 onAborted -> 摘除订阅者
         std::this_thread::sleep_for(std::chrono::milliseconds(800));
-        int after = (int)g_hub->total_subscribers();
+        int after = static_cast<int>(g_hub->total_subscribers());
         std::printf("     断开前 %d, 断开后 %d\n", before, after);
         CHECK(after < before, "断开后订阅者被摘除（没有泄漏）");
     }

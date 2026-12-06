@@ -31,7 +31,7 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
     Server srv;
     setup_routes(srv);
 
-    std::thread server([&] { srv.run("127.0.0.1", port); });
+    std::thread server([&] { srv.run("127.0.0.1", static_cast<uint16_t>(port)); });
 
     std::string base = "http://127.0.0.1:" + std::to_string(port);
     Client cli(base);

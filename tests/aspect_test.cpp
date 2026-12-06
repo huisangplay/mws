@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // 后置切面（After）+ Res 链式/快捷方式 测试
 // ===========================================================================
 #include "mws.hpp"
@@ -18,12 +18,12 @@ static void check(bool cond, const char* name, std::string_view extra = "") {
         std::printf("  [PASS] %s\n", name);
     } else {
         ++g_fail;
-        std::printf("  [FAIL] %s  %.*s\n", name, (int)extra.size(), extra.data());
+        std::printf("  [FAIL] %s  %.*s\n", name, static_cast<int>(extra.size()), extra.data());
     }
     std::fflush(stdout);
 }
 
-static const int PORT = 18311;
+static const uint16_t PORT = 18311;
 
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);

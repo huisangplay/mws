@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // 请求元数据快照回归测试
 //
 // 背景（真实 bug）：
@@ -33,12 +33,12 @@ static void check(bool cond, const char* name, std::string_view extra = "") {
         std::printf("  [PASS] %s\n", name);
     } else {
         ++g_fail;
-        std::printf("  [FAIL] %s  %.*s\n", name, (int)extra.size(), extra.data());
+        std::printf("  [FAIL] %s  %.*s\n", name, static_cast<int>(extra.size()), extra.data());
     }
     std::fflush(stdout);
 }
 
-static const int PORT = 18107;
+static const uint16_t PORT = 18107;
 
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);

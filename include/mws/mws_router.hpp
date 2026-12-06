@@ -383,8 +383,8 @@ inline bool parse_constraint_spec(std::string_view spec,
                     if (key == "len") {
                         set_kind_length();
                         out.has_len = true;
-                        out.min_len = (size_t)n;
-                        out.max_len = (size_t)n;
+                        out.min_len = static_cast<size_t>(n);
+                        out.max_len = static_cast<size_t>(n);
                         out.has_max_len = true;
                         // len=0 表示「长度正好 0」——
                         // 也就是这个参数**允许取空值**。
@@ -393,13 +393,13 @@ inline bool parse_constraint_spec(std::string_view spec,
                     } else if (key == "min") {
                         set_kind_length();
                         out.has_len = true;
-                        out.min_len = (size_t)n;
+                        out.min_len = static_cast<size_t>(n);
                         // min=0 同样允许空值（长度下界是 0）。
                         if (n == 0) out.may_be_empty = true;
                     } else if (key == "max") {
                         set_kind_length();
                         out.has_len = true;
-                        out.max_len = (size_t)n;
+                        out.max_len = static_cast<size_t>(n);
                         out.has_max_len = true;
                         // max=0 只允许长度 0 —— 也是允许空值。
                         if (n == 0) out.may_be_empty = true;

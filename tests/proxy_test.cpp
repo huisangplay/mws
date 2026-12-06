@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // 代理测试 —— HTTP CONNECT 隧道
 //
 // 用裸 uSockets 实现一个最小的 CONNECT 代理：
@@ -39,7 +39,7 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -106,10 +106,10 @@ static us_socket_t* on_server_open(us_socket_t* s, int is_client, char* ip,
     // 回 "HTTP/1.1 200 Connection established"
     const char* ok = "HTTP/1.1 200 Connection established\r\n\r\n";
     if (p->client) {
-        us_socket_write(0, p->client, ok, (int)strlen(ok), 0);
+        us_socket_write(0, p->client, ok, static_cast<int>(strlen(ok)), 0);
         // 客户端可能在 CONNECT 之后立刻发了业务请求 —— 补发
         if (!p->buf.empty()) {
-            us_socket_write(0, s, p->buf.data(), (int)p->buf.size(), 0);
+            us_socket_write(0, s, p->buf.data(), static_cast<int>(p->buf.size()), 0);
             p->buf.clear();
         }
     }
@@ -117,7 +117,7 @@ static us_socket_t* on_server_open(us_socket_t* s, int is_client, char* ip,
 }
 
 static us_socket_t* on_server_data(us_socket_t* s, char* data, int length) {
-    auto* slot = (PairPtr*)us_socket_ext(0, s);
+    auto* slot = static_cast<PairPtr*>(us_socket_ext(0, s));
     if (!slot || !*slot) return s;
     PairPtr p = *slot;
     if (p->client) us_socket_write(0, p->client, data, length, 0);
@@ -126,7 +126,7 @@ static us_socket_t* on_server_data(us_socket_t* s, char* data, int length) {
 
 static us_socket_t* on_server_close(us_socket_t* s, int code, void* reason) {
     (void)code; (void)reason;
-    auto* slot = (PairPtr*)us_socket_ext(0, s);
+    auto* slot = static_cast<PairPtr*>(us_socket_ext(0, s));
     if (slot && *slot) {
         PairPtr p = *slot;
         if (p->client) {
@@ -138,7 +138,7 @@ static us_socket_t* on_server_close(us_socket_t* s, int code, void* reason) {
 }
 
 static us_socket_t* on_server_end(us_socket_t* s) {
-    auto* slot = (PairPtr*)us_socket_ext(0, s);
+    auto* slot = static_cast<PairPtr*>(us_socket_ext(0, s));
     if (slot && *slot) {
         PairPtr p = *slot;
         if (p->client) us_socket_close(0, p->client, 0, nullptr);
@@ -158,7 +158,7 @@ static us_socket_t* on_client_open(us_socket_t* s, int is_client, char* ip,
 }
 
 static us_socket_t* on_client_data(us_socket_t* s, char* data, int length) {
-    auto* slot = (PairPtr*)us_socket_ext(0, s);
+    auto* slot = static_cast<PairPtr*>(us_socket_ext(0, s));
     if (!slot || !*slot) return s;
     PairPtr p = *slot;
 
@@ -168,7 +168,10 @@ static us_socket_t* on_client_data(us_socket_t* s, char* data, int length) {
         return s;
     }
 
-    p->buf.append(data, length);
+    // length 是 int（uWS 回调签名），append 要 size_t。
+    // 负数（理论上不会发生）按 0 处理，避免转成巨大的 size_t。
+    if (length <= 0) return s;
+    p->buf.append(data, static_cast<size_t>(length));
 
     // 记下客户端 socket（隧道建立后要往它写数据）
     p->client = s;
@@ -214,7 +217,7 @@ static us_socket_t* on_client_data(us_socket_t* s, char* data, int length) {
     if (!p->server) {
         g_pending_queue.pop_back();
         const char* err = "HTTP/1.1 502 Bad Gateway\r\n\r\n";
-        us_socket_write(0, s, err, (int)strlen(err), 0);
+        us_socket_write(0, s, err, static_cast<int>(strlen(err)), 0);
         return s;
     }
     return s;
@@ -222,7 +225,7 @@ static us_socket_t* on_client_data(us_socket_t* s, char* data, int length) {
 
 static us_socket_t* on_client_close(us_socket_t* s, int code, void* reason) {
     (void)code; (void)reason;
-    auto* slot = (PairPtr*)us_socket_ext(0, s);
+    auto* slot = static_cast<PairPtr*>(us_socket_ext(0, s));
     if (slot && *slot) {
         PairPtr p = *slot;
         if (p->server) {
@@ -234,7 +237,7 @@ static us_socket_t* on_client_close(us_socket_t* s, int code, void* reason) {
 }
 
 static us_socket_t* on_client_end(us_socket_t* s) {
-    auto* slot = (PairPtr*)us_socket_ext(0, s);
+    auto* slot = static_cast<PairPtr*>(us_socket_ext(0, s));
     if (slot && *slot) {
         PairPtr p = *slot;
         if (p->server) us_socket_close(0, p->server, 0, nullptr);
@@ -263,8 +266,8 @@ static void start(int listen_port) {
     // us_socket_context_listen 返回的是不完整的 us_listen_socket_t
     // （公开头文件里只有前向声明），所以用 void* 接。
     void* listen_sock =
-        (void*)us_socket_context_listen(0, g_client_ctx, "127.0.0.1", listen_port,
-                                        0, sizeof(PairPtr));
+        us_socket_context_listen(0, g_client_ctx, "127.0.0.1", listen_port,
+                                 0, sizeof(PairPtr));
     if (!listen_sock) {
         std::fprintf(stderr, "[proxy] 监听失败\n");
     }

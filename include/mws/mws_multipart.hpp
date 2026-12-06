@@ -99,8 +99,8 @@ public:
             }
             return true;
         }
-        os.write(content_.data(), (std::streamsize)content_.size());
-        return (bool)os;
+        os.write(content_.data(), static_cast<std::streamsize>(content_.size()));
+        return static_cast<bool>(os);
     }
 
     // =========================================================================
@@ -156,7 +156,10 @@ public:
     [[nodiscard]] std::string safe_filename(std::string fallback = "upload") const {
         std::string out;
         out.reserve(filename_.size());
-        for (unsigned char c : filename_) {
+        // ⚠️ 按字节过滤 —— char 是 signed 的，高位字节要转成 unsigned
+        //    才能正确地和 0x7F 这个边界比较。
+        for (char ch : filename_) {
+            const auto c = static_cast<unsigned char>(ch);
             // 路径分隔符和目录标记 —— 直接丢掉
             if (c == '/' || c == '\\') continue;
             // 控制字符
@@ -203,7 +206,7 @@ public:
     // 把内存内容刷到流式目标（如果已经打开了流式文件）
     void flush_to_stream() {
         if (file_.is_open() && !content_.empty()) {
-            file_.write(content_.data(), (std::streamsize)content_.size());
+            file_.write(content_.data(), static_cast<std::streamsize>(content_.size()));
             content_.clear();
         }
     }
@@ -211,7 +214,7 @@ public:
     // 把内容写入流式文件（每次收到数据块时调用）
     void write_chunk(std::string_view data) {
         if (file_.is_open()) {
-            file_.write(data.data(), (std::streamsize)data.size());
+            file_.write(data.data(), static_cast<std::streamsize>(data.size()));
             bytes_ += data.size();
             return;
         }
@@ -768,7 +771,7 @@ public:
     }
 
     [[nodiscard]] bool streaming() const { return streaming_; }
-    [[nodiscard]] bool has_handler() const { return (bool)handler_; }
+    [[nodiscard]] bool has_handler() const { return static_cast<bool>(handler_); }
 
     // 已接收的字节数（用于大小限制检查）
     [[nodiscard]] size_t bytes_received() const { return received_; }

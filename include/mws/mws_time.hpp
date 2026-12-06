@@ -161,11 +161,18 @@ inline constexpr std::array<std::string_view, 7> kWeekdayNames = {
 
 // 民用日期（年/月/日）-> 1970-01-01 起的天数。
 // 算法：Howard Hinnant 的 days_from_civil（公历，闰年规则已内建）。
+//
+// ⚠️ 下面几处 `m > 2 ? -3 : 9` 是 **int**，
+//    而 m 是 unsigned —— 相加时 int 会被转成 unsigned。
+//    这是**有意为之**：算法本身依赖模运算
+//    （m-3 在 m<=2 时会「回绕」成巨大的数，但整个除法把它抵消了）。
+//    所以这里必须保持和原算法**逐位一致**，不能改成别的写法。
+//    显式转换只是为了让意图清楚 + 消除 -Wsign-conversion 噪音。
 [[nodiscard]] inline constexpr int64_t days_from_civil(int y, unsigned m, unsigned d) noexcept {
     y -= (m <= 2);
     const int64_t era = (y >= 0 ? y : y - 399) / 400;
     const unsigned yoe = static_cast<unsigned>(y - era * 400);              // [0, 399]
-    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;  // [0, 365]
+    const unsigned doy = (153 * (m + static_cast<unsigned>(m > 2 ? -3 : 9)) + 2) / 5 + d - 1;  // [0, 365]
     const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;             // [0, 146096]
     return era * 146097 + static_cast<int64_t>(doe) - 719468;
 }
@@ -180,7 +187,7 @@ inline constexpr void civil_from_days(int64_t z, int& y, unsigned& m, unsigned& 
     const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);           // [0, 365]
     const unsigned mp = (5 * doy + 2) / 153;                                // [0, 11]
     const unsigned dd = doy - (153 * mp + 2) / 5 + 1;                      // [1, 31]
-    const unsigned mm = mp + (mp < 10 ? 3 : -9);                            // [1, 12]
+    const unsigned mm = mp + (mp < 10 ? 3u : static_cast<unsigned>(-9));    // [1, 12]
     y = static_cast<int>(yy + (mm <= 2));
     m = mm;
     d = dd;

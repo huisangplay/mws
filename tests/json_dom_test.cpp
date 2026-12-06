@@ -189,8 +189,8 @@ static void test_generic_assign() {
     CHECK_EQ(result["weeks"].size(), size_t(2), "vector<struct> 大小");
     CHECK_EQ(result["weeks"][0]["start"].as_string(""),
              std::string("2026-01-01"), "嵌套字段");
-    CHECK_EQ((int)result["weeks"][0]["counts"]["TK2"].as_number(0), 5, "嵌套 map");
-    CHECK_EQ((int)result["total"]["TK1"].as_number(0), 4, "map 赋值");
+    CHECK_EQ(static_cast<int>(result["weeks"][0]["counts"]["TK2"].as_number(0)), 5, "嵌套 map");
+    CHECK_EQ(static_cast<int>(result["total"]["TK1"].as_number(0)), 4, "map 赋值");
 
     // 标量直接赋值
     result["n"] = 42;

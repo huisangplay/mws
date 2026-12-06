@@ -32,7 +32,7 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -321,7 +321,7 @@ static void test_compress_context_reuse() {
     }
 
     // 交替 gzip / deflate（两个不同的上下文）
-    for (int i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < 4; ++i) {
         const std::string& s = originals[i];
 
         auto g = compress::gzip_compress(s);
@@ -339,7 +339,7 @@ static void test_compress_context_reuse() {
 
     // zstd 上下文复用
 #ifdef MWS_WITH_ZSTD
-    for (int i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < 4; ++i) {
         const std::string& s = originals[i];
         auto z = compress::zstd_compress(s, 3);
         CHECK(!z.empty(), "zstd 压缩应该成功");

@@ -572,9 +572,9 @@ inline bool split_absolute_url(const std::string& url, std::string& host,
             }
             if (digits) {
                 // ⚠️ atoi 溢出是 UB —— 端口来自用户提供的 URL
-                auto p = detail::num::parse_port(std::string_view(portstr));
-                if (p) {
-                    port = *p;
+                auto parsed = detail::num::parse_port(std::string_view(portstr));
+                if (parsed) {
+                    port = *parsed;
                     authority = authority.substr(0, colon);
                 }
             }
@@ -1247,7 +1247,7 @@ public:
     };
     [[nodiscard]] PoolStats pool_stats() const {
         std::lock_guard<std::mutex> lk(pool_mtx_);
-        return {(int)free_socks_.size(), created_, reused_, closed_};
+        return {static_cast<int>(free_socks_.size()), created_, reused_, closed_};
     }
 
 private:
@@ -1274,9 +1274,9 @@ private:
             if (rb + 1 < authority.size() && authority[rb + 1] == ':') {
                 // ⚠️ 端口来自用户提供的 URL —— 溢出时 atoi 是 UB。
                 //    解析失败就用默认端口（而不是 UB）。
-                auto p = detail::num::parse_port(
+                auto parsed = detail::num::parse_port(
                     std::string_view(authority).substr(rb + 2));
-                port = p ? *p : ((scheme == "https") ? 443 : 80);
+                port = parsed ? *parsed : ((scheme == "https") ? 443 : 80);
             } else {
                 port = (scheme == "https") ? 443 : 80;
             }
@@ -1285,9 +1285,9 @@ private:
             if (colon != std::string::npos) {
                 host = authority.substr(0, colon);
                 // ⚠️ 同上：非法端口回退到默认端口
-                auto p = detail::num::parse_port(
+                auto parsed = detail::num::parse_port(
                     std::string_view(authority).substr(colon + 1));
-                port = p ? *p : ((scheme == "https") ? 443 : 80);
+                port = parsed ? *parsed : ((scheme == "https") ? 443 : 80);
             } else {
                 host = authority;
                 port = (scheme == "https") ? 443 : 80;
@@ -1304,8 +1304,9 @@ private:
         static std::atomic<uint64_t> counter{0};
         uint64_t n = counter.fetch_add(1);
         return "----mwsform" + std::to_string(n) +
-               std::to_string((uint64_t)std::chrono::steady_clock::now()
-                                  .time_since_epoch().count());
+               std::to_string(static_cast<uint64_t>(
+                                  std::chrono::steady_clock::now()
+                                      .time_since_epoch().count()));
     }
 
     static bool read_file(const std::string& path, std::string& out) {
@@ -1380,12 +1381,33 @@ private:
                 content_length = 0;
                 return;
             }
-            if (v > static_cast<unsigned long long>(SIZE_MAX)) {
-                has_content_length = false;
-                content_length = 0;
-                return;
-            }
-            content_length = static_cast<size_t>(v);
+            // ⚠️ 这个检查在 64 位上是**死代码**：
+            //    64 位下 SIZE_MAX == ULLONG_MAX，所以 `v > SIZE_MAX` 恒为 false。
+            //
+            //    之前写它的人想表达的是「Content-Length 超过 size_t 能表示的范围
+            //    就当协议错误」。但在 64 位上 size_t 就是 unsigned long long，
+            //    from_chars 解析到 ULLONG_MAX 以上时会直接返回 result_out_of_range
+            //    （上面的 ec 检查已经拦住了），所以真正的越界已经被覆盖。
+            //
+            //    32 位上 size_t 是 32 位，这个检查**才有意义**。
+            //
+            //    所以这里用编译期判断：只在 size_t 比 unsigned long long 窄时
+            //    才做这个比较 —— 既保留了 32 位的保护，又不留下 64 位上的死代码。
+            if constexpr (sizeof(size_t) < sizeof(unsigned long long)) {
+                // 这里 size_t 比 unsigned long long 窄 —— 需要真实收窄检查。
+                //
+                // ⚠️ 不要写成 `v > static_cast<unsigned long long>(SIZE_MAX)`：
+                //    在 64 位上 SIZE_MAX 本来就是 unsigned long long，
+                //    GCC 会对 if constexpr 的**未选中分支**也做分析，
+                //    于是报 -Wuseless-cast。
+                //    用一个 constexpr 变量绕开「转换是恒等」这个诊断。
+                constexpr unsigned long long kSizeMaxUll = SIZE_MAX;
+                if (v > kSizeMaxUll) {
+                    has_content_length = false;
+                    content_length = 0;
+                    return;
+                }
+            }            content_length = static_cast<size_t>(v);
         }
 
         // 这个响应本来就不应该有 body（RFC 9110 §15.4）
@@ -1514,8 +1536,12 @@ private:
         std::string body;
         body.swap(st->body_to_send);
         int written = write_all(s, body.data(), body.size());
-        if (written > 0 && (size_t)written < body.size()) {
-            st->body_to_send = body.substr(written);
+        // ⚠️ written > 0 的判断是**必要**的 ——
+        //    负数表示出错（不是「写了几个字节」），
+        //    直接 substr(written) 会把负数转成巨大的 size_t（回绕），
+        //    然后 substr 一个天文数字 -> 抛异常 / 崩溃。
+        if (written > 0 && static_cast<size_t>(written) < body.size()) {
+            st->body_to_send = body.substr(static_cast<size_t>(written));
         }
     }
 
@@ -1566,8 +1592,8 @@ private:
                 safe_close(s, st);
                 return s;
             }
-            if ((size_t)written < st->request.size()) {
-                st->request.erase(0, written);
+            if (static_cast<size_t>(written) < st->request.size()) {
+                st->request.erase(0, static_cast<size_t>(written));
             } else {
                 st->request.clear();
             }
@@ -1579,7 +1605,7 @@ private:
     static struct us_socket_t* on_open(struct us_socket_t* s, int is_client,
                                        char* ip, int ip_length) {
         (void)is_client; (void)ip; (void)ip_length;
-        auto* slot = (SocketSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
         if (!slot || !slot->st) return s;
         ConnState* st = slot->st;
 
@@ -1600,9 +1626,9 @@ private:
                 st->error_msg = "代理连接失败";
                 st->done = true;
                 safe_close(s, st);
-            } else if ((size_t)written < st->connect_request.size()) {
-                st->connect_request.erase(0, written);
-            } else {
+                  } else if (static_cast<size_t>(written) < st->connect_request.size()) {
+                      st->connect_request.erase(0, static_cast<size_t>(written));
+                  } else {
                 st->connect_request.clear();
             }
             return s;
@@ -1619,8 +1645,8 @@ private:
                 safe_close(s, st);
                 return s;
             }
-            if ((size_t)written < st->request.size()) {
-                st->request.erase(0, written);
+            if (static_cast<size_t>(written) < st->request.size()) {
+                st->request.erase(0, static_cast<size_t>(written));
             } else {
                 st->request.clear();
             }
@@ -1629,12 +1655,19 @@ private:
     }
 
     static struct us_socket_t* on_data(struct us_socket_t* s, char* data, int length) {
-        auto* slot = (SocketSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
         if (!slot || !slot->st) return s;
         ConnState* st = slot->st;
         if (st->done) return s;
 
-        st->raw.append(data, length);
+        // ⚠️ length 来自 uWS，正常情况**永远 >= 0**。
+        //    但它是 signed int —— 万一哪天 uWS 改了语义传了负数，
+        //    直接 append(data, length) 会把负数转成巨大的 size_t（回绕），
+        //    然后去读远超缓冲区的内存（越界读）。
+        //    这里挡一道，代价是一次比较。
+        if (length <= 0) return s;
+
+        st->raw.append(data, static_cast<size_t>(length));
 
         // ---- 代理 CONNECT 的响应 ----
         //
@@ -1750,16 +1783,21 @@ private:
     }
 
     static struct us_socket_t* on_writable(struct us_socket_t* s) {
-        auto* slot = (SocketSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
         if (!slot || !slot->st) return s;
         ConnState* st = slot->st;
         if (st->done) return s;
 
         // 先把请求头写出去
-        if (!st->request.empty()) {
-            int written = write_all(s, st->request.data(), st->request.size());
-            if (written > 0) st->request.erase(0, written);
-        }
+            if (!st->request.empty()) {
+                int written = write_all(s, st->request.data(), st->request.size());
+                // ⚠️ written > 0 是**必要**的 ——
+                //    负数表示出错，erase(0, 负数) 会把负数转成巨大的 size_t
+                //    （回绕），然后 erase 一大段 -> 越界。
+                if (written > 0) {
+                    st->request.erase(0, static_cast<size_t>(written));
+                }
+            }
 
         // Expect: 100-continue：body 等 100 到了再发
         if (!st->body_to_send.empty() && !st->expect_continue_seen) {
@@ -1770,7 +1808,7 @@ private:
 
     static struct us_socket_t* on_close(struct us_socket_t* s, int code, void* reason) {
         (void)reason;
-        auto* slot = (SocketSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
         if (slot && slot->st) {
             ConnState* st = slot->st;
             if (!st->done) {
@@ -1788,7 +1826,7 @@ private:
 
     static struct us_socket_t* on_connect_error(struct us_socket_t* s, int code) {
         (void)code;
-        auto* slot = (SocketSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
         if (slot && slot->st) {
             ConnState* st = slot->st;
             st->error = true;
@@ -1803,7 +1841,7 @@ private:
     // 注意：这个回调**必须**注册 —— uSockets 在收到 FIN 时会直接调用
     // context->on_end(s)，没注册就是空指针，进程直接崩。
     static struct us_socket_t* on_end(struct us_socket_t* s) {
-        auto* slot = (SocketSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
         if (slot && slot->st) {
             ConnState* st = slot->st;
             // 对端关闭了写方向：如果响应还没读完，就到这里结束了。
@@ -1823,7 +1861,7 @@ private:
 
     // socket 超时（uSockets 的 timeout 机制）
     static struct us_socket_t* on_socket_timeout(struct us_socket_t* s) {
-        auto* slot = (SocketSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
         if (slot && slot->st) {
             ConnState* st = slot->st;
             st->error = true;
@@ -1968,11 +2006,20 @@ private:
                 return;
             }
             // 超过 size_t 能表示的范围 -> 也当协议错误
-            if (chunk_size > static_cast<unsigned long long>(SIZE_MAX)) {
-                st->error = true;
-                st->error_msg = "chunk 大小溢出";
-                st->done = true;
-                return;
+            //
+            // ⚠️ 同 Content-Length 那个检查：64 位上 SIZE_MAX == ULLONG_MAX，
+            //    所以这个比较恒为 false（死代码）。
+            //    真正拦住超范围值的是上面的 from_chars result_out_of_range。
+            //    用 if constexpr 只在 size_t 更窄时（32 位）才做这个比较。
+            if constexpr (sizeof(size_t) < sizeof(unsigned long long)) {
+                // 同上：用 constexpr 变量绕开 -Wuseless-cast。
+                constexpr unsigned long long kSizeMaxUll = SIZE_MAX;
+                if (chunk_size > kSizeMaxUll) {
+                    st->error = true;
+                    st->error_msg = "chunk 大小溢出";
+                    st->done = true;
+                    return;
+                }
             }
             if (chunk_size == 0) {
                 // 最后一个 chunk —— 通知回调「结束了」
@@ -2176,8 +2223,14 @@ private:
             std::chrono::steady_clock::now().time_since_epoch().count());
         // xorshift
         n ^= n << 13; n ^= n >> 7; n ^= n << 17;
-        double jitter = ((n % 1000) / 1000.0 - 0.5) * 0.5;  // ±25%
-        delay = (long long)(delay * (1.0 + jitter));
+        // 抖动：把随机数映射到 [-0.25, +0.25]。
+        //
+        // ⚠️ 显式转 double：uint64_t 可能有超过 2^53 的值，
+        //    转 double 会丢精度 —— 但这里只需要「一个随机的抖动量」，
+        //    精度丢失完全无害（甚至是想要的效果）。
+        const double jitter =
+            (static_cast<double>(n % 1000) / 1000.0 - 0.5) * 0.5;  // ±25%
+        delay = static_cast<long long>(static_cast<double>(delay) * (1.0 + jitter));
         if (delay < 0) delay = 0;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(delay));
@@ -2824,7 +2877,7 @@ private:
             st->expect_continue_seen = true;
         }
 
-        auto* slot = (SocketSlot*)us_socket_ext(0, sock);
+        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, sock));
         // 所有权**暂时**留在 st_holder（unique_ptr）手里。
         //
         // 关键点：这里**不要** st_holder.release()。
@@ -2873,8 +2926,9 @@ private:
         //
         // connect_timeout_ 单独在下面的连接阶段用墙钟判断（见 do_request）。
         {
-            int st_sec = (int)std::max<int64_t>(1, timeout_.count() / 1000);
-            us_socket_timeout(0, sock, (unsigned int)st_sec);
+            const int st_sec = static_cast<int>(
+                std::max<int64_t>(1, timeout_.count() / 1000));
+            us_socket_timeout(0, sock, static_cast<unsigned int>(st_sec));
         }
 
         // ---- 复用连接：立即发请求 ----
@@ -2894,9 +2948,9 @@ private:
                     st->error = true;
                     st->error_msg = "复用连接已失效";
                     st->done = true;
-                } else if ((size_t)written < st->connect_request.size()) {
-                    st->connect_request.erase(0, written);
-                } else {
+                  } else if (static_cast<size_t>(written) < st->connect_request.size()) {
+                      st->connect_request.erase(0, static_cast<size_t>(written));
+                  } else {
                     st->connect_request.clear();
                 }
             } else {
@@ -2907,9 +2961,9 @@ private:
                     st->error = true;
                     st->error_msg = "复用连接已失效";
                     st->done = true;
-                } else if ((size_t)written < st->request.size()) {
-                    st->request.erase(0, written);
-                } else {
+                  } else if (static_cast<size_t>(written) < st->request.size()) {
+                      st->request.erase(0, static_cast<size_t>(written));
+                  } else {
                     st->request.clear();
                 }
             }
@@ -3056,7 +3110,7 @@ private:
             bool full = false;
             {
                 std::lock_guard<std::mutex> lk(pool_mtx_);
-                if ((int)free_socks_.size() >= max_idle_) {
+                if (static_cast<int>(free_socks_.size()) >= max_idle_) {
                     full = true;
                 } else {
                     free_socks_.push_back(sock);
@@ -3244,12 +3298,20 @@ public:
         Stats s;
         // 拷贝一份 shared_ptr 列表再统计 ——
         // 免得统计过程中另一个线程刚好把 Client 从 clients_ 里移除。
+        //
+        // ⚠️ 用 copy-construct 而不是 copy-assign：
+        //    编译器会把后者的 operator= 展开成逐元素赋值，
+        //    GCC 在 -O2 下会对 shared_ptr::operator= 的内部路径
+        //    误报 -Wnull-dereference（shared_ptr 本身对 null 是安全的，
+        //    但 GCC 无法证明）。copy-construct 走的是移动/交换路径，
+        //    没有这个误报。
         std::vector<std::shared_ptr<Client>> snapshot;
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            snapshot = clients_;
+            snapshot = std::vector<std::shared_ptr<Client>>(clients_);
         }
         for (auto& c : snapshot) {
+            if (!c) continue;   // 理论上不会为 null（clients_ 里都是活着的）
             auto ps = c->pool_stats();
             s.created += ps.created;
             s.reused += ps.reused;

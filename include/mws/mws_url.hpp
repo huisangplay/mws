@@ -102,7 +102,9 @@ namespace url {
 [[nodiscard]] inline std::string encode(std::string_view s, bool encode_slash = true) {
     std::string out;
     out.reserve(s.size());
-    for (unsigned char c : s) {
+    // ⚠️ 按字节处理 —— char 是 signed 的，要转成 unsigned 才能正确比较。
+    for (char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
         if (is_unreserved(c) || (!encode_slash && c == '/')) {
             out += static_cast<char>(c);
         } else {

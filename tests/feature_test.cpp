@@ -56,7 +56,9 @@ int main() {
     mws::ws::WsServer<WsState> ws(srv);
     ws.route("/ws", {
           .on_open = [](mws::ws::WsServer<WsState>::Conn& c) {
-              c.user_data()->room = "lobby";
+              auto* st = c.user_data();
+              if (!st) return;   // 连接已断开，user_data 拿不到
+              st->room = "lobby";
               if (!c.subscribe("lobby")) {
                   // 订阅失败 = socket 已关闭，通知一下再退出
                   (void)c.send_text("subscribe failed");

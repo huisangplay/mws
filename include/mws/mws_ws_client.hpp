@@ -86,8 +86,8 @@ inline std::string make_ws_key() {
     // 用两个不同来源的随机值拼一下，避免 <random> 的实现差异
     static std::atomic<uint64_t> counter{0};
     uint64_t c = counter.fetch_add(1);
-    uint64_t t = (uint64_t)std::chrono::steady_clock::now()
-                     .time_since_epoch().count();
+    const uint64_t t = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
     uint64_t seed = c * 6364136223846793005ULL + t;
     // splitmix64
     for (int i = 0; i < 16; i += 8) {
@@ -114,22 +114,26 @@ inline void sha1(std::span<const char> data, std::span<unsigned char, 20> out) {
     size_t total = len + 1 + 8;
     size_t pad_to = ((total + 63) / 64) * 64;
     std::string msg(data.data(), len);
-    msg.push_back((char)0x80);
+    msg.push_back(static_cast<char>(0x80));
     while (msg.size() < pad_to - 8) msg.push_back('\0');
-    uint64_t bits = (uint64_t)len * 8;
+    const uint64_t bits = static_cast<uint64_t>(len) * 8;
     for (int i = 7; i >= 0; --i) {
-        msg.push_back((char)((bits >> (i * 8)) & 0xFF));
+        msg.push_back(static_cast<char>((bits >> (i * 8)) & 0xFF));
     }
 
     for (size_t chunk = 0; chunk < msg.size(); chunk += 64) {
         uint32_t w[80];
-        for (int i = 0; i < 16; ++i) {
-            w[i] = ((uint32_t)(unsigned char)msg[chunk + i * 4] << 24) |
-                   ((uint32_t)(unsigned char)msg[chunk + i * 4 + 1] << 16) |
-                   ((uint32_t)(unsigned char)msg[chunk + i * 4 + 2] << 8) |
-                   ((uint32_t)(unsigned char)msg[chunk + i * 4 + 3]);
+        // ⚠️ 用 size_t 而不是 int 做下标 ——
+        //    数组下标是 size_t，混用 int 会触发 -Wsign-conversion，
+        //    而且 int * 4 的结果在极端情况下可能溢出。
+        //    （这里 chunk + i*4 永远落在 [chunk, chunk+64) 内，不会越界。）
+        for (size_t i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(static_cast<unsigned char>(msg[chunk + i * 4])) << 24) |
+                   (static_cast<uint32_t>(static_cast<unsigned char>(msg[chunk + i * 4 + 1])) << 16) |
+                   (static_cast<uint32_t>(static_cast<unsigned char>(msg[chunk + i * 4 + 2])) << 8) |
+                   (static_cast<uint32_t>(static_cast<unsigned char>(msg[chunk + i * 4 + 3])));
         }
-        for (int i = 16; i < 80; ++i) {
+        for (size_t i = 16; i < 80; ++i) {
             uint32_t v = w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16];
             w[i] = (v << 1) | (v >> 31);
         }
@@ -147,11 +151,13 @@ inline void sha1(std::span<const char> data, std::span<unsigned char, 20> out) {
         h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
     }
 
-    for (int i = 0; i < 5; ++i) {
-        out[i*4]   = (unsigned char)((h[i] >> 24) & 0xFF);
-        out[i*4+1] = (unsigned char)((h[i] >> 16) & 0xFF);
-        out[i*4+2] = (unsigned char)((h[i] >> 8) & 0xFF);
-        out[i*4+3] = (unsigned char)(h[i] & 0xFF);
+    // ⚠️ 用 size_t 做下标 —— out 是 span（size_type 是 size_t），
+    //    用 int 会触发 -Wsign-conversion。
+    for (size_t i = 0; i < 5; ++i) {
+        out[i*4]   = static_cast<unsigned char>((h[i] >> 24) & 0xFF);
+        out[i*4+1] = static_cast<unsigned char>((h[i] >> 16) & 0xFF);
+        out[i*4+2] = static_cast<unsigned char>((h[i] >> 8) & 0xFF);
+        out[i*4+3] = static_cast<unsigned char>(h[i] & 0xFF);
     }
 }
 
@@ -207,6 +213,18 @@ namespace detail_ws {
 // 这就是为什么发送端要截 4 字节、接收端要补 4 字节 —— 少一步都解不开。
 inline constexpr unsigned char kDeflateTail[4] = {0x00, 0x00, 0xFF, 0xFF};
 
+// zlib 的 const 边界 —— 见 mws_decompress.hpp 里同名 helper 的详细说明。
+//
+// zlib 的 z_stream.next_in 是 **Bytef\***（非 const），但 deflate/inflate
+// **从不修改**输入缓冲区（只读）。
+//
+// 所以要填 next_in 就得丢掉 const —— 这里用 const_cast 表达
+// 「我确信这里不会被写」，比裸的 C 风格转换语义更准确，
+// 也不会触发 -Wcast-qual。
+[[nodiscard]] inline Bytef* zlib_in(const char* data) noexcept {
+    return const_cast<Bytef*>(reinterpret_cast<const Bytef*>(data));
+}
+
 // 压缩一个消息负载（raw deflate + Z_SYNC_FLUSH，去掉尾部 00 00 FF FF）
 //
 // 失败返回 false（调用方应该回退到不压缩）。
@@ -223,15 +241,15 @@ inline bool deflate_message(z_stream* zs, std::string_view in,
     }
 
     // 输入 -> 输出
-    zs->next_in = (Bytef*)in.data();
-    zs->avail_in = (uInt)in.size();
+    zs->next_in = zlib_in(in.data());
+    zs->avail_in = static_cast<uInt>(in.size());
 
     // 输出缓冲区（raw deflate 最坏会膨胀一点，留足余量）
     std::vector<unsigned char> buf(in.size() + 64 + (in.size() / 8) + 128);
 
     do {
         zs->next_out = buf.data();
-        zs->avail_out = (uInt)buf.size();
+        zs->avail_out = static_cast<uInt>(buf.size());
 
         int ret = deflate(zs, Z_SYNC_FLUSH);
         if (ret != Z_OK && ret != Z_BUF_ERROR && ret != Z_STREAM_END) {
@@ -239,7 +257,7 @@ inline bool deflate_message(z_stream* zs, std::string_view in,
         }
 
         size_t produced = buf.size() - zs->avail_out;
-        out.append((const char*)buf.data(), produced);
+        out.append(reinterpret_cast<const char*>(buf.data()), produced);
 
         if (ret == Z_STREAM_END) break;
         // 缓冲区满了 -> 继续（需要更大的输出空间）
@@ -279,13 +297,13 @@ inline bool inflate_message(z_stream* zs, std::string_view in,
     buf.insert(buf.end(), kDeflateTail, kDeflateTail + 4);
 
     zs->next_in = buf.data();
-    zs->avail_in = (uInt)buf.size();
+        zs->avail_in = static_cast<uInt>(buf.size());
 
     std::vector<unsigned char> obuf(4096);
 
     do {
         zs->next_out = obuf.data();
-        zs->avail_out = (uInt)obuf.size();
+        zs->avail_out = static_cast<uInt>(obuf.size());
 
         int ret = inflate(zs, Z_SYNC_FLUSH);
         if (ret != Z_OK && ret != Z_BUF_ERROR && ret != Z_STREAM_END) {
@@ -293,7 +311,7 @@ inline bool inflate_message(z_stream* zs, std::string_view in,
         }
 
         size_t produced = obuf.size() - zs->avail_out;
-        out.append((const char*)obuf.data(), produced);
+        out.append(reinterpret_cast<const char*>(obuf.data()), produced);
 
         if (ret == Z_STREAM_END) break;
         if (produced == 0 && zs->avail_in == 0) break;
@@ -438,7 +456,7 @@ public:
             return false;
         }
 
-        auto* slot = (WsSlot*)us_socket_ext(0, sock_);
+        auto* slot = static_cast<WsSlot*>(us_socket_ext(0, sock_));
         slot->cli = this;
 
         // 等连接建立（on_open 里发握手请求）
@@ -533,8 +551,8 @@ public:
         std::string payload;
         if (code != 1000 || !reason.empty()) {
             payload.resize(2);
-            payload[0] = (char)((code >> 8) & 0xFF);
-            payload[1] = (char)(code & 0xFF);
+            payload[0] = static_cast<char>((code >> 8) & 0xFF);
+            payload[1] = static_cast<char>(code & 0xFF);
             payload.append(reason);
         }
         return send_frame(detail_ws::OP_CLOSE, payload);
@@ -667,9 +685,9 @@ private:
         if (colon != std::string::npos) {
             host_ = authority.substr(0, colon);
             // ⚠️ 端口来自用户提供的 URL —— atoi 溢出是 UB
-            auto p = detail::num::parse_port(
+            auto parsed = detail::num::parse_port(
                 std::string_view(authority).substr(colon + 1));
-            port_ = p ? *p : ((scheme_ == "wss") ? 443 : 80);
+            port_ = parsed ? *parsed : ((scheme_ == "wss") ? 443 : 80);
         } else {
             host_ = authority;
             port_ = (scheme_ == "wss") ? 443 : 80;
@@ -743,7 +761,7 @@ private:
 
     void cleanup_socket() {
         if (!sock_) return;
-        auto* slot = (WsSlot*)us_socket_ext(0, sock_);
+        auto* slot = static_cast<WsSlot*>(us_socket_ext(0, sock_));
         if (slot) slot->cli = nullptr;
         us_socket_close(0, sock_, 0, nullptr);
         sock_ = nullptr;
@@ -839,36 +857,41 @@ private:
         frame.reserve(payload.size() + 14);
 
         // FIN + opcode (+ RSV1)
-        frame.push_back((char)(0x80 | (rsv1 ? 0x40 : 0x00) | (opcode & 0x0F)));
+        frame.push_back(static_cast<char>(
+            0x80 | (rsv1 ? 0x40 : 0x00) | (opcode & 0x0F)));
 
         // MASK 位必须置 1（客户端 -> 服务器）
         size_t len = payload.size();
         if (len < 126) {
-            frame.push_back((char)(0x80 | (uint8_t)len));
+            frame.push_back(static_cast<char>(0x80 | static_cast<uint8_t>(len)));
         } else if (len <= 0xFFFF) {
-            frame.push_back((char)(0x80 | 126));
-            frame.push_back((char)((len >> 8) & 0xFF));
-            frame.push_back((char)(len & 0xFF));
+            frame.push_back(static_cast<char>(0x80 | 126));
+            frame.push_back(static_cast<char>((len >> 8) & 0xFF));
+            frame.push_back(static_cast<char>(len & 0xFF));
         } else {
-            frame.push_back((char)(0x80 | 127));
+            frame.push_back(static_cast<char>(0x80 | 127));
+            const uint64_t len64 = static_cast<uint64_t>(len);
             for (int i = 7; i >= 0; --i) {
-                frame.push_back((char)((((uint64_t)len) >> (i * 8)) & 0xFF));
+                frame.push_back(static_cast<char>((len64 >> (i * 8)) & 0xFF));
             }
         }
 
         // 掩码：4 字节（伪随机即可，RFC 只要求不可预测性够低）
         unsigned char mask[4];
         static std::atomic<uint64_t> mc{0};
-        uint64_t seed = mc.fetch_add(1) * 2654435761u + 0x9E3779B9u;
-        for (int i = 0; i < 4; ++i) mask[i] = (unsigned char)((seed >> (i * 8)) & 0xFF);
+        const uint64_t seed = mc.fetch_add(1) * 2654435761u + 0x9E3779B9u;
+        for (int i = 0; i < 4; ++i) {
+            mask[i] = static_cast<unsigned char>((seed >> (i * 8)) & 0xFF);
+        }
 
-        frame.append((const char*)mask, 4);
+        frame.append(reinterpret_cast<const char*>(mask), 4);
 
         // 负载 + 掩码
         size_t base = frame.size();
         frame.append(payload);
         for (size_t i = 0; i < payload.size(); ++i) {
-            frame[base + i] = (char)((unsigned char)frame[base + i] ^ mask[i % 4]);
+            frame[base + i] = static_cast<char>(
+                static_cast<unsigned char>(frame[base + i]) ^ mask[i % 4]);
         }
 
         // 写入（可能部分写入，剩下的一次性补）
@@ -887,7 +910,7 @@ private:
                 set_error("发送失败");
                 return false;
             }
-            written += (size_t)n;
+            written += static_cast<size_t>(n);
         }
         return true;
     }
@@ -899,8 +922,8 @@ private:
         while (true) {
             if (buf.size() < 2) return true;
 
-            unsigned char b0 = (unsigned char)buf[0];
-            unsigned char b1 = (unsigned char)buf[1];
+            const auto b0 = static_cast<unsigned char>(buf[0]);
+            const auto b1 = static_cast<unsigned char>(buf[1]);
 
             bool fin = (b0 & 0x80) != 0;
             bool rsv1 = (b0 & 0x40) != 0;   // 压缩标志（RFC 7692）
@@ -941,14 +964,14 @@ private:
 
             if (len == 126) {
                 if (buf.size() < offset + 2) return true;
-                len = ((uint64_t)(unsigned char)buf[offset] << 8) |
-                      (unsigned char)buf[offset + 1];
+                len = (static_cast<uint64_t>(static_cast<unsigned char>(buf[offset])) << 8) |
+                      static_cast<unsigned char>(buf[offset + 1]);
                 offset += 2;
             } else if (len == 127) {
                 if (buf.size() < offset + 8) return true;
                 len = 0;
-                for (int i = 0; i < 8; ++i) {
-                    len = (len << 8) | (unsigned char)buf[offset + i];
+                for (size_t i = 0; i < 8; ++i) {
+                    len = (len << 8) | static_cast<unsigned char>(buf[offset + i]);
                 }
                 offset += 8;
             }
@@ -964,8 +987,8 @@ private:
             // 大帧（比如 1MB）的解析也快一截。
             if (buf.size() < offset + len) return true;   // 数据不全
 
-            std::string payload = buf.substr(offset, (size_t)len);
-            buf.erase(0, offset + (size_t)len);
+            std::string payload = buf.substr(offset, static_cast<size_t>(len));
+            buf.erase(0, offset + static_cast<size_t>(len));
 
             handle_frame(fin, rsv1, opcode, payload);
             if (failed_) return false;
@@ -1112,8 +1135,8 @@ private:
                 int code = 1005;   // 1005 = 没有状态码
                 std::string reason;
                 if (payload.size() >= 2) {
-                    code = ((unsigned char)payload[0] << 8) |
-                           (unsigned char)payload[1];
+                    code = (static_cast<unsigned char>(payload[0]) << 8) |
+                           static_cast<unsigned char>(payload[1]);
                     reason = payload.substr(2);
                 }
                 // 回 close（完成关闭握手）
@@ -1130,11 +1153,13 @@ private:
         if (opcode == detail_ws::OP_TEXT) {
             if (on_text_) on_text_(payload);
             std::lock_guard<std::mutex> lk(mtx_);
-            queue_.push_back(WsMessage{payload, true, (uint8_t)detail_ws::OP_TEXT});
+            queue_.push_back(
+                WsMessage{payload, true, static_cast<uint8_t>(detail_ws::OP_TEXT)});
         } else {
             if (on_binary_) on_binary_(payload);
             std::lock_guard<std::mutex> lk(mtx_);
-            queue_.push_back(WsMessage{payload, false, (uint8_t)detail_ws::OP_BINARY});
+            queue_.push_back(
+                WsMessage{payload, false, static_cast<uint8_t>(detail_ws::OP_BINARY)});
         }
     }
 
@@ -1153,7 +1178,7 @@ private:
     static struct us_socket_t* on_open(struct us_socket_t* s, int is_client,
                                        char* ip, int ip_length) {
         (void)is_client; (void)ip; (void)ip_length;
-        auto* slot = (WsSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<WsSlot*>(us_socket_ext(0, s));
         if (!slot || !slot->cli) return s;
         WsClient* c = slot->cli;
 
@@ -1205,11 +1230,16 @@ private:
     }
 
     static struct us_socket_t* on_data(struct us_socket_t* s, char* data, int length) {
-        auto* slot = (WsSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<WsSlot*>(us_socket_ext(0, s));
         if (!slot || !slot->cli) return s;
         WsClient* c = slot->cli;
 
-        c->raw_.append(data, length);
+        // ⚠️ length 来自 uWS，正常情况**永远 >= 0**。
+        //    它是 signed int —— 万一传了负数，
+        //    append(data, length) 会把负数转成巨大的 size_t（回绕），
+        //    然后越界读。用 size_t 显式转换 + 挡一道。
+        if (length <= 0) return s;
+        c->raw_.append(data, static_cast<size_t>(length));
 
         // ---- 缓冲区上限（防恶意对端撑爆内存）----
         //
@@ -1392,7 +1422,7 @@ private:
 
     static struct us_socket_t* on_close(struct us_socket_t* s, int code, void* reason) {
         (void)code; (void)reason;
-        auto* slot = (WsSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<WsSlot*>(us_socket_ext(0, s));
         if (slot && slot->cli) {
             slot->cli->closed_ = true;
             slot->cli->sock_ = nullptr;
@@ -1402,7 +1432,7 @@ private:
 
     static struct us_socket_t* on_connect_error(struct us_socket_t* s, int code) {
         (void)code;
-        auto* slot = (WsSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<WsSlot*>(us_socket_ext(0, s));
         if (slot && slot->cli) {
             // 注意：这里**不能**用 set_error()。
             //
@@ -1419,7 +1449,7 @@ private:
 
     // 对端 FIN —— 必须注册，否则 uSockets 会崩
     static struct us_socket_t* on_end(struct us_socket_t* s) {
-        auto* slot = (WsSlot*)us_socket_ext(0, s);
+        auto* slot = static_cast<WsSlot*>(us_socket_ext(0, s));
         if (slot && slot->cli) {
             slot->cli->closed_ = true;
         }

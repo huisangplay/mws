@@ -3434,8 +3434,8 @@ class Res {
                     io->dead.store(true, std::memory_order_release);
                     // 再尽力把指针置空（拿不到锁就算了 ——
                     // dead 标志已经让写方停下来了）。
-                    std::unique_lock<std::mutex> lk(io->mtx, std::try_to_lock);
-                    if (lk.owns_lock()) {
+                    std::unique_lock<std::mutex> io_lk(io->mtx, std::try_to_lock);
+                    if (io_lk.owns_lock()) {
                         io->res = nullptr;
                     }
                 }
@@ -3771,9 +3771,9 @@ class Res {
     //   * **不要**用它做别的操作（关掉它会破坏 uWS 的状态机）
     //   * 线程安全：句柄本身可以跨线程用，但**不要**和 uWS 的写路径并发 recv
     [[nodiscard]] int native_handle() const noexcept {
-        return r_ ? static_cast<int>(
-                        reinterpret_cast<std::uintptr_t>(
-                            us_socket_get_native_handle(0, (us_socket_t*)r_)))
+        return r_ ? static_cast<int>(reinterpret_cast<std::uintptr_t>(
+                        us_socket_get_native_handle(
+                            0, reinterpret_cast<us_socket_t*>(r_))))
                   : -1;
     }
 
@@ -5912,7 +5912,7 @@ public:
         // 唤醒事件循环，让任务尽快被执行
         // （否则要等最多 1ms 的轮询间隔）。
         if (uWS::Loop::get()) {
-            us_wakeup_loop((us_loop_t*)uWS::Loop::get());
+            us_wakeup_loop(reinterpret_cast<us_loop_t*>(uWS::Loop::get()));
         }
     }
 
@@ -5940,7 +5940,7 @@ public:
             defer_q_.push_back(DeferTask{std::move(fn), true});
         }
         if (uWS::Loop::get()) {
-            us_wakeup_loop((us_loop_t*)uWS::Loop::get());
+            us_wakeup_loop(reinterpret_cast<us_loop_t*>(uWS::Loop::get()));
         }
     }
 
@@ -6354,7 +6354,7 @@ public:
         stop_requested_.store(false, std::memory_order_release);
 
         uWS::Loop* loop = uWS::Loop::get();
-        us_loop_t* raw = (us_loop_t*)loop;
+        us_loop_t* raw = reinterpret_cast<us_loop_t*>(loop);
 
         // SSE 探测的计时器
         auto last_probe = std::chrono::steady_clock::now();
@@ -6430,7 +6430,7 @@ public:
         // 唤醒事件循环（如果它正阻塞在 poll 里）。
         // 没有 app_ 的时候（还没 setup_app 就 stop），忽略即可。
         if (uWS::Loop::get()) {
-            us_wakeup_loop((us_loop_t*)uWS::Loop::get());
+            us_wakeup_loop(reinterpret_cast<us_loop_t*>(uWS::Loop::get()));
         }
     }
 
@@ -7072,8 +7072,8 @@ private:
     // 这样 uWS 的 onData 回调（可能在 handler 返回之后才触发）
     // 还能安全地访问它。
     struct Ctx {
-        Ctx(uWS::HttpRequest* req, uWS::HttpResponse<false>* res, RouteEntry* e)
-            : req(req), res(res), entry(e) {}
+        Ctx(uWS::HttpRequest* r, uWS::HttpResponse<false>* s, RouteEntry* e)
+            : req(r), res(s), entry(e) {}
 
         Req req;
         Res res;

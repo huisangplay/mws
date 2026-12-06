@@ -39,7 +39,7 @@ static void check(bool cond, const char* name, std::string_view extra = "") {
         std::printf("  [PASS] %s\n", name);
     } else {
         ++g_fail;
-        std::printf("  [FAIL] %s  %.*s\n", name, (int)extra.size(), extra.data());
+        std::printf("  [FAIL] %s  %.*s\n", name, static_cast<int>(extra.size()), extra.data());
     }
     std::fflush(stdout);
 }
@@ -50,7 +50,7 @@ static void check(bool cond, const char* name, std::string_view extra = "") {
 static void test_user_head_route_wins() {
     std::printf("== 用户注册的 head(\"/*\") 不被兜底覆盖 ==\n");
 
-    const int PORT = 18521;
+    const uint16_t PORT = 18521;
     Server srv;
 
     srv.get("/*", [](const Req&, Res& res) {
@@ -95,7 +95,7 @@ static void test_user_head_route_wins() {
 static void test_fallback_head_still_works() {
     std::printf("== 用户没注册 HEAD 路由时，兜底的 HEAD 仍然生效 ==\n");
 
-    const int PORT = 18522;
+    const uint16_t PORT = 18522;
     Server srv;
 
     srv.get("/*", [](const Req&, Res& res) {
@@ -133,7 +133,7 @@ static void test_fallback_head_still_works() {
 static void test_exact_head_route() {
     std::printf("== 精确 HEAD 路由与兜底共存 ==\n");
 
-    const int PORT = 18523;
+    const uint16_t PORT = 18523;
     Server srv;
 
     srv.get("/exact", [](const Req&, Res& res) {

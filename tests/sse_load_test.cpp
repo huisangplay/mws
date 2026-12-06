@@ -47,7 +47,7 @@ std::size_t current_rss_kb() {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS pmc{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
-        return static_cast<std::size_t>(pmc.WorkingSetSize / 1024);
+        return pmc.WorkingSetSize / 1024;
     }
 #endif
     return 0;
@@ -67,7 +67,7 @@ int sse_client(const char* host, std::uint16_t port, int read_ms, int id) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     ::inet_pton(AF_INET, host, &addr.sin_addr);
-    if (::connect(s, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+    if (::connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
         ::closesocket(s);
         return -1;
     }
@@ -84,7 +84,7 @@ int sse_client(const char* host, std::uint16_t port, int read_ms, int id) {
     while (std::chrono::steady_clock::now() < deadline) {
         int n = ::recv(s, buf, sizeof(buf), 0);
         if (n <= 0) break;
-        acc.append(buf, n);
+        acc.append(buf, static_cast<std::size_t>(n));
         // 数 "data: " 的出现次数
         size_t pos = 0;
         while ((pos = acc.find("data: ", pos)) != std::string::npos) {
@@ -107,7 +107,7 @@ int sse_client(const char* host, std::uint16_t port, int read_ms, int id) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     ::inet_pton(AF_INET, host, &addr.sin_addr);
-    if (::connect(s, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+    if (::connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
         ::close(s);
         return -1;
     }
@@ -123,7 +123,7 @@ int sse_client(const char* host, std::uint16_t port, int read_ms, int id) {
     while (std::chrono::steady_clock::now() < deadline) {
         ssize_t n = ::recv(s, buf, sizeof(buf), 0);
         if (n <= 0) break;
-        acc.append(buf, n);
+        acc.append(buf, static_cast<std::size_t>(n));
         size_t pos = 0;
         while ((pos = acc.find("data: ", pos)) != std::string::npos) {
             ++frames;
@@ -214,7 +214,7 @@ int main(int argc, char** argv) {
             a.sin_family = AF_INET;
             a.sin_port = htons(port);
             ::inet_pton(AF_INET, host, &a.sin_addr);
-            if (::connect(s, (struct sockaddr*)&a, sizeof(a)) == 0) {
+            if (::connect(s, reinterpret_cast<struct sockaddr*>(&a), sizeof(a)) == 0) {
                 const std::string req =
                     "GET /broadcast HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
                 ::send(s, req.data(), static_cast<int>(req.size()), 0);
@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
             a.sin_family = AF_INET;
             a.sin_port = htons(port);
             ::inet_pton(AF_INET, host, &a.sin_addr);
-            if (::connect(s, (struct sockaddr*)&a, sizeof(a)) == 0) {
+            if (::connect(s, reinterpret_cast<struct sockaddr*>(&a), sizeof(a)) == 0) {
                 const std::string req =
                     "GET /broadcast HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
                 ::send(s, req.data(), req.size(), 0);

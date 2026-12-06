@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
     Server srv;
     setup_routes(srv);
 
-    std::thread server([&] { srv.run("127.0.0.1", port); });
+    std::thread server([&] { srv.run("127.0.0.1", static_cast<uint16_t>(port)); });
 
     std::string base = "http://127.0.0.1:" + std::to_string(port);
     Client probe(base);
@@ -330,8 +330,8 @@ int main(int argc, char** argv) {
 
             // 再广播一条（客户端已断开，事件进缓冲区）
             {
-                auto t = g_hub->topic("resume");
-                if (t) (void)t->broadcast("news", "second");
+                auto topic = g_hub->topic("resume");
+                if (topic) (void)topic->broadcast("news", "second");
             }
 
             // 重连，带上 Last-Event-ID
@@ -381,7 +381,7 @@ int main(int argc, char** argv) {
                 if (g_hub->total_subscribers() >= 1) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
-            before = (int)g_hub->total_subscribers();
+            before = static_cast<int>(g_hub->total_subscribers());
             CHECK(before >= 1, "订阅已登记");
 
             // 客户端线程结束 -> 连接关闭 -> 服务端 onAborted
@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
         }
         // 客户端析构 -> 连接关闭 -> 服务端 onAborted
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        int after = (int)g_hub->total_subscribers();
+        int after = static_cast<int>(g_hub->total_subscribers());
         std::printf("     断开前 %d, 断开后 %d\n", before, after);
         CHECK(after < before, "断开后订阅被摘除");
     }
@@ -705,7 +705,7 @@ int main(int argc, char** argv) {
             res.end_stream();
         });
 
-        int port2 = 18242;
+        uint16_t port2 = 18242;
         std::thread server2([&] { srv2.run("127.0.0.1", port2); });
         std::string base2 = "http://127.0.0.1:" + std::to_string(port2);
 

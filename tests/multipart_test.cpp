@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // 服务端 multipart 解析 + 流式请求体测试
 //
 // 覆盖：
@@ -32,7 +32,7 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -134,9 +134,9 @@ static void setup_routes(Server& srv) {
             g_bytes += chunk.size();
             return true;
         });
-        req.on_stream_end([](const Req& req, Res& res) {
+        req.on_stream_end([](const Req& rq, Res& rs) {
             g_end_cb = true;
-            res.text("done:" + std::to_string(g_bytes.load()));
+            rs.text("done:" + std::to_string(g_bytes.load()));
         });
     });
 
@@ -152,7 +152,7 @@ int main() {
 
     Server srv;
     setup_routes(srv);
-    std::thread server([&] { srv.run("127.0.0.1", port); });
+    std::thread server([&] { srv.run("127.0.0.1", static_cast<uint16_t>(port)); });
 
     Client probe("http://127.0.0.1:" + std::to_string(port));
     for (int i = 0; i < 200; ++i) {
@@ -328,7 +328,7 @@ int main() {
         auto r = probe.post("/ingest-abort", big, "text/plain");
         // 中止后服务端会断开，客户端可能报错 —— 这是预期的
         std::printf("     中止标记 = %d, 客户端结果 = %s\n",
-                    (int)g_aborted, r ? "有响应" : "无响应（已中止）");
+                    static_cast<int>(g_aborted), r ? "有响应" : "无响应（已中止）");
         CHECK(g_aborted, "中止被触发");
     }
 

@@ -37,6 +37,7 @@
 #include <concepts>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -67,7 +68,15 @@ namespace detail {
 // ---- JSON 字符串转义 ----
 inline void json_escape(std::string& out, std::string_view s) {
     out += '"';
-    for (unsigned char c : s) {
+    // ⚠️ 按**字节**处理（不是按 Unicode 码点）——
+    //    所以要把 char 转成 unsigned char：
+    //    char 在平台上是 signed 的，高位字节（>= 0x80）
+    //    会变成负数，switch 的 case 就对不上了。
+    //
+    //    显式转换而不是 range-for 隐式转 —— 语义更清楚，
+    //    也不会触发 -Wsign-conversion。
+    for (char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -764,12 +773,12 @@ public:
         [[nodiscard]] const char* data() const noexcept {
             return static_cast<const std::string&>(*this).data();
         }
-        void clear() { static_cast<std::string&>(owner_->str_ref()).clear(); }
+        void clear() { owner_->str_ref().clear(); }
         void reserve(size_t n) {
-            static_cast<std::string&>(owner_->str_ref()).reserve(n);
+            owner_->str_ref().reserve(n);
         }
         void append(std::string_view s) {
-            static_cast<std::string&>(owner_->str_ref()).append(s);
+            owner_->str_ref().append(s);
         }
 
         // ---- 比较运算 ----
@@ -2745,6 +2754,39 @@ using JsonParser = detail::JsonParser;
 inline JsonValue parse(std::string_view text) {
     JsonParser parser(text);
     return parser.parse();
+}
+
+// ---- 解析（不抛异常）----
+//
+// ⚠️ parse() 在非法输入上会 **throw**（std::runtime_error）。
+//
+//    对**可信**输入（自己生成、自己知道合法的）用 parse() 没问题；
+//    但对**用户可控**的输入（HTTP body、配置文件、上游 API 响应）
+//    直接用 parse() 有一个真实风险：
+//
+//      * 异常会一路逃出你的 handler；
+//      * 如果 handler 在 uWS 的回调栈里，异常穿过 C 栈帧
+//        在 MSVC 上是**未定义行为**，实践中会 std::terminate
+//        —— 整个服务器进程挂掉（拒绝服务）。
+//
+//    所以：处理不可信输入时用 try_parse()，它返回 nullopt 而不是抛。
+//
+//      auto v = mws::json::try_parse(body);
+//      if (!v) { res.bad_request("invalid JSON"); return; }
+//
+//    或者用带错误信息的版本：
+//
+//      auto v = mws::json::try_parse(body, &err);
+//      if (!v) { res.bad_request(err); return; }
+inline std::optional<JsonValue> try_parse(std::string_view text,
+                                          std::string* error = nullptr) {
+    try {
+        JsonParser parser(text);
+        return parser.parse();
+    } catch (const std::exception& e) {
+        if (error) *error = e.what();
+        return std::nullopt;
+    }
 }
 
 // ---- 序列化 ----

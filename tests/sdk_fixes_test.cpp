@@ -82,7 +82,7 @@ static int g_pass = 0, g_fail = 0;
 
 // ⚠️ 端口必须全局唯一：validate_test 用的是 18261。
 //    撞端口会导致其中一个测试连不上自己的服务器（随机失败）。
-static const int PORT = 18252;
+static const uint16_t PORT = 18252;
 
 // ---- 观测状态 ----
 static std::atomic<int> g_hits{0};

@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // WebSocket 客户端协议健壮性测试
 //
 // 用**裸 TCP 服务器**（不按 WebSocket 协议）向客户端发畸形帧，
@@ -46,6 +46,16 @@
 
 using namespace mws;
 
+// 统一的 socket 关闭接口。
+//
+// ⚠️ Windows 上 SOCKET 是 unsigned（64 位），POSIX 上 fd 是 int。
+//    直接用 close() 会在 Windows 上触发 SOCKET -> int 的收窄警告。
+#if defined(_WIN32)
+inline void close_socket(SOCKET s) { closesocket(s); }
+#else
+inline void close_socket(int fd) { close(fd); }
+#endif
+
 static int g_pass = 0, g_fail = 0;
 
 // 注意：CHECK 宏里用 do{}while(0)，
@@ -57,7 +67,7 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -87,31 +97,33 @@ static std::string build_frame(uint8_t opcode, bool fin, bool rsv1,
                                const std::string& payload, bool masked,
                                bool rsv2 = false, bool rsv3 = false) {
     std::string out;
-    uint8_t b0 = opcode | (fin ? 0x80 : 0x00) | (rsv1 ? 0x40 : 0x00) |
-                 (rsv2 ? 0x20 : 0x00) | (rsv3 ? 0x10 : 0x00);
-    out.push_back((char)b0);
+    const uint8_t b0 = opcode | (fin ? 0x80 : 0x00) | (rsv1 ? 0x40 : 0x00) |
+                       (rsv2 ? 0x20 : 0x00) | (rsv3 ? 0x10 : 0x00);
+    out.push_back(static_cast<char>(b0));
 
-    uint8_t mask_bit = masked ? 0x80 : 0x00;
+    const uint8_t mask_bit = masked ? 0x80 : 0x00;
     size_t len = payload.size();
     if (len < 126) {
-        out.push_back((char)(mask_bit | len));
+        out.push_back(static_cast<char>(mask_bit | static_cast<uint8_t>(len)));
     } else if (len <= 0xFFFF) {
-        out.push_back((char)(mask_bit | 126));
-        out.push_back((char)((len >> 8) & 0xFF));
-        out.push_back((char)(len & 0xFF));
+        out.push_back(static_cast<char>(mask_bit | 126));
+        out.push_back(static_cast<char>((len >> 8) & 0xFF));
+        out.push_back(static_cast<char>(len & 0xFF));
     } else {
-        out.push_back((char)(mask_bit | 127));
+        out.push_back(static_cast<char>(mask_bit | 127));
+        const uint64_t len64 = static_cast<uint64_t>(len);
         for (int i = 7; i >= 0; --i) {
-            out.push_back((char)((len >> (i * 8)) & 0xFF));
+            out.push_back(static_cast<char>((len64 >> (i * 8)) & 0xFF));
         }
     }
 
     if (masked) {
         // 固定掩码（测试用）
-        unsigned char mask[4] = {0x12, 0x34, 0x56, 0x78};
-        for (int i = 0; i < 4; ++i) out.push_back((char)mask[i]);
+        const unsigned char mask[4] = {0x12, 0x34, 0x56, 0x78};
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>(mask[i]));
         for (size_t i = 0; i < payload.size(); ++i) {
-            out.push_back((char)((unsigned char)payload[i] ^ mask[i % 4]));
+            out.push_back(static_cast<char>(
+                static_cast<unsigned char>(payload[i]) ^ mask[i % 4]));
         }
     } else {
         out += payload;
@@ -128,32 +140,36 @@ static int start_raw_server(std::vector<RawFrame> frames,
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
-    int listen_fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    SOCKET listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
-    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt,
-               sizeof(opt));
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char*>(&opt), sizeof(opt));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;   // 让系统分配端口
-    bind(listen_fd, (sockaddr*)&addr, sizeof(addr));
+    bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
     listen(listen_fd, 4);
 
     socklen_t len = sizeof(addr);
-    getsockname(listen_fd, (sockaddr*)&addr, &len);
+    getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len);
     int port = ntohs(addr.sin_port);
 
     std::thread([listen_fd, frames, keep_alive_ms]() {
-        int fd = (int)accept(listen_fd, nullptr, nullptr);
-        if (fd < 0) return;
+        SOCKET fd = accept(listen_fd, nullptr, nullptr);
+        if (fd == INVALID_SOCKET) return;
         // 读握手请求
         std::string req;
         char buf[4096];
         while (req.find("\r\n\r\n") == std::string::npos) {
-            int n = (int)recv(fd, buf, sizeof(buf), 0);
-            if (n <= 0) { close(fd); close(listen_fd); return; }
-            req.append(buf, n);
+            // recv 在 POSIX 上返回 ssize_t，Windows 上返回 int。
+            // 用 auto 接收（不转换），再按平台转成可比较的整型。
+            const auto raw_n = recv(fd, buf, sizeof(buf), 0);
+            if (raw_n <= 0) {
+                close_socket(fd); close_socket(listen_fd); return;
+            }
+            req.append(buf, static_cast<size_t>(raw_n));
         }
         // 提取 Sec-WebSocket-Key
         std::string key;
@@ -172,20 +188,20 @@ static int start_raw_server(std::vector<RawFrame> frames,
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
-        send(fd, resp.data(), (int)resp.size(), 0);
+        send(fd, resp.data(), static_cast<int>(resp.size()), 0);
 
         // 发帧
         for (auto& f : frames) {
             std::string data = build_frame(f.opcode, f.fin, f.rsv1, f.payload,
                                            f.masked, f.rsv2, f.rsv3);
-            send(fd, data.data(), (int)data.size(), 0);
+            send(fd, data.data(), static_cast<int>(data.size()), 0);
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
         // 等客户端断开（或超时）
         std::this_thread::sleep_for(std::chrono::milliseconds(keep_alive_ms));
-        close(fd);
-        close(listen_fd);
+        close_socket(fd);
+        close_socket(listen_fd);
     }).detach();
 
     return port;

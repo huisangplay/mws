@@ -165,7 +165,7 @@ int main() {
     std::printf("========== C++26 反射序列化测试 ==========\n");
     std::printf("MWS_HAS_CPP26_REFLECTION = %d\n", MWS_HAS_CPP26_REFLECTION);
 #if defined(__cpp_impl_reflection)
-    std::printf("__cpp_impl_reflection    = %ld\n", (long)__cpp_impl_reflection);
+    std::printf("__cpp_impl_reflection    = %ld\n", __cpp_impl_reflection);
 #endif
     std::fflush(stdout);
 

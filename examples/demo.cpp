@@ -182,7 +182,9 @@ static void setup_server(Server& srv) {
     g_ws = std::make_unique<ws::WsServer<DemoWsState>>(srv);
     g_ws->route("/ws", {
           .on_open = [](ws::WsServer<DemoWsState>::Conn& c) {
-              c.user_data()->room = "lobby";
+              auto* st = c.user_data();
+              if (!st) return;   // 连接已断开，user_data 拿不到
+              st->room = "lobby";
               if (!c.subscribe("lobby")) {
                   (void)c.send_text("subscribe failed");
                   return;
@@ -404,7 +406,7 @@ int main(int argc, char** argv) {
     Server srv;
     setup_server(srv);
 
-    std::thread server([&] { srv.run("127.0.0.1", port); });
+    std::thread server([&] { srv.run("127.0.0.1", static_cast<uint16_t>(port)); });
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
     int rc = 0;

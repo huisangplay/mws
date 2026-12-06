@@ -993,8 +993,16 @@ public:
     // 而 FNV-1a 可以直接对 view 的字节做。
     static size_t hash_of(std::string_view key) noexcept {
         uint64_t h = 14695981039346656037ULL;  // FNV offset basis
-        for (unsigned char c : key) {
-            h ^= c;
+        for (char ch : key) {
+            // ⚠️ 必须转成 unsigned char ——
+            //    FNV-1a 是按**字节**算的，而 char 在平台上是 signed 的，
+            //    高位字节（>= 0x80）会被算成负数，
+            //    导致不同的字节序列可能哈希到同一个值（分布变差）。
+            //
+            //    显式转换而不是让 range-for 隐式转 ——
+            //    隐式转换在 -Wsign-conversion 下会报警告，
+            //    而且读者看不出「这里是有意为之」。
+            h ^= static_cast<unsigned char>(ch);
             h *= 1099511628211ULL;             // FNV prime
         }
         return static_cast<size_t>(h);

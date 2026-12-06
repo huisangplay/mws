@@ -26,7 +26,7 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -38,7 +38,7 @@ static int g_pass = 0, g_fail = 0;
         } else {                                                            \
             ++g_fail;                                                       \
             std::printf("  [FAIL] %s (得到: %s)  (%s:%d)\n",                \
-                        std::string(msg).c_str(),                            \
+                        msg,                            \
                         std::string(got).c_str(),                            \
                         __FILE__, __LINE__);                                 \
             std::fflush(stdout);                                            \
@@ -54,7 +54,7 @@ static int g_pass = 0, g_fail = 0;
 // 服务器端口 —— 路由注册时要用，所以做成全局
 // ⚠️ 端口必须全局唯一：ratelimit_ip_test 用的是 18291。
 //    撞端口会导致其中一个测试连不上自己的服务器（随机失败）。
-static int g_port = 18292;
+static uint16_t g_port = 18292;
 
 static void setup_routes(Server& srv) {
     // 回显完整路径（含 query）
@@ -116,7 +116,12 @@ static void setup_routes(Server& srv) {
 }
 
 int main(int argc, char** argv) {
-    if (argc > 1) g_port = atoi(argv[1]);
+    // 端口用 uint16_t 表示（0..65535）——
+    // argv 给的是字符串，越界值要夹住，不能直接转。
+    if (argc > 1) {
+        const int p = atoi(argv[1]);
+        if (p > 0 && p <= 65535) g_port = static_cast<uint16_t>(p);
+    }
 
     Server srv;
     setup_routes(srv);

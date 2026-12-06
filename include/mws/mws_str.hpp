@@ -571,8 +571,12 @@ private:
     out.reserve(need);
     size_t i = 0;
     while (i + 2 < len) {
-        unsigned v = ((unsigned)data[i] << 16) | ((unsigned)data[i + 1] << 8) |
-                     (unsigned)data[i + 2];
+        const auto b0 = static_cast<unsigned char>(data[i]);
+        const auto b1 = static_cast<unsigned char>(data[i + 1]);
+        const auto b2 = static_cast<unsigned char>(data[i + 2]);
+        const unsigned v = (static_cast<unsigned>(b0) << 16) |
+                           (static_cast<unsigned>(b1) << 8) |
+                           static_cast<unsigned>(b2);
         out += table[(v >> 18) & 63];
         out += table[(v >> 12) & 63];
         out += table[(v >> 6) & 63];
@@ -580,12 +584,15 @@ private:
         i += 3;
     }
     if (i + 1 == len) {
-        unsigned v = (unsigned)data[i] << 16;
+        const unsigned v = static_cast<unsigned>(static_cast<unsigned char>(data[i])) << 16;
         out += table[(v >> 18) & 63];
         out += table[(v >> 12) & 63];
         out += "==";
     } else if (i + 2 == len) {
-        unsigned v = ((unsigned)data[i] << 16) | ((unsigned)data[i + 1] << 8);
+        const auto b0 = static_cast<unsigned char>(data[i]);
+        const auto b1 = static_cast<unsigned char>(data[i + 1]);
+        const unsigned v = (static_cast<unsigned>(b0) << 16) |
+                           (static_cast<unsigned>(b1) << 8);
         out += table[(v >> 18) & 63];
         out += table[(v >> 12) & 63];
         out += table[(v >> 6) & 63];
@@ -641,7 +648,10 @@ private:
 // ===========================================================================
 inline void cookie_encode_into(std::string& out, std::string_view s) {
     static const char* kHex = "0123456789ABCDEF";
-    for (unsigned char c : s) {
+    // ⚠️ 按字节判断 —— char 是 signed 的，高位字节要转成 unsigned
+    //    才能正确地和 0x7E / 0x7F 这些边界比较。
+    for (char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
         bool ok = (c == 0x21) ||                     // !
                   (c >= 0x23 && c <= 0x2B) ||        // # $ % & ' ( ) * +
                   (c >= 0x2D && c <= 0x3A) ||        // - . / 0-9 :

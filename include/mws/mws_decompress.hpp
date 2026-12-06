@@ -56,6 +56,38 @@ namespace detail {
 // ---------------------------------------------------------------------------
 namespace codec {
 
+// ---------------------------------------------------------------------------
+// zlib 的 const 边界
+//
+// zlib 的 z_stream.next_in 是 **Bytef\***（unsigned char\*，非 const），
+// 但 inflate() **从不修改**输入缓冲区 —— 它只读。
+//
+// 于是这里就有个类型上的「窟窿」：要填 next_in 就得把 const char\*
+// 转成 Bytef\*，也就是**丢掉 const**。
+//
+// ⚠️ 直接 `(Bytef*)data` 有两个问题：
+//   1) 丢掉 const 本身在 C++ 里是**可以**的（reinterpret_cast 允许），
+//      但如果 zlib 真写了输入缓冲区，就是 UB ——
+//      编译器可能据此优化（比如把 data 当作只读，缓存到寄存器里）。
+//   2) 裸的 C 风格转换在 -Wcast-qual 下会报警告，
+//      让人以为这里有真问题（其实没有）。
+//
+// 正确做法：把转换**封装成一个具名函数**，并写清楚「为什么安全」：
+//   * 转换只在这一处发生，读者一眼能看到；
+//   * 注释说明 zlib 只读不改；
+//   * 避免 4 处散落的裸转换。
+//
+// 另外用 const_cast 而不是 reinterpret_cast ——
+// 前者表达的是「我确信这里不会写」，语义更准确；
+// 而且 const_cast 保留了对**原始指针类型**的追踪，
+// 比 reinterpret_cast 更不容易被误用到别的地方。
+// ---------------------------------------------------------------------------
+[[nodiscard]] inline Bytef* zlib_in(const char* data) noexcept {
+    // zlib 只读输入缓冲区（inflate/deflate 都不会写 next_in 指向的内存）。
+    // 这里丢掉 const 只是为了满足 zlib 那边的历史遗留签名。
+    return const_cast<Bytef*>(reinterpret_cast<const Bytef*>(data));
+}
+
 // zlib 通用 inflate 循环。
 //
 // window_bits 的含义（zlib 文档）：
@@ -76,7 +108,7 @@ namespace codec {
     // 所以这里分块喂进去：每块最多 1GB，绝不溢出 uInt。
     constexpr size_t kChunk = size_t(1) << 30;
 
-    zs.next_in = (Bytef*)data;
+    zs.next_in = zlib_in(data);
 
     out.clear();
     // reserve 的容量估算不能溢出：size * 2 在 size > SIZE_MAX/2 时会绕回
@@ -87,12 +119,13 @@ namespace codec {
     int ret = Z_OK;
     size_t fed = 0;
     do {
-        zs.avail_in = (uInt)((size - fed) < kChunk ? (size - fed) : kChunk);
-        zs.next_in = (Bytef*)(data + fed);
+        zs.avail_in = static_cast<uInt>(
+            (size - fed) < kChunk ? (size - fed) : kChunk);
+        zs.next_in = zlib_in(data + fed);
         fed += zs.avail_in;
 
         do {
-            zs.next_out = (Bytef*)buf;
+            zs.next_out = reinterpret_cast<Bytef*>(buf);
             zs.avail_out = sizeof(buf);
             ret = inflate(&zs, Z_NO_FLUSH);
             if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) {
@@ -472,7 +505,7 @@ private:
             zs_ready_ = true;
         }
 
-        zs_.next_in = (Bytef*)data;
+        zs_.next_in = codec::zlib_in(data);
         // avail_in 是 uInt（32 位）—— 超大块要分段喂
         //
         // 之前直接 (uInt)size 会**截断**：
@@ -483,14 +516,15 @@ private:
 
         char buf[16384];
         while (remaining > 0) {
-            uInt chunk = (remaining > 0xFFFFFFFFu) ? 0xFFFFFFFFu
-                                                  : (uInt)remaining;
-            zs_.next_in = (Bytef*)p;
+            const uInt chunk = (remaining > 0xFFFFFFFFu)
+                                    ? 0xFFFFFFFFu
+                                    : static_cast<uInt>(remaining);
+            zs_.next_in = codec::zlib_in(p);
             zs_.avail_in = chunk;
 
             int ret = Z_OK;
             do {
-                zs_.next_out = (Bytef*)buf;
+                zs_.next_out = reinterpret_cast<Bytef*>(buf);
                 zs_.avail_out = sizeof(buf);
                 ret = inflate(&zs_, Z_NO_FLUSH);
                 if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) {

@@ -77,26 +77,75 @@
 #pragma once
 
 #ifndef MWS_MOD_VALIDATE
-#define MWS_MOD_VALIDATE
+    #define MWS_MOD_VALIDATE
 
-#include "mws.hpp"
+// ⚠️ 默认**需要** mws.hpp（因为 Validator::for_request 收 const Req&）。
+//
+//    但如果只想用「纯规则」部分（Rule / 校验逻辑 / 错误格式化），
+//    不需要整个 HTTP 服务器 —— 可以定义 MWS_VALIDATE_STANDALONE，
+//    这时只依赖 mws_str.hpp + 一个最小的 Req 声明。
+//
+//    为什么加这个开关：
+//      1) Rule 的校验逻辑是**纯逻辑**（不碰 socket），
+//         却被迫依赖 uWebSockets + zlib —— 编译慢、依赖重。
+//      2) 想在**没有** HTTP 服务器的场景复用这些规则（比如 CLI 工具、
+//         另一个库、单元测试）时，现在做不到。
+//      3) 让 sanitizer / 静态分析工具能**独立**分析这块逻辑
+//         （不引入 uWS 头文件，就不会和 MSVC/MinGW 头文件混用打架）。
+//
+//    用法：
+//        #define MWS_VALIDATE_STANDALONE
+//        #include "mws_validate.hpp"
+//
+//        // 此时 Validator 的「请求绑定」构造函数不可用，
+//        // 但 Rule / req_s() / req_i() / 错误格式化 全部可用。
+#ifdef MWS_VALIDATE_STANDALONE
+    #include "mws_result.hpp"
+    #include "mws_str.hpp"
 
-#include <algorithm>
-#include <cctype>
-#include <cerrno>
-#include <charconv>
-#include <cmath>
-#include <cstdlib>
-#include <functional>
-#include <optional>
-#include <regex>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <vector>
+    #include <algorithm>
+    #include <cctype>
+    #include <cerrno>
+    #include <charconv>
+    #include <cmath>
+    #include <cstdlib>
+    #include <functional>
+    #include <mutex>
+    #include <optional>
+    #include <regex>
+    #include <string>
+    #include <string_view>
+    #include <unordered_map>
+    #include <vector>
 
-// 安全的数值转换（detail::double_to_ll）
-#include "mws_str.hpp"
+namespace mws {
+
+// 最小 Req 声明（只有 Validator::for_request 需要的那几个方法）。
+// 真实实现由 mws.hpp 提供；standalone 模式下用户可以自己实现一个。
+class Req;
+
+}  // namespace mws
+#else
+    #include "mws.hpp"
+
+    #include <algorithm>
+    #include <cctype>
+    #include <cerrno>
+    #include <charconv>
+    #include <cmath>
+    #include <cstdlib>
+    #include <functional>
+    #include <mutex>
+    #include <optional>
+    #include <regex>
+    #include <string>
+    #include <string_view>
+    #include <unordered_map>
+    #include <vector>
+
+    // 安全的数值转换（detail::double_to_ll）
+    #include "mws_str.hpp"
+#endif
 
 namespace mws {
 namespace valid {
@@ -284,8 +333,8 @@ public:
             v.assign(raw);
             if (trim_) {
                 size_t b = 0, e = v.size();
-                while (b < e && std::isspace((unsigned char)v[b])) ++b;
-                while (e > b && std::isspace((unsigned char)v[e - 1])) --e;
+                while (b < e && std::isspace(static_cast<unsigned char>(v[b]))) ++b;
+                while (e > b && std::isspace(static_cast<unsigned char>(v[e - 1]))) --e;
                 v = v.substr(b, e - b);
             }
         }
@@ -321,11 +370,11 @@ public:
                 }
                 // min_/max_ 存的是 double（这样 req_d() 能用小数边界），
                 // 这里转回 long long 比较 —— 整数规则的边界本来就该是整数。
-                if (has_min_ && (double)*n < min_) {
+                if (has_min_ && static_cast<double>(*n) < min_) {
                     err = fail("不能小于 " + format_bound(min_));
                     return false;
                 }
-                if (has_max_ && (double)*n > max_) {
+                if (has_max_ && static_cast<double>(*n) > max_) {
                     err = fail("不能大于 " + format_bound(max_));
                     return false;
                 }
@@ -616,7 +665,7 @@ private:
                 if (s[i] != '-') return false;
                 continue;
             }
-            if (!std::isxdigit((unsigned char)s[i])) return false;
+            if (!std::isxdigit(static_cast<unsigned char>(s[i]))) return false;
         }
         return true;
     }
@@ -670,6 +719,7 @@ public:
     Validator() = default;
 
     // ---- 构造 ----
+#ifndef MWS_VALIDATE_STANDALONE
     [[nodiscard]] static Validator for_request(const Req& req, std::string body = {}) {
         Validator v;
         // ⚠️ req_ 只是**构造期**的临时借用，不是长期持有的指针。
@@ -700,6 +750,7 @@ public:
         v.has_body_ = true;
         return v;
     }
+#endif  // MWS_VALIDATE_STANDALONE
 
     // ---- 添加规则 ----
     //
@@ -891,7 +942,9 @@ public:
         //   这不改变正常用法（规则都是先加完再 run），
         //   但把「run() 之后还想用请求数据」这条路堵死了 ——
         //   那是唯一一个可能解引用已失效 Req 的时机。
+#ifndef MWS_VALIDATE_STANDALONE
         req_ = nullptr;
+#endif
         for (auto& [key, entry] : entries_) {
             std::string raw;
             bool present = false;
@@ -920,6 +973,15 @@ public:
                 values_[key] = std::move(value);
             }
         }
+
+        // ⚠️ body 本身不是合法 JSON —— 这是**整体**的错，
+        //    不是某一个字段的错。
+        //
+        //    所以单独报一条错误（而不是让每个 body 字段都报「缺失」，
+        //    那样用户会看到一堆没头没脑的 "body.xxx 必填"）。
+        if (!body_parse_error_.empty()) {
+            errors_.push_back({"body", body_parse_error_});
+        }
         return *this;
     }
 
@@ -944,6 +1006,7 @@ private:
         ran_ = false;
         Entry e{src, std::string(name), std::move(rule), {}, false};
         // 现在就把值抓下来（请求此刻一定还活着）。
+#ifndef MWS_VALIDATE_STANDALONE
         switch (src) {
             case Source::Query:
                 if (req_) {
@@ -971,10 +1034,15 @@ private:
                 // body 在 run() 里解析（要等所有规则都定下来）
                 break;
         }
+#else
+        (void)src;
+        (void)name;
+#endif
         entries_.emplace_back(std::move(key), std::move(e));
     }
 
     // query 里有没有这个 key（区分「没传」和「传了空值」）
+#ifndef MWS_VALIDATE_STANDALONE
     [[nodiscard]] bool query_has(std::string_view name) const {
         if (!req_) return false;
         for (auto& [k, v] : req_->query_params()) {
@@ -982,14 +1050,39 @@ private:
         }
         return false;
     }
+#endif
 
     // ---- body 相关 ----
     const detail::JsonValue* body_value(std::string_view name) {
         if (!parsed_body_) {
             parsed_body_ = true;
             if (has_body_ && !body_.empty()) {
-                detail::JsonParser p(body_);
-                body_dom_ = p.parse();
+                // ⚠️⚠️ 这里**必须** catch —— 否则整个服务器会被一个
+                //    畸形 JSON body 直接打挂（拒绝服务）。
+                //
+                // 背景：
+                //   JsonParser::parse() 遇到非法输入会 **throw**（fail() 抛
+                //   std::runtime_error）。body 是**用户可控**的输入 ——
+                //   一个 "{bad json" 就能触发。
+                //
+                //   之前这里**没有** try/catch，异常会一路逃出 handler，
+                //   穿过 uWS 的 C 栈帧，最后触发 std::terminate ——
+                //   **整个进程被杀死**（不是单个请求失败，是服务挂掉）。
+                //
+                //   同样的调用在 mws_client.hpp 里是有 try/catch 的
+                //   （envelope_data / failed / envelope_string_field），
+                //   唯独服务端这条路径漏了。
+                //
+                // 现在：解析失败记一条校验错误，返回 nullptr ——
+                //   上层看到「body 里的字段取不到」，
+                //   配合 required() 就会报 400，而不是崩服务。
+                try {
+                    detail::JsonParser p(body_);
+                    body_dom_ = p.parse();
+                } catch (const std::exception& e) {
+                    body_parse_error_ = e.what();
+                    body_dom_ = detail::JsonValue{};
+                }
             }
         }
         if (body_dom_.type() != detail::JsonValue::Type::Object) return nullptr;
@@ -1062,11 +1155,15 @@ private:
     // 只在加规则时（那时候请求还活着）。
     // 为了更安全，拷贝之后不主动清空（清空会让「拷贝后再加规则」失效），
     // 而是靠「值已经抓下来了」来保证 run() 的安全性。
+#ifndef MWS_VALIDATE_STANDALONE
     const Req* req_ = nullptr;
+#endif
     std::string body_;
     bool has_body_ = false;
     bool parsed_body_ = false;
     detail::JsonValue body_dom_;
+    // body 不是合法 JSON 时的错误信息（空 = 解析成功）
+    std::string body_parse_error_;
 
     std::vector<std::pair<std::string, Entry>> entries_;
     // ⚠️ errors_ 在基类 detail::ErrorList<ValidationError> 里
@@ -1092,9 +1189,11 @@ private:
 // ===========================================================================
 // 便捷入口
 // ===========================================================================
+#ifndef MWS_VALIDATE_STANDALONE
 [[nodiscard]] inline Validator validate(const Req& req, std::string body = {}) {
     return Validator::for_request(req, std::move(body));
 }
+#endif
 
 // ===========================================================================
 // 路由级的校验声明
@@ -1148,6 +1247,7 @@ struct RouteValidation {
 //   auto v = vrun(req, body, spec);
 //   if (!v.ok()) { res.bad_request(v.error_json()); return; }
 // ===========================================================================
+#ifndef MWS_VALIDATE_STANDALONE
 inline Validator vrun(const Req& req, std::string body,
                       const RouteValidation& spec) {
     Validator v = Validator::for_request(req, std::move(body));
@@ -1158,6 +1258,7 @@ inline Validator vrun(const Req& req, std::string body,
     v.run();
     return v;
 }
+#endif
 
 }  // namespace valid
 
@@ -1170,8 +1271,10 @@ using valid::req_b;
 using valid::req_d;
 using valid::req_i;
 using valid::req_s;
+#ifndef MWS_VALIDATE_STANDALONE
 using valid::validate;
 using valid::vrun;
+#endif
 
 }  // namespace mws
 

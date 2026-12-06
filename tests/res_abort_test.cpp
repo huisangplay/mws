@@ -57,7 +57,7 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -97,8 +97,8 @@ int main(int argc, char** argv) {
     srv.post("/stream", [](const Req& req, Res& res) {
         res.on_abort([]() { g_abort_fired.fetch_add(1); });
         req.body_stream([](std::string_view chunk, bool) { return true; });
-        req.on_stream_end([](const Req&, Res& res) {
-            res.text("streamed").end_stream();
+        req.on_stream_end([](const Req&, Res& rs) {
+            rs.text("streamed").end_stream();
         });
     });
 
@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
         res.text("probe").end_stream();
     });
 
-    std::thread server([&] { srv.run("127.0.0.1", port); });
+    std::thread server([&] { srv.run("127.0.0.1", static_cast<uint16_t>(port)); });
 
     std::string base = "http://127.0.0.1:" + std::to_string(port);
     Client probe(base);

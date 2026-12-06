@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // 限流器 GC 测试
 //
 // 覆盖内存限流器的「垃圾回收」行为：
@@ -25,13 +25,19 @@ using namespace mws;
 
 static int g_pass = 0, g_fail = 0;
 
+// msg 可能是 const char* 也可能是 std::string（拼接出来的）。
+// %s 直接传 std::string 是 UB，所以统一转成 const char*。
+inline const char* check_msg(const char* s) { return s; }
+inline const char* check_msg(const std::string& s) { return s.c_str(); }
+
 #define CHECK(cond, msg)                                                    \
     do {                                                                    \
         if (cond) {                                                         \
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", check_msg(msg),           \
+                        __FILE__, __LINE__);                               \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)

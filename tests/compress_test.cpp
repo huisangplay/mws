@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // 压缩测试：gzip / deflate / br / zstd 协商与往返
 // ===========================================================================
 #include "mws.hpp"
@@ -22,12 +22,12 @@ static void check(bool cond, const char* name, std::string_view detail = "") {
         std::printf("  [PASS] %s\n", name);
     } else {
         ++g_fail;
-        std::printf("  [FAIL] %s  %.*s\n", name, (int)detail.size(), detail.data());
+        std::printf("  [FAIL] %s  %.*s\n", name, static_cast<int>(detail.size()), detail.data());
     }
     std::fflush(stdout);
 }
 
-static const int PORT = 38190;
+static const uint16_t PORT = 38190;
 
 // 一段有压缩价值的内容
 static std::string make_body() {
@@ -193,7 +193,7 @@ int main() {
         check(!gz.empty() && !df.empty(), "gzip/deflate 都压成功");
         check(gz != df, "gzip 和 deflate 的输出不同（没被当成同一个）");
         // gzip 流的第 3 字节是压缩方法（0x08），第 10 字节是 FLG
-        check((unsigned char)gz[0] == 0x1f && (unsigned char)gz[1] == 0x8b,
+        check(static_cast<unsigned char>(gz[0]) == 0x1f && static_cast<unsigned char>(gz[1]) == 0x8b,
               "gzip 有正确的魔数");
     }
 
@@ -400,7 +400,7 @@ int main() {
             auto r = raw.get("/big", {{"Accept-Encoding", "gzip"}});
             std::string vary(r ? r->header("vary") : std::string_view());
             std::string vary_lower = vary;
-            for (auto& c : vary_lower) c = (char)std::tolower((unsigned char)c);
+            for (auto& c : vary_lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             check(!vary_lower.empty() &&
                       vary_lower.find("accept-encoding") != std::string::npos,
                   "vary: accept-encoding present", vary);
@@ -450,7 +450,7 @@ int main() {
         if (r) {
             std::string vary(r->header("vary"));
             std::string lower = vary;
-            for (auto& c : lower) c = (char)std::tolower((unsigned char)c);
+            for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
             check(lower.find("origin") != std::string::npos,
                   "回归: Vary 里有 Origin", vary);

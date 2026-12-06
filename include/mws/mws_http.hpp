@@ -59,6 +59,21 @@ struct ByteRange {
     bool valid = false;   // 是否是可满足的范围
 };
 
+// 把 unsigned long long 收窄成 size_t。
+//
+// ⚠️ 为什么需要这个辅助函数：
+//    64 位下 size_t 与 unsigned long long 同宽，
+//    直接写 static_cast<size_t>(x) 是恒等转换 —— GCC 会报 -Wuseless-cast；
+//    32 位下才是真实收窄。用 if constexpr 把两种宽度分开处理，
+//    编译器就只会看到「当前平台真正需要」的那一条分支。
+[[nodiscard]] constexpr size_t narrow_size(unsigned long long v) noexcept {
+    if constexpr (sizeof(size_t) < sizeof(unsigned long long)) {
+        return static_cast<size_t>(v);
+    } else {
+        return v;
+    }
+}
+
 [[nodiscard]] inline ByteRange parse_range(std::string_view header, size_t total_size) {
     ByteRange out;
     if (header.empty()) return out;
@@ -156,7 +171,16 @@ struct ByteRange {
     }
 
     out.offset = static_cast<size_t>(start);
-    out.length = static_cast<size_t>(end - start + 1);
+    // end - start + 1 是 unsigned long long。
+    //
+    // ⚠️ 不能直接写 static_cast<size_t>(...)：
+    //    64 位下 size_t 与 unsigned long long 同宽，转换是恒等的，
+    //    GCC 会报 -Wuseless-cast；
+    //    32 位下才是真实收窄（那时才需要检查溢出）。
+    //
+    // 用一个 constexpr 辅助函数把两个宽度都覆盖掉：
+    // 64 位走恒等赋值（无转换），32 位走真实收窄。
+    out.length = narrow_size(end - start + 1);
     out.valid = true;
     return out;
 }

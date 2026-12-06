@@ -23,6 +23,7 @@ int main() {
     ws.route("/ws", {
         .on_open = [](mws::ws::WsServer<ClientState>::Conn& c) {
             auto* st = c.user_data();
+            if (!st) return;   // 理论上不会为 null，但解引用前先确认
             st->id = 42;
             st->name = "client";
             (void)c.send_text("welcome");
@@ -57,7 +58,8 @@ int main() {
         res.text("hello");
     });
     srv.get("/api/wsinfo", [&ws](const mws::Req&, mws::Res& res) {
-        res.json(std::map<std::string, int>{{"connections", (int)ws.connection_count()}});
+        res.json(std::map<std::string, int>{
+            {"connections", static_cast<int>(ws.connection_count())}});
     });
 
     srv.run("127.0.0.1", 38083);
