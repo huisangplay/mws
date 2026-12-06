@@ -763,7 +763,7 @@ public:
     //   [{"field":"query.page","message":"不能小于 1"}]
     //
     // ⚠️ 这是**裸 JSON 数组**，不是完整响应。
-    //    不要再用它去填 res.error() / res.bad_request() ——
+    //    不要再用它去填 res.fail() / res.bad_request() ——
     //    那样会双重编码（数组被当成字符串塞进 {"error":"..."}）。
     //
     //    正确用法：

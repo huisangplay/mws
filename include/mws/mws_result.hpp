@@ -303,26 +303,11 @@ inline ApiError expectation_failed(std::string message) {
 }
 
 // ⚠️ 名字和 Res::unprocessable_entity 对齐（HTTP 规范里的正式叫法）。
-//    旧名 Err::unprocessable 保留为别名 —— 见下方（已废弃）。
 inline ApiError unprocessable_entity(std::string code, std::string message) {
     return make(422, std::move(code), std::move(message));
 }
 inline ApiError unprocessable_entity(std::string message) {
     return make(422, std::move(message));
-}
-
-// 旧名（别名）—— 保留兼容性
-//
-// ⚠️ 已废弃 —— 请用 unprocessable_entity()。
-//    用 [[deprecated]] 是为了让编译器主动提醒，
-//    而不是让新代码继续用旧名字 —— 那样「旧名」就永远删不掉。
-[[deprecated("use unprocessable_entity() instead")]]
-inline ApiError unprocessable(std::string code, std::string message) {
-    return unprocessable_entity(std::move(code), std::move(message));
-}
-[[deprecated("use unprocessable_entity() instead")]]
-inline ApiError unprocessable(std::string message) {
-    return unprocessable_entity(std::move(message));
 }
 
 // 校验失败（422 + VALIDATION_FAILED）
@@ -348,24 +333,11 @@ inline ApiError header_fields_too_large(std::string message) {
 }
 
 // ⚠️ 名字和 Res::internal_error 对齐。
-//    旧名 Err::internal 保留为别名 —— 见下方（已废弃）。
 inline ApiError internal_error(std::string code, std::string message) {
     return make(500, std::move(code), std::move(message));
 }
 inline ApiError internal_error(std::string message) {
     return make(500, std::move(message));
-}
-
-// 旧名（别名）—— 保留兼容性
-//
-// ⚠️ 已废弃 —— 请用 internal_error()。
-[[deprecated("use internal_error() instead")]]
-inline ApiError internal(std::string code, std::string message) {
-    return internal_error(std::move(code), std::move(message));
-}
-[[deprecated("use internal_error() instead")]]
-inline ApiError internal(std::string message) {
-    return internal_error(std::move(message));
 }
 
 inline ApiError not_implemented(std::string code, std::string message) {

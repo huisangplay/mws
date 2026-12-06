@@ -3238,20 +3238,6 @@ class Res {
     //   res.fail(400, "参数错误")
     //   → {"ok":false,"error":{"code":"BAD_REQUEST","message":"参数错误","status":400}}
     //
-    // ⚠️ 已废弃 —— 请用 fail()。
-    //
-    //    保留只是为了让老代码能编译（行为完全一样）。
-    //    新代码一律用 fail()：
-    //      * 和 fail(ApiError) 呼应（同一族 API）
-    //      * 和 Res::success() 对称（success / fail）
-    //
-    //    用 [[deprecated]] 是为了让编译器**主动提醒**，
-    //    而不是让新代码继续用旧名字 —— 那样「旧名」就永远删不掉。
-    [[deprecated("use fail() instead — error() is an alias kept for compatibility")]]
-    Res& error(int code, std::string_view msg) {
-        return fail(Err::make(code, std::string(msg)));
-    }
-
     // ---- 流式响应 ----
     //
     // 注意：客户端断开后不要再写，否则 uWS 的 cork 缓冲区

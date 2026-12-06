@@ -2147,12 +2147,6 @@ inline T from_json(const char* text) {
     return detail::from_json<T>(std::string_view(text ? text : ""));
 }
 
-// ---- 别名（和 nlohmann 习惯对齐，方便迁移）----
-//
-// nlohmann 的习惯用法是 `json::parse(...)` / `j.dump()` / `j["k"]`。
-// 这里提供同名的类型别名，让老代码迁移过来几乎不用改。
-using json = JsonValue;
-
 }  // namespace json
 }  // namespace mws
 

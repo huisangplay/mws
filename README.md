@@ -300,16 +300,14 @@ res.fail(422, "unprocessable");   // 任意状态码
 > `"ok"` 这个词和 envelope 里的 `"ok":true` 撞车，容易误解。
 > 要 200 纯文本用 `res.text("...")`，要 200 envelope 用 `res.success(...)`。
 
-> **`res.error()` 已废弃** —— 它现在是 `res.fail()` 的别名，
-> 保留只是为了让老代码能编译（编译器会给出警告提示你改）。
-> 新代码一律用 `res.fail()`。
+> **只有一套 API** —— 现在只有 `res.fail()`，没有别名。
+> 错误响应用 `res.fail(400, "参数错误")` 或 `res.fail(Err::bad_request("参数错误"))`。
 >
-> 同样地，`Err::internal` / `Err::unprocessable` 也已废弃，
-> 分别用 `Err::internal_error` / `Err::unprocessable_entity`。
-
-> 旧名字 `text_()` / `json_()` / `html_()` / `bytes_()` / `error_()` / `send_()`
-> 已移除 —— 现在只有一套统一的链式 API（`text()` / `json()` / …）。
-> 把老代码里的 `_` 版本改成不带 `_` 的即可，语义完全一样。
+> 错误工厂用 `Err::internal_error` / `Err::unprocessable_entity`
+> 这套正式名字，没有旧别名。
+>
+> 响应方法也只有一套统一的链式 API（`text()` / `json()` / `html()` / `bytes()` / `send()`），
+> 没有 `_` 后缀的旧版本。
 
 **重复响应头**用 `add_header()`（`header()` 是「覆盖」语义）：
 
@@ -530,8 +528,6 @@ srv.use("/api/*", [](const Req& req, Res& res, const Next& next) -> Result<void>
 > `Err::internal_error` ↔ `Res::internal_error`，
 > `Err::unprocessable_entity` ↔ `Res::unprocessable_entity`。
 > 记一个就行。
-> 旧名 `Err::internal` / `Err::unprocessable` 还在，但**已废弃**
-> （标了 `[[deprecated]]`，编译器会提示你改）—— 别用。
 
 **附加细节**：
 
@@ -717,7 +713,7 @@ v.error_text();     // query.page: 不能小于 1
 v.errors();         // std::vector<ValidationError>
 ```
 
-> ⚠️ **别再把 `error_json()` 塞进 `res.error()`** ——
+> ⚠️ **别再把 `error_json()` 塞进 `res.fail()`** ——
 > 那会把 JSON 数组**转义成字符串**（双重编码），客户端拿到的是
 > `"[{\"field\":...}]"` 而不是数组。
 > 用 `res.fail(v.to_api_error())`（推荐）或 `res.json_raw(v.error_json())`（裸数组）。
