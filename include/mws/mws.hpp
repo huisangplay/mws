@@ -117,75 +117,122 @@ namespace mws {
 // ===========================================================================
 
 // ===========================================================================
-// 状态码
+// AbortState —— 「客户端断开」的状态和回调链
 // ===========================================================================
-namespace status {
-// 按数值升序排列，便于查阅。
-inline constexpr int OK = 200;
-inline constexpr int CREATED = 201;
-inline constexpr int ACCEPTED = 202;
-inline constexpr int NON_AUTHORITATIVE_INFORMATION = 203;
-inline constexpr int NO_CONTENT = 204;
-inline constexpr int RESET_CONTENT = 205;
-inline constexpr int PARTIAL_CONTENT = 206;
-inline constexpr int MULTI_STATUS = 207;
-inline constexpr int ALREADY_REPORTED = 208;
-inline constexpr int IM_USED = 226;
+//
+// 「客户端断开」有**两条**触发路径：
+//
+//   1. uWS 的 onAborted（服务器自己发现 socket 关了）
+//   2. Server 的 SSE 存活探测（发现客户端走了）
+//
+// 两条路径可能**同时**发生 —— 比如探测刚发现 socket 死了，
+// 紧接着 uWS 也回调了 onAborted。
+//
+// 如果两条路径都执行一遍回调，用户回调会跑两次
+//（比如 SseHub 的 close() 被调两次）。
+//
+// ⚠️ **CAS 必须在锁内** ——
+//
+//   如果在锁外 CAS：
+//     线程 A: CAS 成功 -> 还没拿锁
+//     线程 B: on_abort() 拿锁 -> 看到 aborted==true -> **当场执行回调**
+//     线程 A: 拿锁 -> 搬空列表 -> 列表里也可能有同一个回调
+//   -> 回调被执行**两次**。
+//
+//   在锁内 CAS（和搬空列表是一个原子步骤）：
+//     * on_abort() 先跑 -> 读到 false -> push -> 被搬空带走 ✓
+//     * onAborted 先跑 -> CAS + 搬空 ->
+//       on_abort() 读到 true -> 当场执行 ✓
+//   两种顺序都不丢回调，也不重复执行。
+//
+// ---------------------------------------------------------------------------
+// 为什么抽成独立结构（而不是 Res 的嵌套类型）？
+//
+//   因为**两条路径**都要用同一套「CAS + 搬空 + 执行」逻辑：
+//     * Req 的 onAborted 回调
+//     * Res 的 SSE 存活探测回调
+//
+//   以前两边各写一遍 —— 而且**写错了**：
+//   Req 那份没有 try/catch，回调抛异常会一路逃出去，
+//   落到 uWS 的 noexcept 回调上下文里 -> std::terminate()。
+//   Res 那份有 try/catch。
+//
+//   现在只有一份实现，行为必然一致。
+// ===========================================================================
+struct AbortState {
+    // 必须是原子量：写发生在 uWS 事件循环线程（onAborted 回调里），
+    // 读发生在业务线程池线程（Res::async() 里的 res.aborted()）。
+    // 普通 bool 跨线程读写是数据竞争（UB）——
+    // 实际后果是 worker 可能读到过期的 false，
+    // 继续往已断开的 socket 写，uWS 会直接 std::terminate()。
+    //
+    // 同一文件里的 SseSession::alive_ 就是用 std::atomic<bool> 实现的，
+    // 这里保持一致。
+    std::atomic<bool> aborted{false};
 
-inline constexpr int MOVED_PERMANENTLY = 301;
-inline constexpr int FOUND = 302;
-inline constexpr int NOT_MODIFIED = 304;
-inline constexpr int TEMPORARY_REDIRECT = 307;
-inline constexpr int PERMANENT_REDIRECT = 308;
+    // 回调列表：onAborted 会遍历它，而业务线程可能同时往里 push_back
+    //（比如 Res::sse() 在注册了 onAborted 之后才追加回调）。
+    // 没有锁的话，push_back 可能触发 vector 扩容导致遍历中的迭代器失效。
+    std::mutex cb_mtx;
+    std::vector<std::function<void()>> callbacks;
 
-inline constexpr int BAD_REQUEST = 400;
-inline constexpr int UNAUTHORIZED = 401;
-inline constexpr int FORBIDDEN = 403;
-inline constexpr int NOT_FOUND = 404;
-inline constexpr int METHOD_NOT_ALLOWED = 405;
-inline constexpr int NOT_ACCEPTABLE = 406;
-inline constexpr int REQUEST_TIMEOUT = 408;
-inline constexpr int CONFLICT = 409;
-inline constexpr int GONE = 410;
-inline constexpr int PAYLOAD_TOO_LARGE = 413;
-inline constexpr int URI_TOO_LONG = 414;
-inline constexpr int UNSUPPORTED_MEDIA_TYPE = 415;
-inline constexpr int RANGE_NOT_SATISFIABLE = 416;
-inline constexpr int EXPECTATION_FAILED = 417;
-inline constexpr int UNPROCESSABLE_ENTITY = 422;
-inline constexpr int LOCKED = 423;
-inline constexpr int FAILED_DEPENDENCY = 424;
-inline constexpr int TOO_EARLY = 425;
-inline constexpr int UPGRADE_REQUIRED = 426;
-inline constexpr int PRECONDITION_REQUIRED = 428;
-inline constexpr int TOO_MANY_REQUESTS = 429;
-inline constexpr int REQUEST_HEADER_FIELDS_TOO_LARGE = 431;
-
-inline constexpr int INTERNAL_SERVER_ERROR = 500;
-inline constexpr int NOT_IMPLEMENTED = 501;
-inline constexpr int BAD_GATEWAY = 502;
-inline constexpr int SERVICE_UNAVAILABLE = 503;
-inline constexpr int GATEWAY_TIMEOUT = 504;
-inline constexpr int HTTP_VERSION_NOT_SUPPORTED = 505;
-inline constexpr int INSUFFICIENT_STORAGE = 507;
-}  // namespace status
+    // ---- 断开时执行所有回调 ----
+    //
+    // ⚠️ 回调抛异常会被**吞掉**（记到 stderr）——
+    //   因为调用方在 noexcept 上下文里
+    //   （uWS 的 onAborted 回调、析构路径），
+    //   让异常逃出去就是 std::terminate()。
+    //   一个坏回调不该连累其它回调，也不该拖垮整个服务。
+    void drain_callbacks() noexcept {
+        std::vector<std::function<void()>> cbs;
+        {
+            // CAS：只有赢家继续往下走。
+            std::lock_guard<std::mutex> lk(cb_mtx);
+            bool expected = false;
+            if (!aborted.compare_exchange_strong(expected, true,
+                                                  std::memory_order_acq_rel)) {
+                // 另一条路径已经触发过了 —— 什么都不做。
+                return;
+            }
+            // 把回调列表**搬**一份出来再遍历：
+            // 业务线程可能正在往 callbacks 里 push_back，
+            // 直接遍历会撞上 vector 扩容（迭代器失效）。
+            //
+            // ⚠️ 用 std::move 而不是拷贝 ——
+            //    回调类型是 MoveOnlyFn（不可拷贝）。
+            //    在锁内把整个 vector 搬走，读端就拿到了**独占**的一份快照，
+            //    不会和并发 push_back 打架；
+            //    搬空之后新注册的回调会走 on_abort() 的「已断开」分支，
+            //    当场执行，不会丢。
+            cbs = std::move(callbacks);
+            callbacks.clear();
+        }
+        // ⚠️ 在锁**外**执行 —— 用户回调可能很慢，
+        //    不能占着锁（否则并发注册的回调会被卡住）。
+        for (auto& cb : cbs) {
+            if (!cb) continue;
+            try {
+                cb();
+            } catch (...) {
+                std::fprintf(stderr,
+                             "[mws] on_abort 回调抛出异常（已忽略）\n");
+            }
+        }
+    }
+};
 
 // ===========================================================================
-// MIME
+// 状态码 / MIME
 // ===========================================================================
-namespace mime {
-inline constexpr std::string_view JSON = "application/json; charset=utf-8";
-inline constexpr std::string_view HTML = "text/html; charset=utf-8";
-inline constexpr std::string_view TEXT = "text/plain; charset=utf-8";
-inline constexpr std::string_view XML = "application/xml; charset=utf-8";
-inline constexpr std::string_view CSV = "text/csv; charset=utf-8";
-inline constexpr std::string_view OCTET = "application/octet-stream";
-inline constexpr std::string_view FORM = "application/x-www-form-urlencoded";
-inline constexpr std::string_view MULTIPART = "multipart/form-data";
-inline constexpr std::string_view JAVASCRIPT = "text/javascript; charset=utf-8";
-inline constexpr std::string_view EVENT_STREAM = "text/event-stream; charset=utf-8";
-}  // namespace mime
-
+//
+// ⚠️ 定义在 mws_str.hpp（不是 mws.hpp）——
+//    因为 mws_result.hpp（ApiError / Err 工厂）也要用它们，
+//    而 mws_result.hpp 是比 mws.hpp **更低层**的独立头
+//    （它只依赖 mws_json.hpp，不能拖进整个服务端）。
+//
+//    以前 status:: 在 mws.hpp 里，mws_result.hpp 只能用裸数字
+//    （make(404, ...)），于是同一个状态码在两处各写一遍 ——
+//    改一处忘了另一处就会漂移。
 
 // ===========================================================================
 // Env —— 环境变量辅助（替代配置文件的标准做法）
@@ -209,52 +256,52 @@ namespace detail {
 // 常见状态码依然零分配（SSO 小字符串优化）。
 inline std::string status_line(int code) {
     switch (code) {
-        case 200: return "200 OK";
-        case 201: return "201 Created";
-        case 202: return "202 Accepted";
-        case 203: return "203 Non-Authoritative Information";
-        case 204: return "204 No Content";
-        case 205: return "205 Reset Content";
-        case 206: return "206 Partial Content";
+        case status::OK: return "200 OK";
+        case status::CREATED: return "201 Created";
+        case status::ACCEPTED: return "202 Accepted";
+        case status::NON_AUTHORITATIVE_INFORMATION: return "203 Non-Authoritative Information";
+        case status::NO_CONTENT: return "204 No Content";
+        case status::RESET_CONTENT: return "205 Reset Content";
+        case status::PARTIAL_CONTENT: return "206 Partial Content";
         case 300: return "300 Multiple Choices";
-        case 301: return "301 Moved Permanently";
-        case 302: return "302 Found";
+        case status::MOVED_PERMANENTLY: return "301 Moved Permanently";
+        case status::FOUND: return "302 Found";
         case 303: return "303 See Other";
-        case 304: return "304 Not Modified";
+        case status::NOT_MODIFIED: return "304 Not Modified";
         case 305: return "305 Use Proxy";
-        case 307: return "307 Temporary Redirect";
-        case 308: return "308 Permanent Redirect";
-        case 400: return "400 Bad Request";
-        case 401: return "401 Unauthorized";
+        case status::TEMPORARY_REDIRECT: return "307 Temporary Redirect";
+        case status::PERMANENT_REDIRECT: return "308 Permanent Redirect";
+        case status::BAD_REQUEST: return "400 Bad Request";
+        case status::UNAUTHORIZED: return "401 Unauthorized";
         case 402: return "402 Payment Required";
-        case 403: return "403 Forbidden";
-        case 404: return "404 Not Found";
-        case 405: return "405 Method Not Allowed";
-        case 406: return "406 Not Acceptable";
+        case status::FORBIDDEN: return "403 Forbidden";
+        case status::NOT_FOUND: return "404 Not Found";
+        case status::METHOD_NOT_ALLOWED: return "405 Method Not Allowed";
+        case status::NOT_ACCEPTABLE: return "406 Not Acceptable";
         case 407: return "407 Proxy Authentication Required";
-        case 408: return "408 Request Timeout";
-        case 409: return "409 Conflict";
-        case 410: return "410 Gone";
+        case status::REQUEST_TIMEOUT: return "408 Request Timeout";
+        case status::CONFLICT: return "409 Conflict";
+        case status::GONE: return "410 Gone";
         case 411: return "411 Length Required";
         case 412: return "412 Precondition Failed";
-        case 413: return "413 Payload Too Large";
-        case 414: return "414 URI Too Long";
-        case 415: return "415 Unsupported Media Type";
-        case 416: return "416 Range Not Satisfiable";
-        case 417: return "417 Expectation Failed";
+        case status::PAYLOAD_TOO_LARGE: return "413 Payload Too Large";
+        case status::URI_TOO_LONG: return "414 URI Too Long";
+        case status::UNSUPPORTED_MEDIA_TYPE: return "415 Unsupported Media Type";
+        case status::RANGE_NOT_SATISFIABLE: return "416 Range Not Satisfiable";
+        case status::EXPECTATION_FAILED: return "417 Expectation Failed";
         case 421: return "421 Misdirected Request";
-        case 422: return "422 Unprocessable Entity";
+        case status::UNPROCESSABLE_ENTITY: return "422 Unprocessable Entity";
         case 423: return "423 Locked";
         case 424: return "424 Failed Dependency";
         case 426: return "426 Upgrade Required";
         case 428: return "428 Precondition Required";
-        case 429: return "429 Too Many Requests";
+        case status::TOO_MANY_REQUESTS: return "429 Too Many Requests";
         case 431: return "431 Request Header Fields Too Large";
         case 451: return "451 Unavailable For Legal Reasons";
-        case 500: return "500 Internal Server Error";
-        case 501: return "501 Not Implemented";
+        case status::INTERNAL_SERVER_ERROR: return "500 Internal Server Error";
+        case status::NOT_IMPLEMENTED: return "501 Not Implemented";
         case 502: return "502 Bad Gateway";
-        case 503: return "503 Service Unavailable";
+        case status::SERVICE_UNAVAILABLE: return "503 Service Unavailable";
         case 504: return "504 Gateway Timeout";
         case 505: return "505 HTTP Version Not Supported";
         case 506: return "506 Variant Also Negotiates";
@@ -378,6 +425,23 @@ inline void write_error_envelope(ResPtr* res, int status, const ApiError& e,
         res->writeHeader(h.first, h.second);
     }
     res->end(build_error_envelope(e));
+}
+
+// 416 Range Not Satisfiable
+//
+// ⚠️ 单独抽出来的原因：这个错误有**两个**发送路径
+//    （content_provider 和 send_file），两处以前各写一遍，于是：
+//      * 一处用 status::RANGE_NOT_SATISFIABLE，另一处用裸数字 416
+//      * Content-Range 头可能只在一处加了
+//
+//    现在统一走这里 —— 状态码、错误码、响应头都只有一份定义。
+template <typename ResPtr>
+inline void write_range_not_satisfiable(ResPtr* res, uintmax_t total_size) {
+    write_error_envelope(
+        res, status::RANGE_NOT_SATISFIABLE,
+        ApiError(status::RANGE_NOT_SATISFIABLE, "RANGE_NOT_SATISFIABLE",
+                 "requested range not satisfiable"),
+        {{"Content-Range", "bytes */" + std::to_string(total_size)}});
 }
 
 }  // namespace detail
@@ -2068,55 +2132,12 @@ class Res {
             auto state = std::make_shared<AbortState>();
             abort_state_ = state;
             r_->onAborted([state]() {
-                // ⚠️ **触发「客户端断开」的路径有两条**：
+                // 断开协议（CAS + 搬空 + 执行）见 AbortState::drain_callbacks()。
                 //
-                //   1. uWS 的 onAborted（服务器自己关了 socket）
-                //   2. Server 的 SSE 存活探测（发现客户端走了）
-                //
-                //   两条路径可能**同时**发生 ——
-                //   比如探测刚发现 socket 死了，紧接着 uWS 也回调了 onAborted。
-                //   如果两条路径都执行一遍回调，用户回调会跑两次
-                //   （比如 SseHub 的 close() 被调两次）。
-                //
-                // ⚠️ **CAS 必须在锁内** ——
-                //
-                //   如果在锁外 CAS：
-                //     线程 A: CAS 成功 -> 还没拿锁
-                //     线程 B: on_abort() 拿锁 -> 看到 aborted==true -> **当场执行回调**
-                //     线程 A: 拿锁 -> 搬空列表 -> 列表里也可能有同一个回调
-                //   -> 回调被执行**两次**。
-                //
-                //   在锁内 CAS（和搬空列表是一个原子步骤）：
-                //     * on_abort() 先跑 -> 读到 false -> push -> 被下面的搬空带走 ✓
-                //     * onAborted 先跑 -> CAS + 搬空 ->
-                //       on_abort() 读到 true -> 当场执行 ✓
-                //   两种顺序都不丢回调，也不重复执行。
-                std::vector<std::function<void()>> cbs;
-                {
-                    std::lock_guard<std::mutex> lk(state->cb_mtx);
-                    // CAS：只有赢家继续往下走。
-                    bool expected = false;
-                    if (!state->aborted.compare_exchange_strong(
-                            expected, true, std::memory_order_acq_rel)) {
-                        // 另一条路径已经触发过了 —— 什么都不做。
-                        return;
-                    }
-                    // 把回调列表**搬**一份出来再遍历：
-                    // 业务线程可能正在往 callbacks 里 push_back，
-                    // 直接遍历会撞上 vector 扩容（迭代器失效）。
-                    //
-                    // ⚠️ 用 std::move 而不是拷贝 ——
-                    //    回调类型是 MoveOnlyFn（不可拷贝）。
-                    //    在锁内把整个 vector 搬走，读端就拿到了**独占**的一份快照，
-                    //    不会和并发 push_back 打架；
-                    //    搬空之后新注册的回调会走 on_abort() 的「已断开」分支，
-                    //    当场执行，不会丢。
-                    cbs = std::move(state->callbacks);
-                    state->callbacks.clear();
-                }
-                for (auto& cb : cbs) {
-                    if (cb) cb();
-                }
+                // ⚠️ 两条触发路径（uWS 的 onAborted / Server 的 SSE 存活探测）
+                //    共用这一份实现 —— 保证「回调只执行一次、不丢失」，
+                //    而且异常不会逃进 uWS 的 noexcept 上下文。
+                state->drain_callbacks();
             });
         }
     }
@@ -3448,39 +3469,15 @@ class Res {
             //    abort_state_ 活得比 Res 久（shared_ptr）。
             session->setup_probe_entry([state = abort_state_]() {
                 if (!state) return;
-                // ⚠️ **CAS 必须在锁内** —— 和 Res 构造函数里的
-                //    onAborted 回调用**完全相同**的协议。
+                // ⚠️ 和 uWS 的 onAborted 回调走**完全相同**的协议 ——
+                //    见 AbortState::drain_callbacks()。
                 //
                 //   两条路径（uWS 的 onAborted / 我们的存活探测）
                 //   可能同时触发「断开」——
                 //   必须保证：
                 //     * 回调**只执行一次**（不能两条路径各跑一遍）
                 //     * 回调**不丢**（注册和触发之间不能有空隙）
-                //
-                //   在锁内 CAS + 搬空列表 = 一个原子步骤：
-                //     * on_abort() 先跑 -> 读到 false -> push -> 被搬空带走 ✓
-                //     * 触发方先跑 -> CAS + 搬空 ->
-                //       on_abort() 读到 true -> 当场执行 ✓
-                std::vector<std::function<void()>> cbs;
-                {
-                    std::lock_guard<std::mutex> lk(state->cb_mtx);
-                    bool expected = false;
-                    if (!state->aborted.compare_exchange_strong(
-                            expected, true, std::memory_order_acq_rel)) {
-                        // 另一条路径已经触发过了 —— 什么都不做。
-                        return;
-                    }
-                    cbs = std::move(state->callbacks);
-                    state->callbacks.clear();
-                }
-                for (auto& cb : cbs) {
-                    if (!cb) continue;
-                    try {
-                        cb();
-                    } catch (...) {
-                        std::fprintf(stderr, "[mws] on_abort 回调抛出异常（已忽略）\n");
-                    }
-                }
+                state->drain_callbacks();
             });
             sse_probe_hook_(session.get());
         }
@@ -3539,12 +3536,7 @@ class Res {
                 //
                 // ⚠️ 统一 envelope 格式（和所有其他错误一样）。
                 //    以前这里是空 body。
-                detail::write_error_envelope(
-                    raw, 416,
-                    Err::make(416, "RANGE_NOT_SATISFIABLE",
-                              "requested range not satisfiable"),
-                    {{"Content-Range",
-                      "bytes */" + std::to_string(total_size)}});
+                detail::write_range_not_satisfiable(raw, total_size);
                 return true;
             }
             offset = br.offset;
@@ -3670,12 +3662,7 @@ class Res {
                     return false;
                 }
                 uWS::HttpResponse<false>* raw = r_;
-                detail::write_error_envelope(
-                    raw, 416,
-                    Err::make(416, "RANGE_NOT_SATISFIABLE",
-                              "requested range not satisfiable"),
-                    {{"Content-Range",
-                      "bytes */" + std::to_string(total_size)}});
+                detail::write_range_not_satisfiable(raw, total_size);
                 return true;
             }
             partial = true;
@@ -4169,22 +4156,11 @@ private:
     // 是否已经 detach 给后台线程（析构时不再自动结束响应）
     std::atomic<bool> detached_{false};
     // 客户端断开状态（与 uWS 的 onAborted 回调共享生命周期）
-    struct AbortState {
-        // 必须是原子量：写发生在 uWS 事件循环线程（onAborted 回调里），
-        // 读发生在业务线程池线程（Res::async() 里的 res.aborted()）。
-        // 普通 bool 跨线程读写是数据竞争（UB）——
-        // 实际后果是 worker 可能读到过期的 false，
-        // 继续往已断开的 socket 写，uWS 会直接 std::terminate()。
-        //
-        // 同一文件里的 SseSession::alive_ 就是用 std::atomic<bool> 实现的，
-        // 这里保持一致。
-        std::atomic<bool> aborted{false};
-        // 回调列表：onAborted 会遍历它，而业务线程可能同时往里 push_back
-        //（比如 Res::sse() 在注册了 onAborted 之后才追加回调）。
-        // 没有锁的话，push_back 可能触发 vector 扩容导致遍历中的迭代器失效。
-        std::mutex cb_mtx;
-        std::vector<std::function<void()>> callbacks;
-    };
+    //
+    // ⚠️ AbortState 现在是**命名空间级**的结构（不在 Res 里面）——
+    //    因为 Req 的 onAborted 回调和 Res 的 SSE 存活探测回调
+    //    都要用它的 drain_callbacks()（同一套协议）。
+    using AbortState = mws::AbortState;
     std::shared_ptr<AbortState> abort_state_;
     // 默认线程池（Server 在 dispatch 时注入），async() 用它
     ThreadPool* default_pool_ = nullptr;
@@ -7134,6 +7110,50 @@ private:
     };
 
     // ---- 分派 ----
+
+    // 把运行时钩子注入 Res
+    //
+    // ⚠️ 普通分发路径和流式分发路径**共用**这一份实现 ——
+    //    以前两边各写一遍，于是：
+    //      * 改一个漏了另一个 -> 两条路径行为不一致
+    //        （比如流式路径忘了注入 keep-alive 超时，
+    //          就留下了 Slowloris 攻击面 —— 而且很难发现）
+    //
+    //    注入的内容：
+    //      * 线程池 —— res.async() 会用它
+    //      * 延迟执行钩子 —— SSE 广播线程把 socket 写挪回事件循环线程
+    //      * 关键任务钩子 —— SSE 的 done() 走这条路（不可丢弃）
+    //      * SSE 存活探测 —— uWS 不通知客户端断开，要自己探测
+    //      * keep-alive 空闲超时 —— 防 Slowloris
+    void inject_res_hooks(Res& res) {
+        // 把线程池注入 Res，res.async() 会用它
+        res.set_pool(&pool_);
+        // 把「事件循环延迟执行」钩子注入 Res。
+        //
+        // SSE 广播线程会用它把 socket 写挪回事件循环线程 ——
+        // 避免慢客户端把广播线程（和整个服务）卡死。
+        res.set_defer_hook([this](std::function<void()> fn) {
+            defer(std::move(fn));
+        });
+        // 把「关键任务」的延迟执行钩子注入 Res。
+        //
+        // SSE 的 done()（结束响应）走这条路 ——
+        // 关键任务不可丢弃（丢了会导致连接泄漏）。
+        res.set_defer_critical_hook([this](std::function<void()> fn) {
+            defer_critical(std::move(fn));
+        });
+        // 把「SSE 存活探测」钩子注入 Res。
+        //
+        // uWS 不会通知「客户端断开」，所以 SSE 要自己定期探测
+        // （写心跳 + 看写是否失败）。详见 set_sse_probe_hook() 的说明。
+        res.set_sse_probe_hook([this](SseSession* s) {
+            register_sse_probe(s);
+        });
+        // 把 keep-alive 空闲超时注入 Res —— 响应发完后重新装上，
+        // 否则 uWS 会把 socket 的超时设成 0（永不超时），留下 Slowloris 攻击面。
+        res.set_keep_alive_timeout(keep_alive_timeout_);
+    }
+
     void dispatch(RouteEntry* entry, bool want_body,
                   uWS::HttpResponse<false>* res, uWS::HttpRequest* req) {
         // ---- 连接拦截器（IP 黑名单 / 白名单）----
@@ -7195,32 +7215,9 @@ private:
             return;
         }
 
-        // 把线程池注入 Res，res.async() 会用它
-        ctx->res.set_pool(&pool_);
-        // 把「事件循环延迟执行」钩子注入 Res。
-        //
-        // SSE 广播线程会用它把 socket 写挪回事件循环线程 ——
-        // 避免慢客户端把广播线程（和整个服务）卡死。
-        ctx->res.set_defer_hook([this](std::function<void()> fn) {
-            defer(std::move(fn));
-        });
-        // 把「关键任务」的延迟执行钩子注入 Res。
-        //
-        // SSE 的 done()（结束响应）走这条路 ——
-        // 关键任务不可丢弃（丢了会导致连接泄漏）。
-        ctx->res.set_defer_critical_hook([this](std::function<void()> fn) {
-            defer_critical(std::move(fn));
-        });
-        // 把「SSE 存活探测」钩子注入 Res。
-        //
-        // uWS 不会通知「客户端断开」，所以 SSE 要自己定期探测
-        // （写心跳 + 看写是否失败）。详见 set_sse_probe_hook() 的说明。
-        ctx->res.set_sse_probe_hook([this](SseSession* s) {
-            register_sse_probe(s);
-        });
-        // 把 keep-alive 空闲超时注入 Res —— 响应发完后重新装上，
-        // 否则 uWS 会把 socket 的超时设成 0（永不超时），留下 Slowloris 攻击面。
-        ctx->res.set_keep_alive_timeout(keep_alive_timeout_);
+        // 注入 Res 的运行时钩子（线程池 / 延迟执行 / SSE 探测 / keep-alive）
+        inject_res_hooks(ctx->res);
+
         inject_request_headers(ctx->res, req);
 
         try {
@@ -7386,21 +7383,9 @@ private:
             return;
         }
 
-        ctx->res.set_pool(&pool_);
-        // 「事件循环延迟执行」钩子（和普通分发路径保持一致）
-        ctx->res.set_defer_hook([this](std::function<void()> fn) {
-            defer(std::move(fn));
-        });
-        // 「关键任务」的延迟执行钩子（和普通分发路径保持一致）
-        ctx->res.set_defer_critical_hook([this](std::function<void()> fn) {
-            defer_critical(std::move(fn));
-        });
-        // 「SSE 存活探测」钩子（和普通分发路径保持一致）
-        ctx->res.set_sse_probe_hook([this](SseSession* s) {
-            register_sse_probe(s);
-        });
-        // keep-alive 空闲超时（和普通分发路径保持一致）
-        ctx->res.set_keep_alive_timeout(keep_alive_timeout_);
+        // 注入 Res 的运行时钩子（和普通分发路径共用同一份实现）
+        inject_res_hooks(ctx->res);
+
         inject_request_headers(ctx->res, req);
 
         // ---- 挂 onAborted（必须在 handler 返回前挂，否则 uWS 会 terminate）----

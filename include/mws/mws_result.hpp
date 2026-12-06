@@ -72,6 +72,8 @@
 #include <vector>
 
 #include "mws_json.hpp"
+// status:: 常量（400 / 404 / ...）定义在 mws_str.hpp
+#include "mws_str.hpp"
 
 namespace mws {
 
@@ -241,28 +243,33 @@ namespace Err {
 namespace detail {
 
 // 从状态码派生默认错误码
+//
+// ⚠️ 用 status:: 常量做 case 标签（不是裸数字）——
+//    这样「状态码改了」和「错误码字符串改了」能一起看到，
+//    不会出现 400 和 BAD_REQUEST 对不上的情况。
 inline std::string default_code(int status) {
     switch (status) {
-        case 400: return "BAD_REQUEST";
-        case 401: return "UNAUTHORIZED";
-        case 403: return "FORBIDDEN";
-        case 404: return "NOT_FOUND";
-        case 405: return "METHOD_NOT_ALLOWED";
-        case 406: return "NOT_ACCEPTABLE";
-        case 408: return "REQUEST_TIMEOUT";
-        case 409: return "CONFLICT";
-        case 410: return "GONE";
-        case 413: return "PAYLOAD_TOO_LARGE";
-        case 414: return "URI_TOO_LONG";
-        case 415: return "UNSUPPORTED_MEDIA_TYPE";
-        case 416: return "RANGE_NOT_SATISFIABLE";
-        case 417: return "EXPECTATION_FAILED";
-        case 422: return "UNPROCESSABLE_ENTITY";
-        case 429: return "TOO_MANY_REQUESTS";
-        case 431: return "REQUEST_HEADER_FIELDS_TOO_LARGE";
-        case 500: return "INTERNAL_ERROR";
-        case 501: return "NOT_IMPLEMENTED";
-        case 503: return "SERVICE_UNAVAILABLE";
+        case status::BAD_REQUEST: return "BAD_REQUEST";
+        case status::UNAUTHORIZED: return "UNAUTHORIZED";
+        case status::FORBIDDEN: return "FORBIDDEN";
+        case status::NOT_FOUND: return "NOT_FOUND";
+        case status::METHOD_NOT_ALLOWED: return "METHOD_NOT_ALLOWED";
+        case status::NOT_ACCEPTABLE: return "NOT_ACCEPTABLE";
+        case status::REQUEST_TIMEOUT: return "REQUEST_TIMEOUT";
+        case status::CONFLICT: return "CONFLICT";
+        case status::GONE: return "GONE";
+        case status::PAYLOAD_TOO_LARGE: return "PAYLOAD_TOO_LARGE";
+        case status::URI_TOO_LONG: return "URI_TOO_LONG";
+        case status::UNSUPPORTED_MEDIA_TYPE: return "UNSUPPORTED_MEDIA_TYPE";
+        case status::RANGE_NOT_SATISFIABLE: return "RANGE_NOT_SATISFIABLE";
+        case status::EXPECTATION_FAILED: return "EXPECTATION_FAILED";
+        case status::UNPROCESSABLE_ENTITY: return "UNPROCESSABLE_ENTITY";
+        case status::TOO_MANY_REQUESTS: return "TOO_MANY_REQUESTS";
+        case status::REQUEST_HEADER_FIELDS_TOO_LARGE:
+            return "REQUEST_HEADER_FIELDS_TOO_LARGE";
+        case status::INTERNAL_SERVER_ERROR: return "INTERNAL_ERROR";
+        case status::NOT_IMPLEMENTED: return "NOT_IMPLEMENTED";
+        case status::SERVICE_UNAVAILABLE: return "SERVICE_UNAVAILABLE";
         default:  return "ERROR";
     }
 }
@@ -282,109 +289,109 @@ inline ApiError make(int status, std::string message) {
 // ---- 常用状态码 ----
 
 inline ApiError bad_request(std::string code, std::string message) {
-    return make(400, std::move(code), std::move(message));
+    return make(status::BAD_REQUEST, std::move(code), std::move(message));
 }
 inline ApiError bad_request(std::string message) {
-    return make(400, std::move(message));
+    return make(status::BAD_REQUEST, std::move(message));
 }
 
 inline ApiError unauthorized(std::string code, std::string message) {
-    return make(401, std::move(code), std::move(message));
+    return make(status::UNAUTHORIZED, std::move(code), std::move(message));
 }
 inline ApiError unauthorized(std::string message) {
-    return make(401, std::move(message));
+    return make(status::UNAUTHORIZED, std::move(message));
 }
 
 inline ApiError forbidden(std::string code, std::string message) {
-    return make(403, std::move(code), std::move(message));
+    return make(status::FORBIDDEN, std::move(code), std::move(message));
 }
 inline ApiError forbidden(std::string message) {
-    return make(403, std::move(message));
+    return make(status::FORBIDDEN, std::move(message));
 }
 
 inline ApiError not_found(std::string code, std::string message) {
-    return make(404, std::move(code), std::move(message));
+    return make(status::NOT_FOUND, std::move(code), std::move(message));
 }
 inline ApiError not_found(std::string message) {
-    return make(404, std::move(message));
+    return make(status::NOT_FOUND, std::move(message));
 }
 
 inline ApiError method_not_allowed(std::string code, std::string message) {
-    return make(405, std::move(code), std::move(message));
+    return make(status::METHOD_NOT_ALLOWED, std::move(code), std::move(message));
 }
 inline ApiError method_not_allowed(std::string message) {
-    return make(405, std::move(message));
+    return make(status::METHOD_NOT_ALLOWED, std::move(message));
 }
 
 inline ApiError not_acceptable(std::string code, std::string message) {
-    return make(406, std::move(code), std::move(message));
+    return make(status::NOT_ACCEPTABLE, std::move(code), std::move(message));
 }
 inline ApiError not_acceptable(std::string message) {
-    return make(406, std::move(message));
+    return make(status::NOT_ACCEPTABLE, std::move(message));
 }
 
 inline ApiError request_timeout(std::string code, std::string message) {
-    return make(408, std::move(code), std::move(message));
+    return make(status::REQUEST_TIMEOUT, std::move(code), std::move(message));
 }
 inline ApiError request_timeout(std::string message) {
-    return make(408, std::move(message));
+    return make(status::REQUEST_TIMEOUT, std::move(message));
 }
 
 inline ApiError conflict(std::string code, std::string message) {
-    return make(409, std::move(code), std::move(message));
+    return make(status::CONFLICT, std::move(code), std::move(message));
 }
 inline ApiError conflict(std::string message) {
-    return make(409, std::move(message));
+    return make(status::CONFLICT, std::move(message));
 }
 
 inline ApiError gone(std::string code, std::string message) {
-    return make(410, std::move(code), std::move(message));
+    return make(status::GONE, std::move(code), std::move(message));
 }
 inline ApiError gone(std::string message) {
-    return make(410, std::move(message));
+    return make(status::GONE, std::move(message));
 }
 
 inline ApiError payload_too_large(std::string code, std::string message) {
-    return make(413, std::move(code), std::move(message));
+    return make(status::PAYLOAD_TOO_LARGE, std::move(code), std::move(message));
 }
 inline ApiError payload_too_large(std::string message) {
-    return make(413, std::move(message));
+    return make(status::PAYLOAD_TOO_LARGE, std::move(message));
 }
 
 inline ApiError uri_too_long(std::string code, std::string message) {
-    return make(414, std::move(code), std::move(message));
+    return make(status::URI_TOO_LONG, std::move(code), std::move(message));
 }
 inline ApiError uri_too_long(std::string message) {
-    return make(414, std::move(message));
+    return make(status::URI_TOO_LONG, std::move(message));
 }
 
 inline ApiError unsupported_media_type(std::string code, std::string message) {
-    return make(415, std::move(code), std::move(message));
+    return make(status::UNSUPPORTED_MEDIA_TYPE, std::move(code), std::move(message));
 }
 inline ApiError unsupported_media_type(std::string message) {
-    return make(415, std::move(message));
+    return make(status::UNSUPPORTED_MEDIA_TYPE, std::move(message));
 }
 
 inline ApiError range_not_satisfiable(std::string code, std::string message) {
-    return make(416, std::move(code), std::move(message));
+    return make(status::RANGE_NOT_SATISFIABLE, std::move(code), std::move(message));
 }
 inline ApiError range_not_satisfiable(std::string message) {
-    return make(416, std::move(message));
+    return make(status::RANGE_NOT_SATISFIABLE, std::move(message));
 }
 
 inline ApiError expectation_failed(std::string code, std::string message) {
-    return make(417, std::move(code), std::move(message));
+    return make(status::EXPECTATION_FAILED, std::move(code), std::move(message));
 }
 inline ApiError expectation_failed(std::string message) {
-    return make(417, std::move(message));
+    return make(status::EXPECTATION_FAILED, std::move(message));
 }
 
 // ⚠️ 名字和 Res::unprocessable_entity 对齐（HTTP 规范里的正式叫法）。
 inline ApiError unprocessable_entity(std::string code, std::string message) {
-    return make(422, std::move(code), std::move(message));
+    return make(status::UNPROCESSABLE_ENTITY, std::move(code), std::move(message));
 }
 inline ApiError unprocessable_entity(std::string message) {
-    return make(422, std::move(message));
+    return make(status::UNPROCESSABLE_ENTITY, std::move(message));
 }
 
 // 校验失败（422 + VALIDATION_FAILED）
@@ -392,43 +399,43 @@ inline ApiError unprocessable_entity(std::string message) {
 // ⚠️ 专用工厂 —— 校验错误的语义很常见（字段级 details），
 //    用统一的错误码方便客户端识别。
 inline ApiError validation_failed(std::string message = "参数校验失败") {
-    return make(422, "VALIDATION_FAILED", std::move(message));
+    return make(status::UNPROCESSABLE_ENTITY, "VALIDATION_FAILED", std::move(message));
 }
 
 inline ApiError too_many_requests(std::string code, std::string message) {
-    return make(429, std::move(code), std::move(message));
+    return make(status::TOO_MANY_REQUESTS, std::move(code), std::move(message));
 }
 inline ApiError too_many_requests(std::string message) {
-    return make(429, std::move(message));
+    return make(status::TOO_MANY_REQUESTS, std::move(message));
 }
 
 inline ApiError header_fields_too_large(std::string code, std::string message) {
-    return make(431, std::move(code), std::move(message));
+    return make(status::REQUEST_HEADER_FIELDS_TOO_LARGE, std::move(code), std::move(message));
 }
 inline ApiError header_fields_too_large(std::string message) {
-    return make(431, std::move(message));
+    return make(status::REQUEST_HEADER_FIELDS_TOO_LARGE, std::move(message));
 }
 
 // ⚠️ 名字和 Res::internal_error 对齐。
 inline ApiError internal_error(std::string code, std::string message) {
-    return make(500, std::move(code), std::move(message));
+    return make(status::INTERNAL_SERVER_ERROR, std::move(code), std::move(message));
 }
 inline ApiError internal_error(std::string message) {
-    return make(500, std::move(message));
+    return make(status::INTERNAL_SERVER_ERROR, std::move(message));
 }
 
 inline ApiError not_implemented(std::string code, std::string message) {
-    return make(501, std::move(code), std::move(message));
+    return make(status::NOT_IMPLEMENTED, std::move(code), std::move(message));
 }
 inline ApiError not_implemented(std::string message) {
-    return make(501, std::move(message));
+    return make(status::NOT_IMPLEMENTED, std::move(message));
 }
 
 inline ApiError service_unavailable(std::string code, std::string message) {
-    return make(503, std::move(code), std::move(message));
+    return make(status::SERVICE_UNAVAILABLE, std::move(code), std::move(message));
 }
 inline ApiError service_unavailable(std::string message) {
-    return make(503, std::move(message));
+    return make(status::SERVICE_UNAVAILABLE, std::move(message));
 }
 
 }  // namespace Err

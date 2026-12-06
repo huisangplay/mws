@@ -649,7 +649,7 @@ private:
 //   int page = v.get_int("query.page");
 //
 // ===========================================================================
-class Validator {
+class Validator : public mws::detail::ErrorList<ValidationError> {
 public:
     Validator() = default;
 
@@ -770,14 +770,19 @@ public:
     //      res.fail(v.to_api_error());     // <- 推荐
     //    或者如果你就是想自己拼：
     //      res.json_raw(v.error_json());   // <- 裸数组，不走 envelope
+    //
+    // ⚠️ 实现来自 detail::ErrorList<ValidationError> ——
+    //    和 config::Config / config::Result 共用同一份代码。
+    //    （ValidationError 的位置字段叫 field，ConfigError 叫 key ——
+    //     这个差异由 ErrorTraits 处理。）
+    //
+    // ⚠️ 这里**必须覆盖**基类版本 ——
+    //    因为 Validator 是懒执行的：读之前要先确保「跑过」。
+    //    （漏了 ensure_run() 的话，未运行就读会拿到空错误列表 ——
+    //      那样「校验静默失效」，是最危险的 bug 类型。）
     [[nodiscard]] std::string error_json() const {
-        std::string out = "[";
-        for (size_t i = 0; i < errors_.size(); ++i) {
-            if (i) out += ",";
-            out += errors_[i].to_json();
-        }
-        out += "]";
-        return out;
+        const_cast<Validator*>(this)->ensure_run();
+        return mws::detail::ErrorList<ValidationError>::error_json();
     }
 
     // 转成结构化错误（推荐）
@@ -812,15 +817,12 @@ public:
     }
 
     // 错误文本（人读）
+    //
+    // ⚠️ 实现来自 detail::ErrorList<ValidationError> ——
+    //    同样需要覆盖（懒执行：读之前先确保跑过）。
     [[nodiscard]] std::string error_text() const {
-        std::string out;
-        for (size_t i = 0; i < errors_.size(); ++i) {
-            if (i) out += "; ";
-            out += errors_[i].field;
-            out += ": ";
-            out += errors_[i].message;
-        }
-        return out;
+        const_cast<Validator*>(this)->ensure_run();
+        return mws::detail::ErrorList<ValidationError>::error_text();
     }
 
     // ---- 取值 ----
@@ -1051,7 +1053,7 @@ private:
     detail::JsonValue body_dom_;
 
     std::vector<std::pair<std::string, Entry>> entries_;
-    std::vector<ValidationError> errors_;
+    // ⚠️ errors_ 在基类 detail::ErrorList<ValidationError> 里
     std::unordered_map<std::string, std::string> values_;
     // 是否已经跑过校验（ok() 会据此决定要不要自动跑）
     bool ran_ = false;

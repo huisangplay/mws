@@ -821,7 +821,23 @@ public:
         }
         // 写：转成 Array& —— 兼容 `v.array.push_back(x)`、
         //      `v.array.clear()` 等
-        operator Array&() noexcept { return owner_->array_mut(); }
+        //
+        // ⚠️ **不切换类型** —— 只有 Null（空节点）才允许变成数组。
+        //
+        //    为什么：原来的实现是普通字段 `std::vector<JsonValue> array;`，
+        //    对一个 String 节点调 `v.array.clear()` 只是清空一个**空的**
+        //    vector，`type` 仍然是 String，`str` 仍然完好。
+        //
+        //    如果这里无条件切换类型，就会变成：
+        //        JsonValue v("hello");
+        //        v.array.clear();
+        //        // -> type 变成 Array，str 被销毁！
+        //
+        //    那是**静默丢数据** —— 比原来更危险。
+        //    所以：只有 Null 节点能被「初始化」成数组；
+        //    其它类型保持原样（对该类型的 vector 操作是 no-op，
+        //    因为 Array& 拿不到 —— 见 array_mut_for_proxy）。
+        operator Array&() noexcept { return owner_->array_mut_for_proxy(); }
         ArrayProxy& operator=(const Array& a) {
             owner_->set_array(a);
             return *this;
@@ -884,7 +900,9 @@ public:
             static const Object kEmpty;
             return kEmpty;
         }
-        operator Object&() noexcept { return owner_->object_mut(); }
+        // ⚠️ 同 ArrayProxy —— 不切换类型（Null 节点除外）。
+        //    否则 `v.object.clear()` 会静默销毁 String 节点的内容。
+        operator Object&() noexcept { return owner_->object_mut_for_proxy(); }
         ObjectProxy& operator=(const Object& o) {
             owner_->set_object(o);
             return *this;
@@ -1022,11 +1040,20 @@ public:
         invalidate_object_index();
     }
     // 可变的字符串引用（供代理转发 clear/reserve/append）
+    //
+    // ⚠️ 同 array_mut_for_proxy —— **不切换类型**（Null 节点除外）。
+    //    否则 `v.str.clear()` 会静默把 Number 节点变成 String。
     [[nodiscard]] std::string& str_ref() {
-        if (!std::holds_alternative<std::string>(storage_)) {
-            reset_to(Type::String);
+        if (std::holds_alternative<std::string>(storage_)) {
+            return std::get<std::string>(storage_);
         }
-        return std::get<std::string>(storage_);
+        if (type_of() == Type::Null) {
+            reset_to(Type::String);
+            return std::get<std::string>(storage_);
+        }
+        // 类型不对 -> 返回静态空串（操作是 no-op，不动原数据）
+        static thread_local std::string kEmpty;
+        return kEmpty;
     }
     void set_array(const Array& a) {
         storage_ = a;
@@ -1043,6 +1070,50 @@ public:
     [[nodiscard]] Object& object_mut() {
         if (!std::holds_alternative<Object>(storage_)) reset_to(Type::Object);
         return std::get<Object>(storage_);
+    }
+
+    // 代理的可变访问 —— **不切换类型**（除了 Null 节点）
+    //
+    // ⚠️ 为什么不能像 array_mut() 那样无条件切换？
+    //
+    //    原来的 JsonValue 是普通字段：
+    //        std::vector<JsonValue> array;
+    //    对一个 String 节点调 `v.array.clear()` 只是清空一个**空的**
+    //    vector —— `type` 仍然是 String，`str` 仍然完好。
+    //
+    //    如果代理无条件切换类型，同样的代码就会变成：
+    //        JsonValue v("hello");
+    //        v.array.clear();
+    //        // -> type 变成 Array，str 被销毁
+    //
+    //    那是**静默丢数据** —— 比原来更危险。
+    //
+    //    所以规则是：
+    //       * Null 节点 -> 可以「初始化」成数组/对象（惰性初始化语义）
+    //       * 已经是数组/对象 -> 正常返回
+    //       * 其它类型 -> 返回**静态空容器**（操作是 no-op，不动原数据）
+    [[nodiscard]] Array& array_mut_for_proxy() {
+        if (std::holds_alternative<Array>(storage_)) {
+            return std::get<Array>(storage_);
+        }
+        if (type_of() == Type::Null) {
+            reset_to(Type::Array);
+            return std::get<Array>(storage_);
+        }
+        // 类型不对 -> 返回静态空容器（不修改任何状态）
+        static thread_local Array kEmpty;
+        return kEmpty;
+    }
+    [[nodiscard]] Object& object_mut_for_proxy() {
+        if (std::holds_alternative<Object>(storage_)) {
+            return std::get<Object>(storage_);
+        }
+        if (type_of() == Type::Null) {
+            reset_to(Type::Object);
+            return std::get<Object>(storage_);
+        }
+        static thread_local Object kEmpty;
+        return kEmpty;
     }
 
     // ---- 对象成员查找索引（惰性）----

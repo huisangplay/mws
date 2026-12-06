@@ -39,8 +39,89 @@
 #include <utility>
 
 namespace mws {
-namespace detail {
 
+// ===========================================================================
+// 状态码
+// ===========================================================================
+//
+// ⚠️ 定义在 mws_str.hpp（不是 mws.hpp）——
+//    因为 mws_result.hpp（ApiError / Err 工厂）也要用它们，
+//    而 mws_result.hpp 是比 mws.hpp **更低层**的独立头
+//    （它只依赖 mws_json.hpp，不能拖进整个服务端）。
+//
+//    以前 status:: 在 mws.hpp 里，mws_result.hpp 只能用裸数字
+//    （make(404, ...)），于是同一个状态码在两处各写一遍 ——
+//    改一处忘了另一处就会漂移。
+namespace status {
+// 按数值升序排列，便于查阅。
+inline constexpr int OK = 200;
+inline constexpr int CREATED = 201;
+inline constexpr int ACCEPTED = 202;
+inline constexpr int NON_AUTHORITATIVE_INFORMATION = 203;
+inline constexpr int NO_CONTENT = 204;
+inline constexpr int RESET_CONTENT = 205;
+inline constexpr int PARTIAL_CONTENT = 206;
+inline constexpr int MULTI_STATUS = 207;
+inline constexpr int ALREADY_REPORTED = 208;
+inline constexpr int IM_USED = 226;
+
+inline constexpr int MOVED_PERMANENTLY = 301;
+inline constexpr int FOUND = 302;
+inline constexpr int NOT_MODIFIED = 304;
+inline constexpr int TEMPORARY_REDIRECT = 307;
+inline constexpr int PERMANENT_REDIRECT = 308;
+
+inline constexpr int BAD_REQUEST = 400;
+inline constexpr int UNAUTHORIZED = 401;
+inline constexpr int FORBIDDEN = 403;
+inline constexpr int NOT_FOUND = 404;
+inline constexpr int METHOD_NOT_ALLOWED = 405;
+inline constexpr int NOT_ACCEPTABLE = 406;
+inline constexpr int REQUEST_TIMEOUT = 408;
+inline constexpr int CONFLICT = 409;
+inline constexpr int GONE = 410;
+inline constexpr int PAYLOAD_TOO_LARGE = 413;
+inline constexpr int URI_TOO_LONG = 414;
+inline constexpr int UNSUPPORTED_MEDIA_TYPE = 415;
+inline constexpr int RANGE_NOT_SATISFIABLE = 416;
+inline constexpr int EXPECTATION_FAILED = 417;
+inline constexpr int UNPROCESSABLE_ENTITY = 422;
+inline constexpr int LOCKED = 423;
+inline constexpr int FAILED_DEPENDENCY = 424;
+inline constexpr int TOO_EARLY = 425;
+inline constexpr int UPGRADE_REQUIRED = 426;
+inline constexpr int PRECONDITION_REQUIRED = 428;
+inline constexpr int TOO_MANY_REQUESTS = 429;
+inline constexpr int REQUEST_HEADER_FIELDS_TOO_LARGE = 431;
+
+inline constexpr int INTERNAL_SERVER_ERROR = 500;
+inline constexpr int NOT_IMPLEMENTED = 501;
+inline constexpr int BAD_GATEWAY = 502;
+inline constexpr int SERVICE_UNAVAILABLE = 503;
+inline constexpr int GATEWAY_TIMEOUT = 504;
+inline constexpr int HTTP_VERSION_NOT_SUPPORTED = 505;
+inline constexpr int INSUFFICIENT_STORAGE = 507;
+}  // namespace status
+
+// ===========================================================================
+// MIME
+// ===========================================================================
+//
+// ⚠️ 同样定义在 mws_str.hpp —— 理由同上（低层头也要用）。
+namespace mime {
+inline constexpr std::string_view JSON = "application/json; charset=utf-8";
+inline constexpr std::string_view HTML = "text/html; charset=utf-8";
+inline constexpr std::string_view TEXT = "text/plain; charset=utf-8";
+inline constexpr std::string_view XML = "application/xml; charset=utf-8";
+inline constexpr std::string_view CSV = "text/csv; charset=utf-8";
+inline constexpr std::string_view OCTET = "application/octet-stream";
+inline constexpr std::string_view FORM = "application/x-www-form-urlencoded";
+inline constexpr std::string_view MULTIPART = "multipart/form-data";
+inline constexpr std::string_view JAVASCRIPT = "text/javascript; charset=utf-8";
+inline constexpr std::string_view EVENT_STREAM = "text/event-stream; charset=utf-8";
+}  // namespace mime
+
+namespace detail {
 
 // ===========================================================================
 // 安全的 double -> long long 转换
@@ -896,6 +977,144 @@ private:
     bool inlined_ = false;
 };
 
+// ===========================================================================
+// 错误列表的公共实现
+// ===========================================================================
+//
+// 为什么要有这个？
+//
+//   「收集一批错误，然后统一报告」是配置校验 / 参数校验的通用模式。
+//   本库里有三处实现了同一套逻辑：
+//
+//     * mws::config::Config       （配置项缺失 / 非法）
+//     * mws::config::Result       （配置校验结果）
+//     * mws::validate::Validator  （请求字段校验）
+//
+//   三处的 API 几乎一样：
+//       ok() / error_count() / errors() / error_json() / error_text()
+//
+//   以前是**各写一遍** —— 于是：
+//     * 改一处忘了改另一处 -> 行为不一致
+//     * 三个文件里有三份几乎相同的代码
+//
+// 现在统一到这个模板 —— 行为一致，改一处就够。
+//
+// ---- 使用方式 ----
+//
+//   class Config : public detail::ErrorList<ConfigError> { ... };
+//
+//   基类提供：
+//       ok() / error_count() / errors()
+//       error_json() / error_text()
+//       first_message() / first_key()
+//       clear_errors() / push_error()
+//
+// ---- 错误类型的要求 ----
+//
+//   E 需要有：
+//       std::string message;
+//       std::string to_json() const;
+//       以及「位置」字段 —— 默认 key，ValidationError 用 field
+//       （差异由 ErrorTraits 处理）。
+namespace detail {
+
+// 错误类型的 traits —— 处理 key / field 的命名差异
+template <typename E>
+struct ErrorTraits {
+    // 取「出错位置」的字段名（默认 key，ValidationError 用 field）
+    [[nodiscard]] static const std::string& key_of(const E& e) noexcept {
+        if constexpr (requires { e.key; }) {
+            return e.key;
+        } else {
+            return e.field;
+        }
+    }
+};
+
+// 错误列表的公共实现
+template <typename E>
+class ErrorList {
+public:
+    // ---- 状态 ----
+
+    // 没有错误
+    //
+    // ⚠️ 派生类可以**覆盖**这个方法 —— 比如 validate::Validator
+    //    需要在读之前先确保「跑过」（懒执行）。
+    [[nodiscard]] bool ok() const noexcept { return errors_.empty(); }
+    [[nodiscard]] size_t error_count() const noexcept { return errors_.size(); }
+    [[nodiscard]] const std::vector<E>& errors() const noexcept {
+        return errors_;
+    }
+
+    // 第一条错误的消息（没有则空串）
+    [[nodiscard]] std::string first_message() const {
+        if (errors_.empty()) return {};
+        return errors_.front().message;
+    }
+
+    // 第一条错误的位置（没有则空串）
+    [[nodiscard]] std::string first_key() const {
+        if (errors_.empty()) return {};
+        return ErrorTraits<E>::key_of(errors_.front());
+    }
+
+    // ---- 输出 ----
+
+    // 错误 JSON 数组
+    //
+    //   [{"key":"PORT","message":"..."}]
+    //
+    // ⚠️ 这是**裸 JSON 数组**，不是完整响应。
+    //    不要再用它去填 res.fail() —— 那样会双重编码。
+    //    正确用法：res.fail(v.to_api_error()) 或 res.json_raw(v.error_json())
+    [[nodiscard]] std::string error_json() const {
+        std::string out = "[";
+        for (size_t i = 0; i < errors_.size(); ++i) {
+            if (i) out += ",";
+            out += errors_[i].to_json();
+        }
+        out += "]";
+        return out;
+    }
+
+    // 错误文本（人读）
+    //
+    //   "PORT: 缺少必填配置项; HOST: 不是合法的 IP"
+    [[nodiscard]] std::string error_text() const {
+        std::string out;
+        for (size_t i = 0; i < errors_.size(); ++i) {
+            if (i) out += "; ";
+            out += ErrorTraits<E>::key_of(errors_[i]);
+            out += ": ";
+            out += errors_[i].message;
+        }
+        return out;
+    }
+
+    // ---- 修改 ----
+
+    void clear_errors() { errors_.clear(); }
+
+    void push_error(E e) { errors_.push_back(std::move(e)); }
+
+protected:
+    // 错误列表
+    //
+    // ⚠️ 声明成 **mutable** ——
+    //    因为「配置本身不可变，但读取失败要能记录错误」是通用模式
+    //    （config::Config 的 get_* 就是 const 的）。
+    //
+    //    这意味着在 const 对象上调 get_int 会改错误列表 ——
+    //    如果你在多线程里共享一个 const Config，这是**数据竞争**。
+    //    建议：主线程读完配置后拷一份，或者每个线程用自己的实例。
+    //
+    //    对不需要这种语义的类（Validator 等），mutable 也不影响正确性
+    //    —— 只是让错误列表可以在 const 方法里被追加。
+    mutable std::vector<E> errors_;
+};
+
+}  // namespace detail
 
 }  // namespace mws
 

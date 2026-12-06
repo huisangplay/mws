@@ -186,7 +186,7 @@ struct ConfigError {
 //    但如果你只想「试探性地读一下」，用 try_* 系列（不记录错误）。
 // ===========================================================================
 
-class Config {
+class Config : public mws::detail::ErrorList<ConfigError> {
 public:
     Config() = default;
 
@@ -484,43 +484,17 @@ public:
     }
 
     // ---- 错误 ----
-
-    [[nodiscard]] bool ok() const noexcept { return errors_.empty(); }
-    [[nodiscard]] size_t error_count() const noexcept { return errors_.size(); }
-    [[nodiscard]] const std::vector<ConfigError>& errors() const noexcept {
-        return errors_;
-    }
-
-    // 错误 JSON 数组
-    [[nodiscard]] std::string error_json() const {
-        std::string out = "[";
-        for (size_t i = 0; i < errors_.size(); ++i) {
-            if (i) out += ",";
-            out += errors_[i].to_json();
-        }
-        out += "]";
-        return out;
-    }
-
-    // 错误文本（人读）
-    [[nodiscard]] std::string error_text() const {
-        std::string out;
-        for (size_t i = 0; i < errors_.size(); ++i) {
-            if (i) out += "; ";
-            out += errors_[i].key;
-            out += ": ";
-            out += errors_[i].message;
-        }
-        return out;
-    }
+    //
+    // ⚠️ 错误列表的实现来自 detail::ErrorList<ConfigError> ——
+    //    和 config::Result / validate::Validator 共用同一份代码。
+    //    （以前三处各写一遍，改一处忘了改另一处就会行为不一致。）
+    //
+    // 基类提供：ok() / error_count() / errors() / error_json() / error_text()
 
     // 手工加一条错误
     void add_error(std::string_view key, std::string message) const {
         errors_.push_back(ConfigError{std::string(key), std::move(message)});
     }
-
-    // 清空已记录的错误
-    void clear_errors() const { errors_.clear(); }
 
     // ---- 访问底层 Source ----
 
@@ -572,12 +546,8 @@ private:
     Source src_;
     std::map<std::string, std::vector<std::string>, std::less<>> aliases_;
 
-    // ⚠️ 错误列表是 mutable 的：get_* 是 const 的（配置本身不可变），
-    //    但读取失败要能记录错误。
-    //    这意味着 const Config& 上调用 get_int 会改错误列表 ——
-    //    如果你在多线程里共享一个 const Config，这是**数据竞争**。
-    //    建议：主线程读完配置后拷一份，或者每个线程用自己的 Config。
-    mutable std::vector<ConfigError> errors_;
+    // ⚠️ 错误列表在基类 detail::ErrorList<ConfigError> 里
+    //    （声明成 mutable —— get_* 是 const 的但要能记录错误）。
 };
 
 // ===========================================================================
@@ -776,7 +746,7 @@ inline Rule req_bool() { return Rule(RuleKind::Bool); }
 // 校验通过后，get_* 拿到的就是**确定类型**的值。
 // ===========================================================================
 
-class Result {
+class Result : public mws::detail::ErrorList<ConfigError> {
 public:
     Result() = default;
 
@@ -851,39 +821,14 @@ public:
     }
 
     // ---- 错误 ----
-
-    [[nodiscard]] bool ok() const noexcept { return errors_.empty(); }
-    [[nodiscard]] size_t error_count() const noexcept { return errors_.size(); }
-    [[nodiscard]] const std::vector<ConfigError>& errors() const noexcept {
-        return errors_;
-    }
-
-    [[nodiscard]] std::string error_json() const {
-        std::string out = "[";
-        for (size_t i = 0; i < errors_.size(); ++i) {
-            if (i) out += ",";
-            out += errors_[i].to_json();
-        }
-        out += "]";
-        return out;
-    }
-
-    [[nodiscard]] std::string error_text() const {
-        std::string out;
-        for (size_t i = 0; i < errors_.size(); ++i) {
-            if (i) out += "; ";
-            out += errors_[i].key;
-            out += ": ";
-            out += errors_[i].message;
-        }
-        return out;
-    }
+    //
+    // ⚠️ 错误列表的实现来自 detail::ErrorList<ConfigError> ——
+    //    和 config::Config / validate::Validator 共用同一份代码。
 
 private:
     friend class Validator;
 
     std::map<std::string, Value, std::less<>> values_;
-    std::vector<ConfigError> errors_;
 };
 
 // ===========================================================================
