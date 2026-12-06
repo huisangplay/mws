@@ -438,7 +438,11 @@ public:
             ec.clear();
             if (!index_.empty() && std::filesystem::is_regular_file(index_file, ec) && !ec) {
                 if (!cache_control_.empty()) res.header("Cache-Control", cache_control_);
-                res.file(index_file);
+                // ⚠️ file() 返回 false 表示「没发出去」
+                //    （客户端已断开 / 响应已被发送过）。
+                //    这时不能再发错误响应（响应通道已经关了），
+                //    只能安静返回。
+                if (!res.file(index_file)) return;
                 return;
             }
             if (dir_listing_) {
@@ -464,7 +468,10 @@ public:
             res.header("Cache-Control", cache_control_);
         }
         // res.file() 内部处理 Range / ETag / 304 / 分块读取
-        res.file(full);
+        //
+        // ⚠️ 返回 false = 没发出去（客户端已断开 / 响应已被发送过）。
+        //    这种情况下不能再发错误响应 —— 响应通道已经关了。
+        if (!res.file(full)) return;
     }
 
 private:

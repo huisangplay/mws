@@ -368,10 +368,10 @@ int main() {
         Client cli(base);
         cli.timeout(std::chrono::milliseconds(3000));
         cli.cookie_jar(true);
-        cli.get("/set-cookie");
+        (void)cli.get("/set-cookie");
         CHECK(cli.jar_cookie("foo") == "1", "cookie: foo 已存入 jar");
 
-        cli.get("/del-cookie");
+        (void)cli.get("/del-cookie");
         CHECK(cli.jar_cookie("foo").empty(), "cookie: Max-Age=0 后 foo 被删除");
         CHECK(cli.jar_cookie("bar") == "2", "cookie: bar 未受影响");
     }

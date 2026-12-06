@@ -1671,7 +1671,10 @@ public:
     }
 
     // 成员版本（转发到 heartbeat_to_io）
-    bool heartbeat() { return heartbeat_to_io(io_); }
+    //
+    // ⚠️ 返回 false 表示「心跳没发出去」——
+    //    调用方如果关心连接是否还活着，应该检查这个返回值。
+    [[nodiscard]] bool heartbeat() { return heartbeat_to_io(io_); }
 
     // ---- 结束事件流 ----
     //

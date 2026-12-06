@@ -539,7 +539,7 @@ int main() {
         }
         res.type("application/octet-stream");
         res.header("Content-Disposition", "attachment; filename=\"file.bin\"");
-        res.file(p);
+        (void)res.file(p);
     });
 
     // ------------------------------------------------------------------

@@ -115,18 +115,20 @@ int main(int argc, char** argv) {
     //
     // 老代码在这里会段错误（锁已析构的 mutex）。
     {
-        std::atomic<bool> ready{false};
-        std::thread t([&] {
-            Client c(base);
-            c.timeout(std::chrono::milliseconds(5000));
-            c.stream_sse("/silence/room",
+            std::atomic<bool> ready{false};
+            std::thread t([&] {
+                Client c(base);
+                c.timeout(std::chrono::milliseconds(5000));
+                // 响应本身不是断言目标（断言的是「连接建立后能收到事件」），
+                // 所以显式丢弃。
+                (void)c.stream_sse("/silence/room",
                          [](std::string_view, std::string_view) { return true; },
                          {}, {},
                          [&](int status,
                              const std::map<std::string, std::string>&) {
                              ready = (status == 200);
                          });
-        });
+            });
 
         for (int i = 0; i < 150; ++i) {
             if (g_hub->total_subscribers() >= 1 && ready.load()) break;
@@ -167,7 +169,8 @@ int main(int argc, char** argv) {
             std::thread t([&] {
                 Client c(base);
                 c.timeout(std::chrono::milliseconds(800));
-                c.stream_sse("/events/gone" + std::to_string(round),
+                // 响应本身不是断言目标，显式丢弃。
+                (void)c.stream_sse("/events/gone" + std::to_string(round),
                              [](std::string_view, std::string_view) {
                                  return true;
                              },
@@ -212,7 +215,8 @@ int main(int argc, char** argv) {
             std::thread t([&] {
                 Client c(base);
                 c.timeout(std::chrono::milliseconds(300));
-                c.stream_sse("/events/leaky",
+                // 响应本身不是断言目标，显式丢弃。
+                (void)c.stream_sse("/events/leaky",
                              [](std::string_view, std::string_view) {
                                  return true;
                              },
@@ -248,7 +252,8 @@ int main(int argc, char** argv) {
             threads.emplace_back([&, i] {
                 Client c(base);
                 c.timeout(std::chrono::milliseconds(500 + i * 60));
-                c.stream_sse("/events/multi",
+                // 响应本身不是断言目标（断言的是并发连接数），显式丢弃。
+                (void)c.stream_sse("/events/multi",
                              [](std::string_view, std::string_view) {
                                  return true;
                              });

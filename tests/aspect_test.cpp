@@ -131,7 +131,8 @@ int main() {
     std::printf("== After 只读签名 ==\n");
     {
         int before = read_only_count.load();
-        cli.get("/hello");
+        // 响应本身不是断言目标（断言的是「切面跑了没有」），所以显式丢弃。
+        (void)cli.get("/hello");
         check(read_only_count.load() == before + 1,
               "readonly: after aspect with (const Req&) ran",
               std::to_string(read_only_count.load()));
@@ -168,7 +169,8 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
         Client c2("http://127.0.0.1:" + std::to_string(PORT + 1));
-        c2.get("/x");
+        // 响应本身不是断言目标（断言的是切面执行顺序），显式丢弃。
+        (void)c2.get("/x");
 
         std::lock_guard<std::mutex> lk(m);
         check(order_log.size() == 2, "priority: both ran");

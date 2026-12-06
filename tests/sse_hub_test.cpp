@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
 
         std::thread t1([&] {
             Client c(base);
-            c.stream_sse("/events/room1", [&](std::string_view ev,
+            (void)c.stream_sse("/events/room1", [&](std::string_view ev,
                                              std::string_view data) {
                 got1.push_back(std::string(data));
                 if (got1.size() >= 2) done1 = true;
@@ -178,7 +178,7 @@ int main(int argc, char** argv) {
         });
         std::thread t2([&] {
             Client c(base);
-            c.stream_sse("/events/room1", [&](std::string_view ev,
+            (void)c.stream_sse("/events/room1", [&](std::string_view ev,
                                              std::string_view data) {
                 got2.push_back(std::string(data));
                 if (got2.size() >= 2) done2 = true;
@@ -217,7 +217,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> got_a, got_b;
         std::thread ta([&] {
             Client c(base);
-            c.stream_sse("/user/alice", [&](std::string_view ev,
+            (void)c.stream_sse("/user/alice", [&](std::string_view ev,
                                            std::string_view data) {
                 got_a.push_back(std::string(data));
                 return true;
@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
         });
         std::thread tb([&] {
             Client c(base);
-            c.stream_sse("/user/bob", [&](std::string_view ev,
+            (void)c.stream_sse("/user/bob", [&](std::string_view ev,
                                          std::string_view data) {
                 got_b.push_back(std::string(data));
                 return true;
@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> got_x, got_y;
         std::thread tx([&] {
             Client c(base);
-            c.stream_sse("/events/topicA", [&](std::string_view e,
+            (void)c.stream_sse("/events/topicA", [&](std::string_view e,
                                                std::string_view d) {
                 got_x.push_back(std::string(d));
                 return true;
@@ -264,7 +264,7 @@ int main(int argc, char** argv) {
         });
         std::thread ty([&] {
             Client c(base);
-            c.stream_sse("/events/topicB", [&](std::string_view e,
+            (void)c.stream_sse("/events/topicB", [&](std::string_view e,
                                                std::string_view d) {
                 got_y.push_back(std::string(d));
                 return true;
@@ -276,7 +276,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
 
-        probe.get("/broadcast/topicA/onlyA");
+        (void)probe.get("/broadcast/topicA/onlyA");
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
         CHECK(!got_x.empty() && got_x[0] == "onlyA", "topicA 收到");
@@ -298,7 +298,7 @@ int main(int argc, char** argv) {
             // 否则主线程没法继续往下走。
             std::thread first([&] {
                 Client c(base);
-                c.stream_sse("/events/resume", [&](std::string_view ev,
+                (void)c.stream_sse("/events/resume", [&](std::string_view ev,
                                                   std::string_view data) {
                     return true;
                 });
@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
             }
 
             // 广播一条，让它拿到 id
-            probe.get("/broadcast/resume/first");
+            (void)probe.get("/broadcast/resume/first");
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
             // 结束第一次订阅（模拟客户端断开）
@@ -338,7 +338,7 @@ int main(int argc, char** argv) {
             std::vector<std::string> got;
             std::thread tr([&] {
                 Client c(base);
-                c.stream_sse("/events/resume",
+                (void)c.stream_sse("/events/resume",
                              [&](std::string_view ev, std::string_view data) {
                                  got.push_back(std::string(data));
                                  return true;
@@ -371,7 +371,7 @@ int main(int argc, char** argv) {
             // stream_sse 阻塞 -> 放独立线程
             std::thread th([&] {
                 Client c(base);
-                c.stream_sse("/events/gone", [&](std::string_view e,
+                (void)c.stream_sse("/events/gone", [&](std::string_view e,
                                                 std::string_view d) {
                     return true;
                 });
@@ -460,7 +460,7 @@ int main(int argc, char** argv) {
 
             std::thread t([&] {
                 Client c(base);
-                c.stream_sse("/events/room-evt", [&](std::string_view ev_name,
+                (void)c.stream_sse("/events/room-evt", [&](std::string_view ev_name,
                                                      std::string_view data) {
                     got.push_back(std::string(ev_name) + "|" + std::string(data));
                     done = true;
@@ -501,7 +501,7 @@ int main(int argc, char** argv) {
 
             std::thread t([&] {
                 Client c(base);
-                c.stream_sse("/user/u-42", [&](std::string_view ev_name,
+                (void)c.stream_sse("/user/u-42", [&](std::string_view ev_name,
                                                 std::string_view data) {
                     got.push_back(std::string(ev_name) + "|" + std::string(data));
                     done = true;
@@ -726,7 +726,7 @@ int main(int argc, char** argv) {
             std::thread ts([&] {
                 Client c(base2);
                 c.timeout(std::chrono::milliseconds(5000));
-                c.stream_sse("/events/mwroom",
+                (void)c.stream_sse("/events/mwroom",
                              [&](std::string_view e, std::string_view d) {
                                  got.push_back(std::string(d));
                                  return true;
@@ -773,7 +773,7 @@ int main(int argc, char** argv) {
                 std::thread tc([&] {
                     Client c(base2);
                     c.timeout(std::chrono::milliseconds(3000));
-                    c.stream_sse("/events-custom-ct/ctroom",
+                    (void)c.stream_sse("/events-custom-ct/ctroom",
                                  [](std::string_view, std::string_view) {
                                      return true;
                                  },

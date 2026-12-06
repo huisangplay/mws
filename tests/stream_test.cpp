@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // stream_test.cpp —— 流式响应测试
 //
 //   * SSE（Server-Sent Events）
@@ -59,7 +59,7 @@ int main() {
 
     // ---- 文件流式发送 ----
     srv.get("/file", [](const Req& req, Res& res) {
-        res.file(std::filesystem::path("tmp_webroot/data.bin"));
+        (void)res.file(std::filesystem::path("tmp_webroot/data.bin"));
     });
 
     // ---- 静态文件挂载（带目录列表）----

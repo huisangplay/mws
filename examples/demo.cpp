@@ -299,7 +299,7 @@ static int run_selftest() {
         std::thread th([&] {
             Client c(kBase);
             c.timeout(std::chrono::milliseconds(5000));
-            c.stream_sse("/sse/room1", [&](std::string_view ev,
+            (void)c.stream_sse("/sse/room1", [&](std::string_view ev,
                                            std::string_view data) {
                 {
                     std::lock_guard<std::mutex> lk(got_mtx);

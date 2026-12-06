@@ -133,7 +133,8 @@ int main(int argc, char** argv) {
     SECTION("2. 429 的响应头");
     {
         // 先把额度用光
-        for (int i = 0; i < 8; ++i) cli.get("/limited");
+        // 响应本身不是断言目标（断言的是后续那个请求拿到 429），显式丢弃。
+        for (int i = 0; i < 8; ++i) (void)cli.get("/limited");
 
         auto r = cli.get("/limited");
         CHECK(r.has_value(), "请求成功");
