@@ -546,7 +546,9 @@ mws_add_test(http_test tests/http_test.cpp)
 # 带类型取值测试（query_int / header_int / param_int ...）
 mws_add_test(typed_test tests/typed_test.cpp)
 # 统一响应格式 + Result<T> 测试（envelope / Result / 校验 details）
-mws_add_test(result_test tests/result_test.cpp)
+  mws_add_test(result_test tests/result_test.cpp)
+  # Result<T> 的组合子测试（transform / and_then + 默认态语义）
+  mws_add_test(result_combinator_test tests/result_combinator_test.cpp)
 # CORS 中间件测试
 mws_add_test(cors_test tests/cors_test.cpp)
 # 限流器 GC 测试（内存泄漏防护）

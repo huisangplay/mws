@@ -61,9 +61,12 @@
 // ===========================================================================
 
 #include <cassert>
+#include <concepts>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -423,9 +426,26 @@ public:
     Result() = default;
 
     // 成功（带值）
-    template <typename U = T>
-    requires(!std::is_void_v<U>)
-    Result(U v) : value_(std::move(v)), has_value_(true) {}
+    //
+    // ⚠️ 约束必须是「U 能**转换**成 T」，而不是「U 不是 void」：
+    //
+    //   以前写的是 `requires(!std::is_void_v<U>)` —— 那等于**不约束**，
+    //   于是这个模板构造能接受任何类型：
+    //     * Result<ApiError> 可以构造（ApiError 被当成「成功的值」）
+    //     * Result<Result<int>> 可以构造（套娃）
+    //     * Result<std::string>(some_api_error) 会选它而不是错误构造，
+    //       然后在 optional<T> 构造时报一堆看不懂的错误
+    //
+    //   现在要求 U **可转换到 T**，并且**排除 ApiError**：
+    //     * 正常值（User / string / int ...）-> 走成功构造
+    //     * ApiError -> 只能走下面的错误构造
+    //     * 套娃 / 不相关类型 -> 编译错误
+    template <typename U>
+    requires(!std::is_void_v<T> && !std::is_void_v<U> &&
+             !std::same_as<std::remove_cvref_t<U>, ApiError> &&
+             !std::same_as<std::remove_cvref_t<U>, Result> &&
+             std::is_convertible_v<U&&, T>)
+    Result(U&& v) : value_(std::forward<U>(v)), has_value_(true) {}
 
     // 失败
     Result(ApiError e) : error_(std::move(e)), has_value_(false) {}
@@ -460,12 +480,68 @@ public:
     [[nodiscard]] const std::string& code() const noexcept { return error_.code(); }
     [[nodiscard]] const std::string& message() const noexcept { return error_.message(); }
 
-    // 转换成另一个 T（比如 Result<Derived> -> Result<Base>）
-    template <typename U>
-    requires(std::is_void_v<T> && !std::is_void_v<U>)
-    [[nodiscard]] Result<U> map() const {
-        if (!has_value_) return Result<U>{error_};
-        return Result<U>{};
+    // 转换成功值（失败时保持失败，错误原样透传）。
+    //
+    //   Result<User> r = ...;
+    //   auto s = r.transform([](const User& u) { return u.name; });
+    //   // s : Result<std::string>
+    //
+    // ⚠️ 以前这里有个 map()：
+    //
+    //     template <typename U>
+    //     requires(std::is_void_v<T> && !std::is_void_v<U>)
+    //     Result<U> map() const { ... }
+    //
+    //    它是**永远调不到的死代码**：
+    //      * requires 要求 T 是 void
+    //      * 但 Result<void> 是独立的 class 特化体，里面没有 map 成员
+    //      * 所以 Result<T>(T!=void) 上 map 不存在，
+    //        Result<void> 上 map 也不存在
+    //    全库 0 处调用点。
+    //
+    //    现在换成语义正确的 transform()：约束放宽到所有 T，
+    //    并且**真正转换值**（不是丢弃）。
+    template <typename F>
+    [[nodiscard]] auto transform(F&& f) const
+        -> Result<std::invoke_result_t<F, const T&>> {
+        using U = std::invoke_result_t<F, const T&>;
+        if (!has_value_) {
+            // ⚠️ 必须用**函数式**构造（括号），不能用大括号：
+            //   大括号会优先选 `Result(U v)` 那个模板构造
+            //   （U 由模板参数推导，约束只排除 void），
+            //   于是 error_（ApiError）被当成「值」传给 optional<T> ->
+            //   编译错误。
+            //   括号形式才会选 `Result(ApiError e)` 那个非模板重载。
+            return Result<U>(error_);
+        }
+        return Result<U>(std::invoke(std::forward<F>(f), *value_));
+    }
+
+    // 链式处理成功值（失败时短路，返回的类型由 lambda 决定）。
+    //
+    //   auto s = r.and_then([](const User& u) -> Result<std::string> {
+    //       return Ok(u.name);
+    //   });
+    //
+    // ⚠️ 失败分支必须返回**和 lambda 一样的类型**（Result<U>），
+    //    不能返回 Result<T> —— 两者不是同一个类型，无法隐式转换。
+    template <typename F>
+    [[nodiscard]] auto and_then(F&& f) const
+        -> std::invoke_result_t<F, const T&> {
+        using R = std::invoke_result_t<F, const T&>;
+        if (!has_value_) {
+            // 把原始错误包进「和 lambda 相同形状」的类型里。
+            // 约定：lambda 必须返回 Result<U>（失败分支才有意义）。
+            if constexpr (requires { R{ApiError{}}; }) {
+                return R(error_);
+            } else {
+                // lambda 返回的不是 Result —— 那失败时只能原样返回自己。
+                static_assert(std::is_same_v<R, Result>,
+                              "and_then 的 lambda 必须返回 Result<U>");
+                return R(error_);
+            }
+        }
+        return std::invoke(std::forward<F>(f), *value_);
     }
 
     // 加细节（失败时才有意义）
@@ -491,6 +567,18 @@ private:
 template <>
 class Result<void> {
 public:
+    // ⚠️ 默认构造 = **成功**（has_value_ = true）
+    //
+    // 和 Result<T> 的默认态（失败）**故意相反**：
+    //
+    //   * Result<T>  默认失败 —— 因为「没给值」应该当成出错，
+    //     避免忘记赋值的 Result 悄悄变成成功。
+    //
+    //   * Result<void> 默认成功 —— 因为它**没有值**，
+    //     「默认构造」在语义上就是「什么都不做，一切正常」。
+    //     中间件返回 Result<void> 时最常见的情况就是「放行」。
+    //
+    // 这是两个类型语义不同导致的，不是笔误。
     Result() = default;
     Result(ApiError e) : error_(std::move(e)), has_value_(false) {}
 
@@ -501,6 +589,19 @@ public:
     [[nodiscard]] int status() const noexcept { return error_.status(); }
     [[nodiscard]] const std::string& code() const noexcept { return error_.code(); }
     [[nodiscard]] const std::string& message() const noexcept { return error_.message(); }
+
+    // 转换成功值（Result<void> 没有值 —— 只能转换错误侧）。
+    //
+    // 语义：成功就成功，失败就带着错误过去。
+    // 用于把 Result<void> 变成 Result<U>（比如统一错误处理）。
+    template <typename F>
+    [[nodiscard]] auto transform(F&&) const -> Result<void> {
+        // 没有值可转换 —— 保持原状（成功仍是成功，失败仍是失败）。
+        if (!has_value_) {
+            return Result<void>(error_);
+        }
+        return Result<void>();
+    }
 
     Result& add_detail(std::string field, std::string message) {
         if (!has_value_) error_.add_detail(std::move(field), std::move(message));

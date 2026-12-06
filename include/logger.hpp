@@ -49,6 +49,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <source_location>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -127,12 +128,46 @@ inline level level_from_string(std::string_view s, level fallback = level::info)
 // **异步模式下消息会先在队列里排队**，loc 引用的内存必须活到队列排空。
 // LOG_* 系列宏用 __FILE__ / __func__（静态存储期）填充，永远安全；
 // 只有手写 source_loc 且引用了局部变量 + 开了异步，才需要自己保证生命期.
+//
+// ⚠️ 为什么用 std::source_location 而不是自己写结构体：
+//
+//    C++20 的 std::source_location 就是干这个的（file_name / line /
+//    function_name），而且是**标准**类型 ——
+//    用户可以传它、可以从自己的库里拿它、可以和别的框架互通。
+//
+//    以前这里自己写了一个一模一样的 struct，
+//    等于在标准库之外又造了一个轮子：
+//      * function_name() 返回的是**完整签名**（"void f()"），
+//        而 __func__ 返回的是**短名**（"f"）—— 两者输出不一样。
+//        这里保留短名（和旧行为一致），见 function_name()。
+//
+//    现在 source_loc 直接就是 std::source_location 的别名，
+//    生命期语义（指向静态存储期）也完全一致 —— 都是不拥有内存的视图。
 // ---------------------------------------------------------------------------
-struct source_loc {
-    std::string_view file;
-    int line = 0;
-    std::string_view func;
-};
+
+// 源码位置 —— 直接用标准类型。
+//
+// ⚠️ 生命期：std::source_location 持有的是**静态存储期**的字符串
+//    （编译器生成的 __FILE__ 常量等），所以它和旧版一样是「不拥有内存」的视图，
+//    可以安全地跨线程传递、放进队列。
+using source_loc = std::source_location;
+
+// 取「短函数名」（"f" 而不是 "void f()"）。
+//
+// std::source_location::function_name() 返回完整签名，
+// 但日志里通常只想要函数名 —— 所以这里截取到第一个 '(' 之前。
+//
+// 顶层函数 "main" -> "main"
+// 成员函数 "Foo::bar" -> "Foo::bar"
+// 模板 "void f<int>(int)" -> "f<int>"
+[[nodiscard]] inline std::string_view short_function_name(std::string_view full) noexcept {
+    auto paren = full.find('(');
+    if (paren == std::string_view::npos) return full;
+    // 回退到 "void " 之前（去掉返回类型）
+    auto sp = full.rfind(' ', paren);
+    if (sp == std::string_view::npos || sp + 1 >= paren) return full.substr(0, paren);
+    return full.substr(sp + 1, paren - sp - 1);
+}
 
 // 默认输出格式：时间 [等级] [logger 名] 消息
 inline constexpr std::string_view default_pattern =
@@ -1649,8 +1684,9 @@ private:
         } guard{write_depth_};
 
         // 没有源码位置时（直接调 logger 方法）用 "-" 占位，避免出现 ":0"
-        std::string_view file = loc.file.empty() ? std::string_view(detail::dash())
-                                                 : detail::basename(loc.file);
+        std::string_view raw_file = loc.file_name();
+        std::string_view file = raw_file.empty() ? std::string_view(detail::dash())
+                                                 : detail::basename(raw_file);
 
         // 时间戳兜底：热路径按提示位决定要不要采时间，但真正格式化时用的
         // formatter 可能刚被 set_pattern() 换过 —— 两者的"需不需要时间"
@@ -1697,20 +1733,24 @@ private:
         std::string& colored = nested ? local_colored : colored_;
         bool plain_done = false, color_done = false;
 
+        // 函数名（短名）：std::source_location::function_name() 给的是完整签名，
+        // 这里截成 "Foo::bar" 这样的短名 —— 和旧版 __func__ 的输出保持一致。
+        std::string_view func = short_function_name(loc.function_name());
+
         for (auto& s : *snapshot) {
             if (!s->should_log(lv)) continue;
             try {
                 if (s->wants_color()) {
                     if (!color_done) {
-                        formatter_->format_into(colored, tf, lv, name_, file, loc.line,
-                                                loc.func, msg, true);
+                        formatter_->format_into(colored, tf, lv, name_, file, loc.line(),
+                                                func, msg, true);
                         color_done = true;
                     }
                     s->log(lv, colored);
                 } else {
                     if (!plain_done) {
-                        formatter_->format_into(plain, tf, lv, name_, file, loc.line,
-                                                loc.func, msg, false);
+                        formatter_->format_into(plain, tf, lv, name_, file, loc.line(),
+                                                func, msg, false);
                         plain_done = true;
                     }
                     s->log(lv, plain);
@@ -2275,7 +2315,7 @@ struct std::formatter<lg::level> : std::formatter<std::string_view> {
 // 宏：用法最简，自动带上文件/行号/函数
 // ---------------------------------------------------------------------------
 // __LINE__ 本身就是 int 类型，不需要 static_cast
-#define LG_LOC ::lg::source_loc{__FILE__, __LINE__, __func__}
+#define LG_LOC ::std::source_location::current()
 
 #define LOG_TRACE(...)  ::lg::detail::log_default(::lg::level::trace,    LG_LOC, __VA_ARGS__)
 #define LOG_DEBUG(...)  ::lg::detail::log_default(::lg::level::debug,    LG_LOC, __VA_ARGS__)

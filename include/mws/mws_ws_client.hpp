@@ -39,6 +39,7 @@
 
 #include "mws_client.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -47,6 +48,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -80,7 +82,7 @@ enum Opcode : uint8_t {
 
 // 生成 16 字节随机 key（握手用）
 inline std::string make_ws_key() {
-    unsigned char buf[16];
+    std::array<unsigned char, 16> buf{};
     // 用两个不同来源的随机值拼一下，避免 <random> 的实现差异
     static std::atomic<uint64_t> counter{0};
     uint64_t c = counter.fetch_add(1);
@@ -93,21 +95,25 @@ inline std::string make_ws_key() {
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
         z = z ^ (z >> 31);
-        memcpy(buf + i, &z, 8);
+        memcpy(buf.data() + i, &z, 8);
     }
-    return mws::detail::base64_encode(buf, 16);
+    return mws::detail::base64_encode(buf);
 }
 
 // 极简 SHA-1 实现（只为算 WebSocket 握手 accept）
 //
 // 放在 detail_ws 里（而不是 WsClient 的私有静态成员），
 // 这样 compute_accept_key 和测试用的裸服务器都能用同一份实现。
-inline void sha1(const char* data, size_t len, unsigned char out[20]) {
+//
+// ⚠️ 用 std::span<const char> 而不是 (const char*, size_t)：
+//    长度和指针绑在一起，调用点不会漏传长度。
+inline void sha1(std::span<const char> data, std::span<unsigned char, 20> out) {
     uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
 
+    const size_t len = data.size();
     size_t total = len + 1 + 8;
     size_t pad_to = ((total + 63) / 64) * 64;
-    std::string msg(data, len);
+    std::string msg(data.data(), len);
     msg.push_back((char)0x80);
     while (msg.size() < pad_to - 8) msg.push_back('\0');
     uint64_t bits = (uint64_t)len * 8;
@@ -158,9 +164,10 @@ inline void sha1(const char* data, size_t len, unsigned char out[20]) {
 // 这样测试用的裸服务器也能复用 —— 不用把算法抄一遍。
 inline std::string compute_accept_key(const std::string& key) {
     std::string magic = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    unsigned char digest[20];
-    sha1(magic.data(), magic.size(), digest);
-    return mws::detail::base64_encode(digest, 20);
+    std::array<unsigned char, 20> digest{};
+    sha1(std::span<const char>(magic.data(), magic.size()),
+         std::span<unsigned char, 20>(digest));
+    return mws::detail::base64_encode(digest);
 }
 
 }  // namespace detail_ws

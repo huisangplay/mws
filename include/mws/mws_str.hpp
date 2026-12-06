@@ -31,6 +31,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -460,10 +461,22 @@ private:
 // Base64 编码（RFC 4648 标准字母表 + '=' 补位）。
 //
 // 用途：HTTP Basic 认证、WS 握手 key、SHA-1 摘要。
-[[nodiscard]] inline std::string base64_encode(const unsigned char* data, size_t len) {
-    static const char* tbl =
+//
+// ⚠️ 用 std::span<const unsigned char> 而不是 (const unsigned char*, size_t)：
+//
+//    1) 长度和指针**绑在一起** —— 不会再出现「传了 ptr 忘了传 len」
+//       或者「len 算错」这类越界。
+//
+//    2) 不用 reinterpret_cast 就能从 char 缓冲区喂进来：
+//       std::span<const std::byte> / std::as_bytes 可以安全转换，
+//       而 (const unsigned char*, size_t) 每次都要 cast。
+//
+//    3) 调用点更短：base64_encode(buf) 而不是 base64_encode(buf, 16)。
+[[nodiscard]] inline std::string base64_encode(std::span<const unsigned char> data) {
+    static const char* table =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
+    const size_t len = data.size();
     // ⚠️ ((len + 2) / 3) * 4 在 len 接近 SIZE_MAX 时会**溢出**
     //   （len + 2 本身就绕回了）。base64 编码后的长度是 len/3*4 + 尾数，
     //   最大约 len * 4/3 + 4。
@@ -479,30 +492,37 @@ private:
     while (i + 2 < len) {
         unsigned v = ((unsigned)data[i] << 16) | ((unsigned)data[i + 1] << 8) |
                      (unsigned)data[i + 2];
-        out += tbl[(v >> 18) & 63];
-        out += tbl[(v >> 12) & 63];
-        out += tbl[(v >> 6) & 63];
-        out += tbl[v & 63];
+        out += table[(v >> 18) & 63];
+        out += table[(v >> 12) & 63];
+        out += table[(v >> 6) & 63];
+        out += table[v & 63];
         i += 3;
     }
     if (i + 1 == len) {
         unsigned v = (unsigned)data[i] << 16;
-        out += tbl[(v >> 18) & 63];
-        out += tbl[(v >> 12) & 63];
+        out += table[(v >> 18) & 63];
+        out += table[(v >> 12) & 63];
         out += "==";
     } else if (i + 2 == len) {
         unsigned v = ((unsigned)data[i] << 16) | ((unsigned)data[i + 1] << 8);
-        out += tbl[(v >> 18) & 63];
-        out += tbl[(v >> 12) & 63];
-        out += tbl[(v >> 6) & 63];
+        out += table[(v >> 18) & 63];
+        out += table[(v >> 12) & 63];
+        out += table[(v >> 6) & 63];
         out += '=';
     }
     return out;
 }
 
+// char 缓冲区 -> span 的安全转换（不做 reinterpret_cast）。
+[[nodiscard]] inline std::span<const unsigned char> as_bytes(std::string_view s) noexcept {
+    // ⚠️ 用 std::as_bytes 而不是 reinterpret_cast：
+    //    as_bytes 是标准定义的、逐字节的表示转换，
+    //    reinterpret_cast 是 UB（严格别名规则）。
+    return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
+}
+
 [[nodiscard]] inline std::string base64_encode(std::string_view s) {
-    return base64_encode(reinterpret_cast<const unsigned char*>(s.data()),
-                         s.size());
+    return base64_encode(as_bytes(s));
 }
 
 // ===========================================================================

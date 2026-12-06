@@ -843,6 +843,18 @@ public:
     }
 
     // 数组 / 对象 —— 类型不对返回空 vector
+    //
+    // ⚠️ 这里**不能**像 as_bool()/as_number() 那样返回 optional：
+    //    因为返回的是**内部 vector 的引用**（零拷贝），
+    //    optional<引用> 是不允许的（optional 要求对象类型）。
+    //
+    //    所以提供两个版本：
+    //      * as_array()  -> 引用，类型不对返回**静态空 vector**（永远为空）
+    //      * try_array() -> optional<指针>，类型不对返回 nullopt（**能区分**）
+    //
+    //    「类型不对」和「空数组」是两回事：
+    //      * as_array() 分不清 -> 两种情况都是 size()==0
+    //      * try_array() 分得清 -> nullopt 表示「不是数组」
     [[nodiscard]] const std::vector<JsonValue>& as_array() const {
         static const std::vector<JsonValue> kEmpty;
         return type == Type::Array ? array : kEmpty;
@@ -850,6 +862,20 @@ public:
     [[nodiscard]] const std::vector<std::pair<std::string, JsonValue>>& as_object() const {
         static const std::vector<std::pair<std::string, JsonValue>> kEmpty;
         return type == Type::Object ? object : kEmpty;
+    }
+
+    // 能区分「类型不对」和「内容为空」的版本。
+    //
+    //   auto p = j.try_array();
+    //   if (!p) { /* 不是数组 */ }
+    //   else if (p->empty()) { /* 是数组，但是空的 */ }
+    [[nodiscard]] std::optional<const std::vector<JsonValue>*> try_array() const {
+        if (type != Type::Array) return std::nullopt;
+        return &array;
+    }
+    [[nodiscard]] std::optional<const std::vector<std::pair<std::string, JsonValue>>*> try_object() const {
+        if (type != Type::Object) return std::nullopt;
+        return &object;
     }
 
     // ---- 迭代器支持（数组遍历）----

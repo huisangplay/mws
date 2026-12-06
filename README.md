@@ -591,6 +591,30 @@ srv.use("/api/*", [](const Req& req, Res& res, const Next& next) -> Result<void>
 > 返回 `Err` 时**不要**调 `next()` —— 不调就意味着「拦截」，
 > 后面的中间件和 handler 都不会执行。
 
+**组合子** —— `transform()` 转换成功值，`and_then()` 链式处理：
+
+```cpp
+// transform：成功时转换值（失败时错误原样透传）
+Result<User> r = find_user(id);
+auto name = r.transform([](const User& u) { return u.name; });
+//   name : Result<std::string>
+//   失败时 name 仍然是失败的，status/code/message 一模一样
+
+// and_then：链式处理（失败时短路，lambda 根本不会被调用）
+auto ok = r.and_then([](const User& u) -> Result<std::string> {
+    return lookup_email(u.id);      // 返回 Result<std::string>
+});
+```
+
+| 方法 | 成功时 | 失败时 |
+|---|---|---|
+| `r.transform(f)` | `f(value)` -> `Result<U>` | 错误透传，`f` **不调用** |
+| `r.and_then(f)` | `f(value)`（`f` 自己返回 `Result<U>`） | 错误透传，`f` **不调用** |
+
+> `Result<T>` 的**默认构造是失败**（`ok() == false`）——
+> 「没给值」按出错处理，避免忘记赋值时悄悄变成成功。
+> `Result<void>` 的默认构造是**成功**（它没有值，默认就是「什么都不做」）。
+
 **常用工厂**（`Err::`）：
 
 | 工厂 | 状态码 |
@@ -1274,6 +1298,12 @@ lg::set_pattern("[%H:%M:%S] %v");           // 改成只显示时分秒
 lg::set_pattern("%s:%! %v");                 // 文件:行号 + 消息
 lg::set_pattern("[%^%-5l%$] %v");            // 彩色等级（%-5s = 左对齐补 5 格）
 ```
+
+> **源码位置**用的是 C++20 标准类型 `std::source_location`
+> （`lg::source_loc` 就是它的别名）——
+> 所以你也可以直接把 `std::source_location::current()` 传进来。
+>
+> `%f` 输出的是**限定名**（`Foo::bar`），比旧的 `__func__`（`bar`）信息更多。
 
 ### 多个 logger
 
@@ -2143,6 +2173,15 @@ std::string_view s2 = dom.as_string("default");
 // ---- 数组 / 对象（类型不对返回空容器）----
 const auto& arr = dom.as_array();
 const auto& obj = dom.as_object();     // vector<pair<string, JsonValue>>
+
+// ⚠️ as_array()/as_object() 分不清「不是数组」和「是空数组」——
+//    两种情况 size() 都是 0。要区分就用 try_* 版本：
+auto p = dom.try_array();              // optional<const vector<JsonValue>*>
+if (!p) {
+    // 不是数组
+} else if (p->empty()) {
+    // 是数组，但是空的
+}
 
 // ---- 按 key / 按路径找 ----
 const JsonValue* user = dom.find("user");
