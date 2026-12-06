@@ -68,7 +68,7 @@ int main() {
                 {"ratio", std::to_string(b.ratio)},
             });
         } catch (const std::exception& e) {
-            res.error(400, e.what());
+            res.fail(400, e.what());
         }
     });
 
@@ -111,7 +111,7 @@ int main() {
         } catch (const std::exception& ex) {
             msg = ex.what();
         }
-        res.error(500, msg);
+        res.fail(500, msg);
     });
 
     // ---- 线程池 ----

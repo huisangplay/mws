@@ -89,7 +89,7 @@ struct AuthAspect {
     void operator()(const mws::Req& req, mws::Res& res, const mws::Next& next) const {
         std::string_view token = req.header("x-token");
         if (token != "valid") {
-            res.error(mws::status::UNAUTHORIZED, "invalid token");
+            res.fail(mws::status::UNAUTHORIZED, "invalid token");
             return;  // 短路：不调用 next()，链在这里终止
         }
         // 认证通过 -> 解析出用户身份，挂到请求上（这就是 AOP 的核心价值）
@@ -118,7 +118,7 @@ struct TimingAspect {
 struct RateLimitAspect {
     void operator()(const mws::Req& req, mws::Res& res) const {
         if (req.header("x-block") == "1") {
-            res.error(mws::status::TOO_MANY_REQUESTS, "rate limited");
+            res.fail(mws::status::TOO_MANY_REQUESTS, "rate limited");
         }
     }
 };
@@ -256,7 +256,7 @@ int main() {
             [](const mws::Req& req, mws::Res& res) {
                 auto* id = req.get<Identity>("identity");
                 if (!id) {
-                    res.error(mws::status::INTERNAL_SERVER_ERROR, "no identity");
+                    res.fail(mws::status::INTERNAL_SERVER_ERROR, "no identity");
                     return;
                 }
                 res.json(User{id->user_id, id->role, {"admin", "dev"}});
@@ -533,7 +533,7 @@ int main() {
         std::filesystem::path p = "./public/data/file.bin";
         std::error_code ec;
         if (!std::filesystem::is_regular_file(p, ec)) {
-            res.error(mws::status::NOT_FOUND, "file not found");
+            res.fail(mws::status::NOT_FOUND, "file not found");
             return;
         }
         res.type("application/octet-stream");

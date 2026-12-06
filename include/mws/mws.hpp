@@ -499,7 +499,7 @@ public:
         return v ? *v : fallback;
     }
 
-    std::optional<long long> param_ll(std::string_view name) const {
+    [[nodiscard]] std::optional<long long> param_ll(std::string_view name) const {
         return detail::num::parse_int<long long>(param(name));
     }
 
@@ -597,7 +597,7 @@ public:
         return v ? *v : fallback;
     }
 
-    std::optional<long long> query_ll(std::string_view key) const {
+    [[nodiscard]] std::optional<long long> query_ll(std::string_view key) const {
         return detail::num::parse_int<long long>(query(key));
     }
 
@@ -680,7 +680,7 @@ public:
         return v ? *v : fallback;
     }
 
-    std::optional<long long> header_ll(std::string_view name) const {
+    [[nodiscard]] std::optional<long long> header_ll(std::string_view name) const {
         return detail::num::parse_int<long long>(header(name));
     }
 
@@ -2238,13 +2238,15 @@ class Res {
 
     // ---- 设置响应头（覆盖同名）----
     //
-    //   res.set_header("x-request-id", id);
+    //   res.header("x-request-id", id);
     //
-    // 和 header(key, value) 完全等价 ——
-    // 提供 set_header() 是为了**消歧**：
-    //   Res 上同时有 getter（header(name)）和 setter（header(key, value)），
-    //   靠参数个数区分。名字不同更不容易看错，
-    //   也让「读」和「写」在代码里一眼可辨。
+    // ⚠️ 为什么同时提供 header() 和 set_header()？
+    //    Res 上既有 getter（header(name)）又有 setter（header(key, value)），
+    //    靠参数个数区分。名字不同更不容易看错，
+    //    也让「读」和「写」在代码里一眼可辨。
+    //
+    //    **header() 是推荐用法** —— Express / Gin / FastAPI 都是这个名字，
+    //    迁移过来不用改。set_header() 是显式版本，给需要强调「写」的场景用。
     //
     // 同名 header 覆盖而不是追加 —— 多个切面设置同一个 header 时，
     // 后设置的那个生效（而不是出现两个同名 header）。
@@ -2325,11 +2327,11 @@ class Res {
         return *this;
     }
 
-    // 设置响应头（header(key, value) 的转发）
+    // 设置响应头（set_header() 的转发）
     //
-    // 保留这个重载是为了**向后兼容** ——
-    // 旧代码 res.header("x", "y") 不用改。
-    // 新代码建议用 set_header()，和 get_header() 对称，一眼能看出是读还是写。
+    // ⚠️ header() 是**推荐用法** —— Express / Gin / FastAPI 都是这个名字，
+    //    迁移过来不用改。
+    //    set_header() 是显式版本（读起来更强调「写」），完全等价。
     Res& header(std::string_view key, std::string_view value) {
         return set_header(key, value);
     }
@@ -2920,10 +2922,11 @@ class Res {
         return {};
     }
 
-    // 读取响应头（header(name) 的转发）
+    // 读取响应头（get_header() 的转发）
     //
-    // 保留这个重载是为了**向后兼容**。
-    // 新代码建议用 get_header()，和 set_header() 对称。
+    // ⚠️ header() 是**推荐用法** —— Express / Gin / FastAPI 都是这个名字，
+    //    迁移过来不用改。
+    //    get_header() 是显式版本（读起来更强调「读」），完全等价。
     [[nodiscard]] std::string_view header(std::string_view name) const {
         return get_header(name);
     }
@@ -3054,102 +3057,102 @@ class Res {
 
     // 400 Bad Request
     Res& bad_request(std::string_view msg = "bad request") {
-        return error(status::BAD_REQUEST, msg);
+        return fail(status::BAD_REQUEST, msg);
     }
 
     // 401 Unauthorized
     Res& unauthorized(std::string_view msg = "unauthorized") {
-        return error(status::UNAUTHORIZED, msg);
+        return fail(status::UNAUTHORIZED, msg);
     }
 
     // 403 Forbidden
     Res& forbidden(std::string_view msg = "forbidden") {
-        return error(status::FORBIDDEN, msg);
+        return fail(status::FORBIDDEN, msg);
     }
 
     // 404 Not Found
     Res& not_found(std::string_view msg = "not found") {
-        return error(status::NOT_FOUND, msg);
+        return fail(status::NOT_FOUND, msg);
     }
 
     // 405 Method Not Allowed
     Res& method_not_allowed(std::string_view msg = "method not allowed") {
-        return error(status::METHOD_NOT_ALLOWED, msg);
+        return fail(status::METHOD_NOT_ALLOWED, msg);
     }
 
     // 406 Not Acceptable
     Res& not_acceptable(std::string_view msg = "not acceptable") {
-        return error(status::NOT_ACCEPTABLE, msg);
+        return fail(status::NOT_ACCEPTABLE, msg);
     }
 
     // 408 Request Timeout
     Res& request_timeout(std::string_view msg = "request timeout") {
-        return error(status::REQUEST_TIMEOUT, msg);
+        return fail(status::REQUEST_TIMEOUT, msg);
     }
 
     // 409 Conflict
     Res& conflict(std::string_view msg = "conflict") {
-        return error(status::CONFLICT, msg);
+        return fail(status::CONFLICT, msg);
     }
 
     // 410 Gone
     Res& gone(std::string_view msg = "gone") {
-        return error(status::GONE, msg);
+        return fail(status::GONE, msg);
     }
 
     // 413 Payload Too Large
     Res& payload_too_large(std::string_view msg = "payload too large") {
-        return error(status::PAYLOAD_TOO_LARGE, msg);
+        return fail(status::PAYLOAD_TOO_LARGE, msg);
     }
 
     // 414 URI Too Long
     Res& uri_too_long(std::string_view msg = "uri too long") {
-        return error(status::URI_TOO_LONG, msg);
+        return fail(status::URI_TOO_LONG, msg);
     }
 
     // 415 Unsupported Media Type
     Res& unsupported_media_type(std::string_view msg = "unsupported media type") {
-        return error(status::UNSUPPORTED_MEDIA_TYPE, msg);
+        return fail(status::UNSUPPORTED_MEDIA_TYPE, msg);
     }
 
     // 416 Range Not Satisfiable
     Res& range_not_satisfiable(std::string_view msg = "range not satisfiable") {
-        return error(status::RANGE_NOT_SATISFIABLE, msg);
+        return fail(status::RANGE_NOT_SATISFIABLE, msg);
     }
 
     // 417 Expectation Failed
     Res& expectation_failed(std::string_view msg = "expectation failed") {
-        return error(status::EXPECTATION_FAILED, msg);
+        return fail(status::EXPECTATION_FAILED, msg);
     }
 
     // 422 Unprocessable Entity（语义不合法 —— 校验失败常用）
     Res& unprocessable_entity(std::string_view msg = "unprocessable entity") {
-        return error(status::UNPROCESSABLE_ENTITY, msg);
+        return fail(status::UNPROCESSABLE_ENTITY, msg);
     }
 
     // 429 Too Many Requests
     Res& too_many_requests(std::string_view msg = "too many requests") {
-        return error(status::TOO_MANY_REQUESTS, msg);
+        return fail(status::TOO_MANY_REQUESTS, msg);
     }
 
     // 431 Request Header Fields Too Large
     Res& header_fields_too_large(std::string_view msg = "request header fields too large") {
-        return error(status::REQUEST_HEADER_FIELDS_TOO_LARGE, msg);
+        return fail(status::REQUEST_HEADER_FIELDS_TOO_LARGE, msg);
     }
 
     // 500 Internal Server Error
     Res& internal_error(std::string_view msg = "internal server error") {
-        return error(status::INTERNAL_SERVER_ERROR, msg);
+        return fail(status::INTERNAL_SERVER_ERROR, msg);
     }
 
     // 501 Not Implemented
     Res& not_implemented(std::string_view msg = "not implemented") {
-        return error(status::NOT_IMPLEMENTED, msg);
+        return fail(status::NOT_IMPLEMENTED, msg);
     }
 
     // 503 Service Unavailable
     Res& service_unavailable(std::string_view msg = "service unavailable") {
-        return error(status::SERVICE_UNAVAILABLE, msg);
+        return fail(status::SERVICE_UNAVAILABLE, msg);
     }
 
     // =======================================================================
@@ -3207,8 +3210,16 @@ class Res {
     //   res.fail(400, "参数错误")
     //   → {"ok":false,"error":{"code":"BAD_REQUEST","message":"参数错误","status":400}}
     //
-    // ⚠️ 保留这个旧名是为了兼容 —— 它现在是 fail() 的别名。
-    //    新代码建议用 fail()（和 fail(ApiError) 呼应）。
+    // ⚠️ 已废弃 —— 请用 fail()。
+    //
+    //    保留只是为了让老代码能编译（行为完全一样）。
+    //    新代码一律用 fail()：
+    //      * 和 fail(ApiError) 呼应（同一族 API）
+    //      * 和 Res::success() 对称（success / fail）
+    //
+    //    用 [[deprecated]] 是为了让编译器**主动提醒**，
+    //    而不是让新代码继续用旧名字 —— 那样「旧名」就永远删不掉。
+    [[deprecated("use fail() instead — error() is an alias kept for compatibility")]]
     Res& error(int code, std::string_view msg) {
         return fail(Err::make(code, std::string(msg)));
     }
@@ -3580,14 +3591,14 @@ class Res {
 
         std::error_code ec;
         if (!std::filesystem::is_regular_file(path, ec) || ec) {
-            error(status::NOT_FOUND, "not found");
+            fail(status::NOT_FOUND, "not found");
             return false;
         }
 
         uintmax_t total_size = 0;
         std::string etag = detail::file_etag(path, total_size);
         if (ec) {
-            error(status::NOT_FOUND, "not found");
+            fail(status::NOT_FOUND, "not found");
             return false;
         }
 
@@ -3688,7 +3699,7 @@ class Res {
         // ---- 分块读文件并流式发送 ----
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs) {
-            error(status::NOT_FOUND, "not found");
+            fail(status::NOT_FOUND, "not found");
             return false;
         }
         ifs.seekg(static_cast<std::streamoff>(off), std::ios::beg);

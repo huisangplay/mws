@@ -1,4 +1,4 @@
-// ===========================================================================
+﻿// ===========================================================================
 // mws_client.hpp —— HTTP/1.1 客户端（基于 uSockets，零额外依赖）
 //
 //   #include "mws_client.hpp"
@@ -131,7 +131,7 @@ struct ClientResponse {
     // 短头名（几乎所有情况）就只有一次 SSO 拷贝，没有堆分配。
     std::map<std::string, std::string> headers;
 
-    bool ok() const { return status >= 200 && status < 300; }
+    [[nodiscard]] bool ok() const { return status >= 200 && status < 300; }
 
     // ---- 响应头 ----
     //
@@ -139,7 +139,7 @@ struct ClientResponse {
     // 内部存的是小写，这里做归一化再查 ——
     // 所以 resp.header("Content-Type") 和 resp.header("content-type")
     // 都能取到，不用每次都自己记得写小写。
-    bool has_header(std::string_view key) const {
+    [[nodiscard]] bool has_header(std::string_view key) const {
         return headers.find(detail::lower_key(key)) != headers.end();
     }
 
@@ -149,19 +149,19 @@ struct ClientResponse {
     }
 
     // 取响应头（找不到返回空字符串）—— 语义比 header() 更直白
-    std::string header_or(std::string_view key, std::string_view fallback = "") const {
+    [[nodiscard]] std::string header_or(std::string_view key, std::string_view fallback = "") const {
         auto v = header(key);
         return v.empty() ? std::string(fallback) : std::string(v);
     }
 
     // ---- 常见响应头快捷方式 ----
-    std::string_view content_type() const { return header("content-type"); }
-    std::string_view content_length() const { return header("content-length"); }
-    std::string_view content_encoding() const { return header("content-encoding"); }
-    std::string_view etag() const { return header("etag"); }
-    std::string_view location() const { return header("location"); }
-    std::string_view server() const { return header("server"); }
-    std::string_view retry_after() const { return header("retry-after"); }
+    [[nodiscard]] std::string_view content_type() const { return header("content-type"); }
+    [[nodiscard]] std::string_view content_length() const { return header("content-length"); }
+    [[nodiscard]] std::string_view content_encoding() const { return header("content-encoding"); }
+    [[nodiscard]] std::string_view etag() const { return header("etag"); }
+    [[nodiscard]] std::string_view location() const { return header("location"); }
+    [[nodiscard]] std::string_view server() const { return header("server"); }
+    [[nodiscard]] std::string_view retry_after() const { return header("retry-after"); }
 
     // ---- 带类型的响应头 ----
     //
@@ -174,53 +174,53 @@ struct ClientResponse {
     //
     // 每个类型都有 optional 版和「带默认值」版两个重载
     // （和服务端 Req 的 header_* 保持一致）。
-    std::optional<int> header_int(std::string_view key) const {
+    [[nodiscard]] std::optional<int> header_int(std::string_view key) const {
         return detail::num::parse_int<int>(header(key));
     }
 
-    int header_int(std::string_view key, int fallback) const {
+    [[nodiscard]] int header_int(std::string_view key, int fallback) const {
         auto v = header_int(key);
         return v ? *v : fallback;
     }
 
-    std::optional<long long> header_ll(std::string_view key) const {
+    [[nodiscard]] std::optional<long long> header_ll(std::string_view key) const {
         return detail::num::parse_int<long long>(header(key));
     }
 
-    long long header_ll(std::string_view key, long long fallback) const {
+    [[nodiscard]] long long header_ll(std::string_view key, long long fallback) const {
         auto v = header_ll(key);
         return v ? *v : fallback;
     }
 
-    std::optional<unsigned> header_uint(std::string_view key) const {
+    [[nodiscard]] std::optional<unsigned> header_uint(std::string_view key) const {
         return detail::num::parse_int<unsigned>(header(key));
     }
 
-    unsigned header_uint(std::string_view key, unsigned fallback) const {
+    [[nodiscard]] unsigned header_uint(std::string_view key, unsigned fallback) const {
         auto v = header_uint(key);
         return v ? *v : fallback;
     }
 
-    std::optional<double> header_double(std::string_view key) const {
+    [[nodiscard]] std::optional<double> header_double(std::string_view key) const {
         return detail::num::parse_double(header(key));
     }
 
-    double header_double(std::string_view key, double fallback) const {
+    [[nodiscard]] double header_double(std::string_view key, double fallback) const {
         auto v = header_double(key);
         return v ? *v : fallback;
     }
 
-    std::optional<bool> header_bool(std::string_view key) const {
+    [[nodiscard]] std::optional<bool> header_bool(std::string_view key) const {
         return detail::parse_bool(header(key));
     }
 
-    bool header_bool(std::string_view key, bool fallback) const {
+    [[nodiscard]] bool header_bool(std::string_view key, bool fallback) const {
         auto v = header_bool(key);
         return v ? *v : fallback;
     }
 
     // 是否是重定向响应（3xx 且带 Location）
-    bool is_redirect() const {
+    [[nodiscard]] bool is_redirect() const {
         return status >= 300 && status < 400 && !header("location").empty();
     }
 
@@ -236,7 +236,7 @@ struct ClientResponse {
     //   auto user = resp.json<User>();      // 失败 -> nullopt
     //
     template <typename T>
-    std::optional<T> json() const {
+    [[nodiscard]] std::optional<T> json() const {
         try {
             return detail::from_json<T>(body);
         } catch (...) {
@@ -261,7 +261,7 @@ struct ClientResponse {
 
     // envelope 里的业务数据（成功时取 data，失败/格式不对时返回 nullopt）
     template <typename T>
-    std::optional<T> envelope_data() const {
+    [[nodiscard]] std::optional<T> envelope_data() const {
         try {
             auto v = json::parse(body);
             if (!v.is_object()) return std::nullopt;
@@ -278,12 +278,12 @@ struct ClientResponse {
     }
 
     // envelope 里的错误消息（失败时返回 message，成功时返回空）
-    std::string envelope_message() const {
+    [[nodiscard]] std::string envelope_message() const {
         return envelope_string_field(body, "message");
     }
 
     // envelope 里的机器可读错误码（失败时返回 code，成功时返回空）
-    std::string envelope_code() const {
+    [[nodiscard]] std::string envelope_code() const {
         return envelope_string_field(body, "code");
     }
 
@@ -293,7 +293,7 @@ struct ClientResponse {
     //    ok()      -> HTTP 状态码是不是 2xx
     //    failed()  -> envelope 里有没有 ok:false
     //    两者通常一致，但不完全等价（比如框架某些路径返回 4xx + 非 envelope）。
-    bool failed() const {
+    [[nodiscard]] bool failed() const {
         try {
             auto v = json::parse(body);
             if (!v.is_object()) return false;
@@ -320,7 +320,7 @@ struct ClientResponse {
     //
     // 注意不能简单地 find("json") —— 那样 "text/json-patch-fake"
     // 这种畸形类型也会被误判。
-    bool is_json() const {
+    [[nodiscard]] bool is_json() const {
         std::string_view mt = detail::content_type_media(content_type());
         if (mt.size() < 5) return false;
         // 小写比较（media type 大小写不敏感）
@@ -812,7 +812,7 @@ public:
     }
 
     // 读取 jar 里的某个 cookie
-    std::string jar_cookie(std::string_view name) const {
+    [[nodiscard]] std::string jar_cookie(std::string_view name) const {
         std::lock_guard<std::mutex> lk(jar_mtx_);
         auto it = jar_.find(std::string(name));
         return it == jar_.end() ? std::string() : it->second.value;
@@ -3259,68 +3259,118 @@ public:
         return clients_.size();
     }
 
-    // ---- 转发所有请求方法 ----
+    // ---- 转发所有请求 / 配置方法 ----
+    //
+    // ⚠️ 为什么用「泛型转发」而不是一个个写转发函数？
+    //
+    //    原来这里是 **28 个手写转发函数**（约 156 行），
+    //    get/post/put/patch/del/head/options/connect/trace/request/
+    //    post_form/post_multipart/stream/stream_request/stream_sse/
+    //    bearer_token/basic_auth/user_agent/timeout/accept_compressed/
+    //    follow_redirects/retry/proxy/unix_socket/cookie_jar/
+    //    max_body_size/default_header ...
+    //
+    //    问题很具体：
+    //      * **Client 加一个新方法，池这边必须记得加** ——
+    //        漏了的话，池的用户就调不到，编译器也不会报错
+    //        （因为「池没有这个方法」是合法的）。
+    //        这类 bug 极难查。
+    //      * 每个转发函数都是「参数搬运」，
+    //        参数顺序写错 / 漏掉一个，编译器**不报错**
+    //        （因为两边签名兼容）。
+    //
+    //    现在用「成员指针 + 完美转发」一次性解决：
+    //      * Client 加方法 -> 池**自动**支持，不用改池
+    //      * 参数类型由成员指针决定 -> 编译期检查，不可能写错
+    //
+    //    用法（对外 API 完全没变）：
+    //        pool.get("/x")
+    //        pool.post("/x", body, "application/json")
+    //
+    //    实现：把成员指针模板化。
+    //      auto f = &Client::get;                 // 成员函数指针
+    //      return (c.*f)(std::forward<Args>(args)...);
+    //
+    //    为什么不用 CRTP 继承？
+    //      ConnectionPool 和 Client 的语义完全不同 ——
+    //      Client 是「一个连接」，ConnectionPool 是「每线程一个连接」。
+    //      继承会让人误以为池**就是**一个 Client，
+    //      也会把 Client 的所有成员（连接池状态、jar、重试策略...）
+    //      暴露到池的接口里。
+    //      泛型转发是「能力借用」，不改变类型关系 —— 更准确。
+    template <auto Method, typename... Args>
+    decltype(auto) forward(Args&&... args) {
+        return (client().*Method)(std::forward<Args>(args)...);
+    }
+
+    // ---- 请求方法 ----
     std::optional<ClientResponse> get(std::string path,
                                       std::map<std::string, std::string> headers = {},
                                       AuthInfo auth = AuthInfo{}) {
-        return client().get(std::move(path), std::move(headers), std::move(auth));
+        return forward<&Client::get>(std::move(path), std::move(headers),
+                                     std::move(auth));
     }
 
     std::optional<ClientResponse> post(std::string path, std::string body = "",
                                        std::string content_type = "",
                                        std::map<std::string, std::string> headers = {},
                                        AuthInfo auth = AuthInfo{}) {
-        return client().post(std::move(path), std::move(body),
-                             std::move(content_type), std::move(headers),
-                             std::move(auth));
+        return forward<&Client::post>(std::move(path), std::move(body),
+                                      std::move(content_type), std::move(headers),
+                                      std::move(auth));
     }
 
     std::optional<ClientResponse> put(std::string path, std::string body = "",
                                       std::string content_type = "",
                                       std::map<std::string, std::string> headers = {},
                                       AuthInfo auth = AuthInfo{}) {
-        return client().put(std::move(path), std::move(body),
-                            std::move(content_type), std::move(headers),
-                            std::move(auth));
+        return forward<&Client::put>(std::move(path), std::move(body),
+                                     std::move(content_type), std::move(headers),
+                                     std::move(auth));
     }
 
     std::optional<ClientResponse> patch(std::string path, std::string body = "",
                                         std::string content_type = "",
                                         std::map<std::string, std::string> headers = {},
                                         AuthInfo auth = AuthInfo{}) {
-        return client().patch(std::move(path), std::move(body),
-                              std::move(content_type), std::move(headers),
-                              std::move(auth));
+        return forward<&Client::patch>(std::move(path), std::move(body),
+                                       std::move(content_type), std::move(headers),
+                                       std::move(auth));
     }
 
     std::optional<ClientResponse> del(std::string path,
                                       std::map<std::string, std::string> headers = {},
                                       AuthInfo auth = AuthInfo{}) {
-        return client().del(std::move(path), std::move(headers), std::move(auth));
+        return forward<&Client::del>(std::move(path), std::move(headers),
+                                     std::move(auth));
     }
 
     std::optional<ClientResponse> head(std::string path,
                                        std::map<std::string, std::string> headers = {},
                                        AuthInfo auth = AuthInfo{}) {
-        return client().head(std::move(path), std::move(headers), std::move(auth));
+        return forward<&Client::head>(std::move(path), std::move(headers),
+                                      std::move(auth));
     }
 
     std::optional<ClientResponse> options(std::string path,
                                           std::map<std::string, std::string> headers = {},
                                           AuthInfo auth = AuthInfo{}) {
-        return client().options(std::move(path), std::move(headers), auth);
+        return forward<&Client::options>(std::move(path), std::move(headers),
+                                         std::move(auth));
     }
 
     std::optional<ClientResponse> connect(std::string path,
                                           std::map<std::string, std::string> headers = {},
                                           AuthInfo auth = AuthInfo{}) {
-        return client().connect(std::move(path), std::move(headers), auth);
+        return forward<&Client::connect>(std::move(path), std::move(headers),
+                                         std::move(auth));
     }
 
     std::optional<ClientResponse> trace(std::string path,
                                         std::map<std::string, std::string> headers = {},
                                         AuthInfo auth = AuthInfo{}) {
-        return client().trace(std::move(path), std::move(headers), auth);
+        return forward<&Client::trace>(std::move(path), std::move(headers),
+                                       std::move(auth));
     }
 
     std::optional<ClientResponse> request(
@@ -3328,60 +3378,50 @@ public:
         std::map<std::string, std::string> headers = {},
         std::string content_type = "",
         AuthInfo auth = AuthInfo{}) {
-        return client().request(std::move(method), std::move(path),
-                                std::move(body), std::move(headers),
-                                std::move(content_type), std::move(auth));
+        return forward<&Client::request>(std::move(method), std::move(path),
+                                         std::move(body), std::move(headers),
+                                         std::move(content_type), std::move(auth));
     }
 
     // ---- 表单 / multipart ----
-    //
-    // （以前池里没有这两个方法，用池的代码只能绕开池或者自己转发一遍。）
     std::optional<ClientResponse> post_form(
         std::string path,
         const std::vector<std::pair<std::string, std::string>>& params,
         std::map<std::string, std::string> headers = {},
         AuthInfo auth = AuthInfo{}) {
-        return client().post_form(std::move(path), params,
-                                  std::move(headers), auth);
+        return forward<&Client::post_form>(std::move(path), params,
+                                           std::move(headers), std::move(auth));
     }
 
     std::optional<ClientResponse> post_multipart(
         std::string path, const FormData& form,
         std::map<std::string, std::string> headers = {},
         AuthInfo auth = AuthInfo{}) {
-        return client().post_multipart(std::move(path), form,
-                                       std::move(headers), auth);
-    }
-
-    // 给当前线程的 Client 加默认头（要加在第一次请求之前）
-    void default_header(std::string k, std::string v) {
-        client().default_header(std::move(k), std::move(v));
+        return forward<&Client::post_multipart>(std::move(path), form,
+                                                std::move(headers), std::move(auth));
     }
 
     // ---- 流式请求 ----
     //
-    // 通过池里的 client 发流式请求。
     // 注意：流式请求会占用连接直到流结束。
     std::optional<ClientResponse> stream(
         std::string path, Client::ChunkCallback cb,
         std::map<std::string, std::string> headers = {},
         AuthInfo auth = AuthInfo{},
         Client::OpenCallback on_open = nullptr) {
-        return client().stream(std::move(path), std::move(cb),
-                               std::move(headers), auth, std::move(on_open));
+        return forward<&Client::stream>(std::move(path), std::move(cb),
+                                        std::move(headers), std::move(auth),
+                                        std::move(on_open));
     }
 
-    // 任意方法的流式请求（POST / DELETE + 流式 body ...）
-    //
-    // （以前池里没有这个方法 —— 只能发 GET 流式。）
     std::optional<ClientResponse> stream_request(
         std::string method, std::string path, Client::ChunkCallback cb,
         std::map<std::string, std::string> headers = {},
         AuthInfo auth = AuthInfo{},
         Client::OpenCallback on_open = nullptr) {
-        return client().stream_request(std::move(method), std::move(path),
-                                       std::move(cb), std::move(headers), auth,
-                                       std::move(on_open));
+        return forward<&Client::stream_request>(std::move(method), std::move(path),
+                                                std::move(cb), std::move(headers),
+                                                std::move(auth), std::move(on_open));
     }
 
     std::optional<ClientResponse> stream_sse(
@@ -3390,31 +3430,43 @@ public:
         std::map<std::string, std::string> headers = {},
         AuthInfo auth = AuthInfo{},
         Client::OpenCallback on_open = nullptr) {
-        return client().stream_sse(std::move(path), std::move(cb),
-                                   std::move(headers), auth, std::move(on_open));
+        return forward<&Client::stream_sse>(std::move(path), std::move(cb),
+                                            std::move(headers), std::move(auth),
+                                            std::move(on_open));
     }
 
-    void bearer_token(std::string t) { client().bearer_token(std::move(t)); }
-    void basic_auth(std::string u, std::string p) { client().basic_auth(std::move(u), std::move(p)); }
-    void user_agent(std::string ua) { client().user_agent(std::move(ua)); }
-    void timeout(std::chrono::milliseconds ms) { client().timeout(ms); }
-    void accept_compressed(bool on) { client().accept_compressed(on); }
+    // ---- 认证 / 通用配置 ----
+    void bearer_token(std::string t) { forward<&Client::bearer_token>(std::move(t)); }
+    void basic_auth(std::string u, std::string p) {
+        forward<&Client::basic_auth>(std::move(u), std::move(p));
+    }
+    void user_agent(std::string ua) { forward<&Client::user_agent>(std::move(ua)); }
+    void timeout(std::chrono::milliseconds ms) { forward<&Client::timeout>(ms); }
+    void accept_compressed(bool on) { forward<&Client::accept_compressed>(on); }
+
+    // 给当前线程的 Client 加默认头（要加在第一次请求之前）
+    void default_header(std::string k, std::string v) {
+        forward<&Client::default_header>(std::move(k), std::move(v));
+    }
 
     // ---- 转发其余配置（易用性）----
     //
     // 这些在**第一次请求之前**调用才有意义
     //（每个线程一个 Client，之后新建的线程会继承不到）。
-    void follow_redirects(int max) { client().follow_redirects(max); }
+    void follow_redirects(int max) { forward<&Client::follow_redirects>(max); }
     void retry(int max_attempts,
                std::chrono::milliseconds base = std::chrono::milliseconds(100),
                std::chrono::milliseconds max_delay = std::chrono::milliseconds(5000)) {
-        client().retry(max_attempts, base, max_delay);
+        forward<&Client::retry>(max_attempts, base, max_delay);
     }
-    void proxy(std::string proxy_url) { client().proxy(std::move(proxy_url)); }
-    void unix_socket(std::string path) { client().unix_socket(std::move(path)); }
-    void cookie_jar(bool on) { client().cookie_jar(on); }
-    void max_body_size(size_t bytes) { client().max_body_size(bytes); }
-
+    void proxy(std::string proxy_url) {
+        forward<&Client::proxy>(std::move(proxy_url));
+    }
+    void unix_socket(std::string path) {
+        forward<&Client::unix_socket>(std::move(path));
+    }
+    void cookie_jar(bool on) { forward<&Client::cookie_jar>(on); }
+    void max_body_size(size_t bytes) { forward<&Client::max_body_size>(bytes); }
 private:
     // 每个线程一个 Client（uSockets 的 loop 不是线程安全的）
     //

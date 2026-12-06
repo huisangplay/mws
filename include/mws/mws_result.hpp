@@ -312,9 +312,15 @@ inline ApiError unprocessable_entity(std::string message) {
 }
 
 // 旧名（别名）—— 保留兼容性
+//
+// ⚠️ 已废弃 —— 请用 unprocessable_entity()。
+//    用 [[deprecated]] 是为了让编译器主动提醒，
+//    而不是让新代码继续用旧名字 —— 那样「旧名」就永远删不掉。
+[[deprecated("use unprocessable_entity() instead")]]
 inline ApiError unprocessable(std::string code, std::string message) {
     return unprocessable_entity(std::move(code), std::move(message));
 }
+[[deprecated("use unprocessable_entity() instead")]]
 inline ApiError unprocessable(std::string message) {
     return unprocessable_entity(std::move(message));
 }
@@ -351,9 +357,13 @@ inline ApiError internal_error(std::string message) {
 }
 
 // 旧名（别名）—— 保留兼容性
+//
+// ⚠️ 已废弃 —— 请用 internal_error()。
+[[deprecated("use internal_error() instead")]]
 inline ApiError internal(std::string code, std::string message) {
     return internal_error(std::move(code), std::move(message));
 }
+[[deprecated("use internal_error() instead")]]
 inline ApiError internal(std::string message) {
     return internal_error(std::move(message));
 }
