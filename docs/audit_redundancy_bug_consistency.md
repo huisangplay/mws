@@ -344,6 +344,152 @@ sizeof(Result<int>) = 104
 
 ---
 
+## 五点五、第四轮扫描（继续找「手写了标准库已有的东西」）
+
+> 这一轮的扫描重点：**前几轮漏掉的地方**。
+> 之前的扫描主要盯着 `include/mws/*.hpp`，
+> 这次把 `include/logger.hpp`、`include/mws/mws_signal.hpp`、
+> `include/mws/mws_time.hpp` 也纳入了。
+
+### 1. `mws_signal.hpp` 的平台信号注册**重复了两份** 🔴
+
+**位置**：`include/mws/mws_signal.hpp`
+
+`ShutdownGuard::set()` 和 `on_shutdown()` 都需要**完全一样**的
+平台信号注册动作，但两边各写了一遍：
+
+```cpp
+#if defined(_WIN32)
+    ::SetConsoleCtrlHandler(&detail::ctrl_handler, TRUE);
+#else
+    struct sigaction sa;
+    sa.sa_handler = &detail::handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
+    ::sigaction(SIGHUP, &sa, nullptr);
+#endif
+```
+
+> ⚠️ 风险：改一处（比如加一个信号 `SIGQUIT`）忘了另一处 ->
+>   `on_shutdown()` 注册的回调收不到 `SIGQUIT`，
+>   而 `ShutdownGuard::set()` 注册的能收到 —— **静默分叉**。
+>   而且这个分叉只在「两种注册方式混用」时才显形，极难发现。
+
+**修复**：抽成 `detail::install_signal_handlers()`，两边共用。
+
+```cpp
+inline void install_signal_handlers() {
+#if defined(_WIN32)
+    ::SetConsoleCtrlHandler(&ctrl_handler, TRUE);
+#else
+    struct sigaction sa;
+    sa.sa_handler = &handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
+    ::sigaction(SIGHUP, &sa, nullptr);
+#endif
+}
+```
+
+### 2. `mws_time.hpp` 的 `add()` 把亚秒偏移**截断**掉了 🟡
+
+**位置**：`include/mws/mws_time.hpp`
+
+```cpp
+[[nodiscard]] inline sys_time add(sys_time t, Duration d) noexcept {
+    return t + std::chrono::duration_cast<seconds>(d);   // <- 向零截断
+}
+```
+
+`Duration` 的基准单位是**毫秒**（明确支持亚秒精度），
+但 `duration_cast` 是**向零截断**：
+
+| 偏移 | 改造前 | 改造后（四舍五入） |
+|---|---|---|
+| `+500ms` | +0 秒 | **+1 秒** |
+| `+1500ms` | +1 秒 | **+2 秒** |
+| `-500ms` | 0 秒 | **-1 秒** |
+
+> 💡 **为什么四舍五入比截断好**：
+> 截断是**系统性地往零靠**，误差总是单向累积的；
+> 四舍五入的误差是**双向的、有界的**（最大 0.5 秒）。
+
+**修复**：手动四舍五入，并做**溢出防护**：
+
+```cpp
+constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+
+int64_t rounded = 0;
+if (ms > kMax - 500)      rounded = ms / 1000;   // 接近上界：不加 500
+else if (ms < kMin + 500) rounded = ms / 1000;   // 接近下界：不减 500
+else if (ms >= 0)         rounded = (ms + 500) / 1000;
+else                      rounded = (ms - 500) / 1000;
+return t + seconds{rounded};
+```
+
+> ⚠️ 溢出防护不是可选项：直接写 `(ms + 500) / 1000`
+> 在 `ms == INT64_MAX` 时会**有符号溢出**（UB）。
+> 边界值已加进回归测试。
+
+**回归测试**：`tests/time_test.cpp` 新增 `test_add_rounding()`（14 条断言）。
+
+> 💡 **变异测试验证**：把实现改回原来的 `duration_cast<seconds>` 后，
+> 新测试**失败 7 条** —— 证明它真的能抓住这个回归。
+
+### 3. `mws_time.hpp` 的头注释与实际 API **不符** 🟡
+
+文件头写着：
+
+```cpp
+//     mws::time::parse_duration("2h30m")      -> 150 分钟
+//     mws::time::format_duration(std::chrono::seconds(90)) -> "1m30s"
+```
+
+两处都不对：
+
+1. `parse_duration("2h30m")` 返回的是**毫秒**（`9000000`），不是「150 分钟」
+2. `format_duration` 收的是 `Duration`（毫秒基准），
+   `std::chrono::seconds(90)` **根本编译不过**（不同 duration 类型不能隐式转换）
+
+**修复**：改成准确的说明，并明确标注 `Duration` 的单位是毫秒。
+
+### 4. `Res::redirect()` / `SseSession::id()` / `retry()` 的**多次临时分配** 🟢
+
+```cpp
+// 改造前 —— 每次至少 2 次堆分配
+send_raw(std::string("Redirecting to ") + std::string(location));  // 3 次
+write("id: " + std::string(v) + "\n\n");                            // 2 次
+write("retry: " + std::to_string(ms.count()) + "\n\n");            // 2 次
+```
+
+`"字面量" + std::string` 这个写法会先构造一个临时 `std::string`（拷贝字面量），
+再和右边那个拼接 —— 全是多余的中间对象。
+
+**修复**：改成「先 reserve 一次容量，再 append」——**一次分配**：
+
+```cpp
+std::string body;
+body.reserve(std::string_view("Redirecting to ").size() + location.size());
+body.append("Redirecting to ");
+body.append(location);
+send_raw(body);
+```
+
+> ⚠️ 这三个都是**线上协议字节**（响应体 / SSE 帧），
+> 所以改了必须保证输出**逐字节相同**。
+> 已在 `tests/stream_test.cpp` 加回归用例（`12b` / `12c`）锁死格式。
+
+> 💡 顺带确认：`sse::format_event()` 和 JSON 的 `json_write()`
+> **早就用了** `reserve` + `append` / `+=` 的写法 ——
+> 说明这个优化方向在本库里是一致的，只是这三处漏了。
+
+---
+
 ## 六、验证
 
 ```

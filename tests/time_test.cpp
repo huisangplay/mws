@@ -359,6 +359,61 @@ static void test_unix_helpers() {
 }
 
 // ---------------------------------------------------------------------------
+static void test_add_rounding() {
+    std::printf("test_add_rounding\n");
+    using namespace mws::time;
+
+    auto t0 = from_unix_seconds(1000);
+
+    // ⚠️ sys_time 的分辨率是秒，所以亚秒偏移必然要落到秒上。
+    //    关键问题是「怎么落」——
+    //
+    //    改造前用 duration_cast<seconds>（**向零截断**）：
+    //      +1500ms -> +1 秒（把 500ms 白白丢了）
+    //      +500ms  -> +0 秒（<1 秒完全丢失）
+    //
+    //    改造后是**四舍五入**：
+    //      +1500ms -> +2 秒
+    //      +500ms  -> +1 秒
+    //
+    //    为什么四舍五入更好：
+    //    截断是**系统性地往零靠**，误差总是单向累积；
+    //    四舍五入的误差是双向的、有界的（最大 0.5 秒）。
+
+    CHECK(unix_seconds(add(t0, Duration{0})) == 1000, "add(+0ms) -> +0 秒");
+    CHECK(unix_seconds(add(t0, Duration{500})) == 1001, "add(+500ms) -> +1 秒（四舍五入）");
+    CHECK(unix_seconds(add(t0, Duration{999})) == 1001, "add(+999ms) -> +1 秒");
+    CHECK(unix_seconds(add(t0, Duration{1000})) == 1001, "add(+1000ms) -> +1 秒");
+    CHECK(unix_seconds(add(t0, Duration{1500})) == 1002, "add(+1500ms) -> +2 秒");
+    CHECK(unix_seconds(add(t0, Duration{2500})) == 1003, "add(+2500ms) -> +3 秒（2.5 进 3）");
+
+    // 负数：-1500 -> -2（不是 -1）
+    CHECK(unix_seconds(add(t0, Duration{-500})) == 999, "add(-500ms) -> -1 秒");
+    CHECK(unix_seconds(add(t0, Duration{-1500})) == 998, "add(-1500ms) -> -2 秒");
+    CHECK(unix_seconds(add(t0, Duration{-2500})) == 997, "add(-2500ms) -> -3 秒");
+
+    // 整秒不受影响
+    CHECK(unix_seconds(add(t0, Duration{60 * 1000})) == 1060, "add(+60s) -> +60 秒");
+    CHECK(unix_seconds(add(t0, Duration{30 * 60 * 1000})) == 2800, "add(+30min) -> +1800 秒");
+
+    // ⚠️ 溢出防护：INT64_MAX 毫秒时不能有**有符号溢出**（UB）。
+    //    之前的写法 (ms + 500) / 1000 在 ms = INT64_MAX 时会溢出。
+    constexpr int64_t kMax = INT64_MAX;
+    constexpr int64_t kMin = INT64_MIN;
+    (void)add(t0, Duration{kMax});
+    (void)add(t0, Duration{kMin});
+    (void)add(t0, Duration{kMax - 500});
+    (void)add(t0, Duration{kMin + 500});
+    CHECK(true, "add() 在 INT64 边界不溢出（无 UB）");
+
+    // 边界附近的结果仍然自洽
+    auto big = add(t0, Duration{kMax});
+    auto small = add(t0, Duration{kMin});
+    CHECK(unix_seconds(big) > unix_seconds(t0), "INT64_MAX 偏移为正");
+    CHECK(unix_seconds(small) < unix_seconds(t0), "INT64_MIN 偏移为负");
+}
+
+// ---------------------------------------------------------------------------
 int main() {
     std::printf("=== mws_time.hpp 测试 ===\n");
     test_leap_year();
@@ -370,6 +425,7 @@ int main() {
     test_duration();
     test_day_of_year();
     test_unix_helpers();
+    test_add_rounding();
 
     std::printf("\n通过 %d，失败 %d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

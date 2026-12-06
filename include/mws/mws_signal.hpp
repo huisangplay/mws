@@ -239,6 +239,30 @@ inline void ensure_platform_init() {
 #endif
 }
 
+// 安装平台信号处理器。
+//
+// ⚠️ 为什么抽出来：
+//    ShutdownGuard::set() 和 on_shutdown() 都需要**完全一样**的注册动作，
+//    以前两边各写了一遍 —— 改一处（比如加一个信号）忘了另一处，
+//    就会出现「on_shutdown() 注册的回调收不到某个信号」的静默分叉。
+//
+//    幂等：重复调用是安全的（set 同一个 handler 只是覆盖）。
+inline void install_signal_handlers() {
+#if defined(_WIN32)
+    // Windows 的 SetConsoleCtrlHandler 是唯一能优雅处理 Ctrl+C 的方式。
+    // std::signal 在 Windows 上对 SIGINT 的支持很不靠谱（进程可能直接被杀）。
+    ::SetConsoleCtrlHandler(&ctrl_handler, TRUE);
+#else
+    struct sigaction sa;
+    sa.sa_handler = &handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
+    ::sigaction(SIGHUP, &sa, nullptr);
+#endif
+}
+
 }  // namespace detail
 
 // 注册退出回调。
@@ -284,19 +308,8 @@ public:
             detail::g_ran.store(false, std::memory_order_release);
         }
 
-#if defined(_WIN32)
-        // Windows 的 SetConsoleCtrlHandler 是唯一能优雅处理 Ctrl+C 的方式。
-        // std::signal 在 Windows 上对 SIGINT 的支持很不靠谱（进程可能直接被杀）。
-        ::SetConsoleCtrlHandler(&detail::ctrl_handler, TRUE);
-#else
-        struct sigaction sa;
-        sa.sa_handler = &detail::handler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_RESTART;
-        ::sigaction(SIGINT, &sa, nullptr);
-        ::sigaction(SIGTERM, &sa, nullptr);
-        ::sigaction(SIGHUP, &sa, nullptr);
-#endif
+        // ⭐ 平台信号注册只有一份实现（在 detail::install_signal_handlers）
+        detail::install_signal_handlers();
     }
 
     // 显式注销回调
@@ -414,17 +427,8 @@ private:
         detail::g_ran.store(false, std::memory_order_release);
     }
 
-#if defined(_WIN32)
-    ::SetConsoleCtrlHandler(&detail::ctrl_handler, TRUE);
-#else
-    struct sigaction sa;
-    sa.sa_handler = &detail::handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESTART;
-    ::sigaction(SIGINT, &sa, nullptr);
-    ::sigaction(SIGTERM, &sa, nullptr);
-    ::sigaction(SIGHUP, &sa, nullptr);
-#endif
+    // ⭐ 平台信号注册只有一份实现（和 ShutdownGuard::set() 共用）
+    detail::install_signal_handlers();
 
     // 返回一个「不持有所有权」的 guard：
     // my_seq_ == 0 -> 析构时什么都不做（不会误注销回调）

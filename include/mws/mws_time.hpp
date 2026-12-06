@@ -32,8 +32,13 @@
 // 提供什么
 //
 //   时长（duration）解析 / 格式化
-//     mws::time::parse_duration("2h30m")      -> 150 分钟
-//     mws::time::format_duration(std::chrono::seconds(90)) -> "1m30s"
+//
+//     mws::time::parse_duration("2h30m")      -> 9000000 毫秒（= 150 分钟）
+//     mws::time::format_duration(mws::time::Duration{90000}) -> "1m 30s"
+//
+//     ⚠️ Duration 的基准单位是**毫秒**（不是秒）——
+//        传 std::chrono::seconds(90) 编译不过（不同 duration 类型不能隐式转换）。
+//        要用秒就写 Duration{90000}，或者用 duration_cast。
 //
 //   HTTP 日期（IMF-fixdate）
 //     mws::time::format_http(now)             -> "Sun, 06 Nov 1994 08:49:37 GMT"
@@ -67,6 +72,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -821,8 +827,42 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
 // ===========================================================================
 
 // 安全的偏移：加一个 duration 到时间点
+//
+// ⚠️ sys_time 的分辨率是**秒**（duration 固定为 seconds），
+//    所以亚秒部分必然会丢。这里做**四舍五入**而不是截断 ——
+//
+//    截断的话：add(t, 1500ms) -> +1 秒（把 500ms 白白丢了）
+//    四舍五入：add(t, 1500ms) -> +2 秒（更接近真实偏移）
+//
+//    负面情况同理：add(t, -1500ms) -> -2 秒（而不是 -1 秒）。
+//
+//    为什么用 round 而不是 trunc：
+//    「等了 1.5 秒」比「等了 1 秒」更接近用户的预期；
+//    而截断是**系统性地往零靠**，误差总是单向累积的。
 [[nodiscard]] inline sys_time add(sys_time t, Duration d) noexcept {
-    return t + std::chrono::duration_cast<seconds>(d);
+    // duration_cast 会先截断到秒，这里得自己先四舍五入到毫秒。
+    auto ms = std::chrono::duration_cast<milliseconds>(d).count();
+
+    // 四舍五入到秒（毫秒 -> 秒）。
+    //
+    // ⚠️ 溢出防护：
+    //    直接写 (ms + 500) / 1000 在 ms 接近 INT64_MAX 时会**有符号溢出**（UB）。
+    //    所以先判断 magnitude，再决定加不加 500。
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+
+    int64_t rounded = 0;
+    if (ms > kMax - 500) {
+        // 接近上界：直接除，截断即可（反正已经到头了）
+        rounded = ms / 1000;
+    } else if (ms < kMin + 500) {
+        rounded = ms / 1000;
+    } else if (ms >= 0) {
+        rounded = (ms + 500) / 1000;
+    } else {
+        rounded = (ms - 500) / 1000;
+    }
+    return t + seconds{rounded};
 }
 
 // 现在 + duration

@@ -78,6 +78,26 @@ int main() {
         sse->done();
     });
 
+    // ---- SSE retry 帧 ----
+    // ⚠️ 回归用例：SseSession::retry() 原来用
+    //    write("retry: " + std::to_string(ms.count()) + "\n\n")
+    //    改造成了 reserve + append（少两次临时分配）——
+    //    输出必须**逐字节相同**。
+    srv.get("/sse_retry", [](const Req&, Res& res) {
+        auto sse = res.sse();
+        if (!sse) return;
+        sse->retry(std::chrono::milliseconds(3000));
+        sse->done();
+    });
+
+    // ---- 重定向（服务端）----
+    // ⚠️ 回归用例：Res::redirect() 的响应体原来是
+    //    send_raw(std::string("Redirecting to ") + std::string(location))
+    //    改造成了 reserve + append —— 输出必须**逐字节相同**。
+    srv.get("/go", [](const Req&, Res& res) {
+        res.redirect("/target");
+    });
+
     // ---- SSE（持续推送，测客户端断开）----
     srv.get("/sse_stream", [](const Req&, Res& res) {
         auto sse = res.sse();
@@ -224,6 +244,32 @@ int main() {
               "SSE id 帧");
         check(res && res->body.find(": ping\n\n") != std::string::npos,
               "SSE 注释帧");
+    }
+
+    // 12b. SSE retry 帧（回归用例 —— 改造前后必须逐字节相同）
+    {
+        auto res = cli.get("/sse_retry");
+        check(res && res->status == 200, "SSE retry 200");
+        // 原始实现：write("retry: " + std::to_string(3000) + "\n\n")
+        check(res && res->body.find("retry: 3000\n\n") != std::string::npos,
+              "SSE retry 帧内容正确");
+    }
+
+    // 12c. 服务端重定向的响应体（回归用例 —— 改造前后必须逐字节相同）
+    {
+        // ⚠️ 必须关掉自动跟随 —— 默认 max_redirects_ = 3，
+        //    会跟到 /target 去（那里没有路由），拿到的就不是 302 了。
+        Client noredir(kBase);
+        noredir.follow_redirects(0);
+        auto res = noredir.get("/go");
+        check(res && res->status == 302, "重定向状态码 302");
+        check(res && res->header("location") == "/target", "Location 头正确");
+        // 原始实现：std::string("Redirecting to ") + std::string(location)
+        check(res && res->body == "Redirecting to /target",
+              "重定向响应体逐字节相同");
+        check(res && res->header("content-type").find("text/plain") !=
+                  std::string_view::npos,
+              "重定向 Content-Type");
     }
 
     // 13. SSE 持续推送（客户端提前断开不应崩溃）

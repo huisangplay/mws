@@ -1548,12 +1548,27 @@ public:
     //
     // 注意：按 SSE 规范，id 之后必须跟一个空行才会被「提交」。
     void id(std::string_view v) {
-        write("id: " + std::string(v) + "\n\n");
+        // ⚠️ 用 reserve + append，而不是 "id: " + std::string(v) + "\n\n"：
+        //    后者是「const char* + std::string」-> 先构造一个临时 string，
+        //    再 + std::string(v) 又构造一个，再拼接 —— 至少两次堆分配。
+    std::string buf;
+        buf.reserve(4 + v.size() + 2);
+        buf.append("id: ");
+        buf.append(v);
+        buf.append("\n\n");
+        write(buf);
     }
 
     // ---- 设置重连间隔（毫秒）----
     void retry(std::chrono::milliseconds ms) {
-        write("retry: " + std::to_string(ms.count()) + "\n\n");
+        // ⚠️ 同 id()：先 reserve 再 append，避免多次临时分配。
+        const auto count = ms.count();
+        std::string buf;
+        buf.reserve(7 + 20 + 2);
+        buf.append("retry: ");
+        buf.append(std::to_string(count));
+        buf.append("\n\n");
+        write(buf);
     }
 
     // ---- 注释 / 心跳 ----
@@ -2510,7 +2525,15 @@ class Res {
         status(code);
         header("location", location);
         type(mime::TEXT);
-        send_raw(std::string("Redirecting to ") + std::string(location));
+        // ⚠️ 用 append 而不是 std::string("...") + std::string(location)：
+        //    后者会构造**两个**临时 string（一次字面量拷贝 + 一次 location 拷贝），
+        //    再做一次拼接 —— 至少两次堆分配。
+        //    这里先 reserve 一次容量，再直接追加 —— 一次分配。
+        std::string body;
+        body.reserve(std::string_view("Redirecting to ").size() + location.size());
+        body.append("Redirecting to ");
+        body.append(location);
+        send_raw(body);
         return *this;
     }
 
