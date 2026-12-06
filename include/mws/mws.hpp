@@ -6595,6 +6595,29 @@ private:
 
         routes_.push_back(std::move(e));
         add_to_matcher(routes_.back());
+
+        // ---- 记住「用户自己注册过 HEAD 路由」----
+        //
+        // ⚠️ 为什么需要记这个：
+        //   setup_app() 里，兜底路由（fallback）会注册一个
+        //   `app_->head("/*", catch_all)` —— 让 HEAD 请求也能走到兜底。
+        //
+        //   但 uWS 的 HttpRouter::add() 开头是：
+        //       remove(methods[0], pattern, priority);
+        //   —— **先删掉同 pattern 的旧 handler**。
+        //
+        //   所以如果用户注册过 `srv.head("/*", handler)`，
+        //   兜底路由的 head("/*") 会把用户的**覆盖掉**：
+        //   HEAD 请求全跑到兜底 -> 404。
+        //
+        //   （GET 路由不受影响：GET 同时注册 head(pattern)，
+        //     但那是不同的 pattern。）
+        //
+        // 记录下来，setup_app 时只在**用户没注册过 HEAD 路由**的情况下
+        // 才装兜底的 head("/*")。
+        if (routes_.back().method == "HEAD") {
+            has_user_head_route_ = true;
+        }
     }
 
     // 单个尾参：按类型分派。
@@ -6958,10 +6981,25 @@ private:
             });
 
             // HEAD 也走兜底 / 自定义方法的 catch-all
-            app_->head("/*", [catch_all](uWS::HttpResponse<false>* res,
-                                        uWS::HttpRequest* req) {
-                catch_all(res, req, /*is_head=*/true);
-            });
+            //
+            // ⚠️ 只有在用户**没有**自己注册过 HEAD 路由时才装这个。
+            //
+            // uWS 的 HttpRouter::add() 开头是：
+            //     remove(methods[0], pattern, priority);
+            // —— 先删掉同 pattern 的旧 handler。
+            //
+            // 所以如果用户注册过 `srv.head("/*", handler)`，
+            // 这里再注册 head("/*") 会把用户的**覆盖掉**，
+            // 导致 HEAD 请求全跑到兜底 -> 404。
+            //
+            // （GET 路由不受影响：GET 会同时注册 head(pattern)，
+            //   但 pattern 不同，不会互相 remove。）
+            if (!has_user_head_route_) {
+                app_->head("/*", [catch_all](uWS::HttpResponse<false>* res,
+                                            uWS::HttpRequest* req) {
+                    catch_all(res, req, /*is_head=*/true);
+                });
+            }
         }
         // ---- WebSocket 路由 ----
         // ws 和 http 是两套独立的路由表，最后统一注册。
@@ -7886,6 +7924,14 @@ private:
     Handler fallback_;
     BodyHandler fallback_body_;
     bool fallback_wants_body_ = false;
+    // 用户是否自己注册过 HEAD 路由。
+    //
+    // 兜底路由会注册 `head("/*")` 让 HEAD 请求也能走到兜底，
+    // 但 uWS 的 add() 会先 remove 同 pattern 的旧 handler ——
+    // 会把用户注册的 `srv.head("/*")` 覆盖掉（HEAD 请求全 404）。
+    //
+    // 所以记下来，setup_app 时只在用户没注册过 HEAD 路由时才装兜底的 HEAD。
+    bool has_user_head_route_ = false;
     ThreadPool pool_;
     // 请求体大小上限（0 = 不限制），默认 8 MB
     size_t max_body_ = 8 * 1024 * 1024;

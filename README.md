@@ -503,6 +503,20 @@ srv.fallback([](const Req& req, Res& res) {
 });
 ```
 
+> **兜底路由与 HEAD 路由的关系**
+>
+> `srv.fallback(...)` 会额外注册一个 `HEAD /*` 兜底入口（让 HEAD 请求也能拿到 404）。
+> 如果你**自己**注册过 `srv.head("/*", handler)`，框架会保留你的路由、不再装兜底入口 ——
+> 否则兜底入口会把你的 HEAD 路由**顶掉**（HEAD 请求全变 404，GET 却正常）。
+>
+> 也就是说：静态文件服务这样写是安全的 ——
+>
+> ```cpp
+> srv.get("/*", handler);    // 静态文件
+> srv.head("/*", handler);   // HEAD 也返回文件头
+> srv.fallback(...);         // 兜底 —— 不会顶掉上面两个
+> ```
+
 ### 3.8 流式响应
 
 ```cpp

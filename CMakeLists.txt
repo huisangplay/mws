@@ -537,8 +537,10 @@ mws_add_test(middleware_chain_test tests/middleware_chain_test.cpp)
 mws_add_test(next_test tests/next_test.cpp)
 # 延迟响应模式回归测试（Around 切面在 next() 之后改 header 必须生效）
 mws_add_test(deferred_test tests/deferred_test.cpp)
-# 静态文件挂载优先级回归测试（通配路由不能顶掉兜底路由）
-mws_add_test(static_files_test tests/static_files_test.cpp)
+  # 静态文件挂载优先级回归测试（通配路由不能顶掉兜底路由）
+  mws_add_test(static_files_test tests/static_files_test.cpp)
+  # 兜底路由与 HEAD 路由的冲突回归测试（fallback 不能覆盖用户的 head("/*")）
+  mws_add_test(fallback_head_test tests/fallback_head_test.cpp)
 # HTTP 协议工具测试（Content-Type / Range / ETag / 数值解析）
 mws_add_test(http_test tests/http_test.cpp)
 # 带类型取值测试（query_int / header_int / param_int ...）
