@@ -638,6 +638,65 @@ add_custom_target(release_fast
 )
 
 # ===========================================================================
+# 文档自检 target —— 校验 README 里的代码示例真的能编译
+#
+#   cmake --build build --target docs_check
+#
+# 为什么需要它？
+#
+#   README 是这个项目唯一的门面文档，用户第一件事就是复制「快速开始」
+#   去编译。曾经 `Server::listen()` 这个方法根本不存在，示例却写着
+#   `srv.listen(...)` —— 用户第一分钟就撞上编译错误。
+#
+#   这个 target 把 README 里所有 ```cpp 代码块丢给编译器，
+#   完整程序（有 int main）必须编译通过。
+#
+# 同时注册成 ctest 的一个用例（docs_check_test），
+# 这样 `ctest` 就能同时守住「代码能编译」和「文档能编译」两条线。
+# ===========================================================================
+# find_program 对 PowerShell 的探测在 Windows 上不太灵
+# （pwsh.exe / powershell.exe 有时不在 PATH 的标准位置）。
+# 所以这里两个都试，并且额外检查几个常见安装路径。
+set(MWS_PWSH "")
+foreach(_cand pwsh powershell)
+  find_program(MWS_PWSH_${_cand} ${_cand})
+  if(MWS_PWSH_${_cand})
+    set(MWS_PWSH "${MWS_PWSH_${_cand}}")
+    break()
+  endif()
+endforeach()
+if(NOT MWS_PWSH)
+  # 常见的固定安装路径
+  foreach(_p
+      "C:/Program Files/PowerShell/7/pwsh.exe"
+      "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+    if(EXISTS "${_p}")
+      set(MWS_PWSH "${_p}")
+      break()
+    endif()
+  endforeach()
+endif()
+
+if(MWS_PWSH)
+  message(STATUS "docs_check: 用 ${MWS_PWSH}")
+  add_custom_target(docs_check
+    COMMAND ${MWS_PWSH} -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_docs.ps1
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    COMMENT "校验 README 代码示例能否编译"
+    VERBATIM
+  )
+
+  # 注册成 ctest 用例（和单元测试一起跑）
+  add_test(NAME docs_check_test
+           COMMAND ${MWS_PWSH} -ExecutionPolicy Bypass
+                   -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_docs.ps1)
+  set_tests_properties(docs_check_test PROPERTIES TIMEOUT 900)
+else()
+  message(STATUS "没找到 powershell / pwsh —— 跳过 docs_check target")
+endif()
+
+# ===========================================================================
 # 压测 target —— 跑所有 mws_add_bench 注册的压测
 #
 #   cmake --build build --target bench

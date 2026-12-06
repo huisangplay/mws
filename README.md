@@ -19,10 +19,10 @@
 
 ```
 cpp_web_demo/
-├── include/mws/      ← 18 个公开头文件（对外 API）
+├── include/mws/      ← 22 个公开头文件（对外 API）
 ├── include/logger.hpp ← 自研日志库（框架不依赖，可选）
 ├── vendor/           ← 本地化依赖（头文件 + 预编译静态库）—— 离线构建用
-├── tests/            ← 24 个测试程序
+├── tests/            ← 52 个测试源文件（ctest 注册 43 个）
 │   └── release/      ← 发布产物的冒烟测试（只用 build/release/ 编译）
 ├── examples/         ← 3 个演示程序
 ├── tools/            ← 辅助脚本（压测 / WS 客户端 / vendor 重建 / 发布打包 / include guard）
@@ -41,6 +41,7 @@ cpp_web_demo/
 | `mws_client.hpp` | HTTP 客户端：`Client` / `ConnectionPool` / 流式 / 压缩 / 重试 / 代理 | 客户端时 include |
 | `mws_client.hpp` 里的 `mws::http` | HTTP 协议辅助函数（cookie 匹配 / URL 解析 / Location 解析）—— 公开可复用 | 客户端时 include |
 | `mws_multipart.hpp` | multipart/form-data 增量解析器 + 流式落盘 | 用大文件上传时 include |
+| `mws_result.hpp` | 统一错误类型 `ApiError` / `Result<T>`（错误工厂 `Err::*`） | 服务端必需（`mws.hpp` 已内建） |
 | `mws_ws.hpp` | 服务端 WebSocket（主题 pub/sub、连接状态模板、子协议） | 用 WS 时 include |
 | `mws_ws_client.hpp` | 客户端 WebSocket（RFC 6455 握手 + 帧编解码 + 压缩） | 用 WS 客户端时 include |
 | `mws_sse.hpp` | SSE Hub：多订阅者广播 + Last-Event-ID 断线重连 | 用 SSE Hub 时 include |
@@ -58,6 +59,7 @@ cpp_web_demo/
 | `mws_decompress.hpp` | 内容解码（gzip / deflate / br / zstd，流式 + 一次性） | 内部（客户端已内建） |
 | `mws_str.hpp` | 内部共用的字符串工具（小写 / trim / base64 / 布尔解析） | 内部（`mws.hpp` 已内建） |
 | `mws_router.hpp` | 路由约束 / 元数据（OpenAPI JSON） | 内部（`mws.hpp` 已内建） |
+| `mws_tls.hpp` | 线程局部存储安全封装（规避 MinGW-w64 `thread_local` 析构崩溃） | 内部（`mws.hpp` 已内建） |
 
 `include/logger.hpp` 是自研的日志库（spdlog 风格），**框架不依赖它**。
 
@@ -109,8 +111,8 @@ int main() {
         res.text("hello, " + std::string(req.param("name")));
     });
 
-    srv.listen("0.0.0.0", 8080);
-    srv.run();
+    // run() = 绑定地址 + 进入事件循环（阻塞直到 stop()）
+    srv.run("0.0.0.0", 8080);
 }
 ```
 
@@ -1611,6 +1613,7 @@ cmake --build build
 | `bench` | 只跑压测（`load_test` / `sse_load_test`） |
 | `release` | 生成发布产物（单头文件 + 单静态库），并跑冒烟测试 |
 | `release_fast` | 同上，但跳过冒烟测试（调试生成流程时用） |
+| `docs_check` | 校验 README 里的代码示例真的能编译 |
 
 测试怎么跑见 [十、测试](#十测试)。
 
@@ -1741,7 +1744,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-**43 个单元测试**，约 80 秒跑完（Windows / MinGW GCC 16）。
+**43 个单元测试 + 1 个文档自检**，约 80 秒跑完（Windows / MinGW GCC 16）。
 
 `ctest` 会自动处理三类程序，**不用手工维护名单**：
 
@@ -1761,6 +1764,28 @@ ctest --test-dir build --output-on-failure
 > ```bash
 > cmake --build build --target bench
 > ```
+
+### 10.1.1 文档自检（README 示例能编译）
+
+```powershell
+cmake --build build --target docs_check
+# 或
+powershell -ExecutionPolicy Bypass -File tools/check_docs.ps1
+```
+
+README 是这个项目**唯一的门面文档**，用户第一件事就是复制「快速开始」去编译。
+所以这个检查会：
+
+1. 提取 README 里所有 ` ```cpp ` 代码块；
+2. 含 `int main` 的**完整程序** → 逐个丢给编译器，必须编译通过；
+3. **片段**（没有 `int main` 的示意代码）→ 把里面的 `srv.xxx(` / `res.xxx(` 等
+   方法名和框架的公开 API 名单比对，引用了不存在的方法就报错。
+
+> 这两条合起来能抓住「文档写了不存在的 API」这类问题。
+> 之前 README 的快速开始里就写着 `srv.listen(...)` —— `Server` 根本没有这个方法，
+> 用户第一分钟就撞上编译错误。现在这种问题会在 `ctest` 里直接挂掉。
+
+它同时注册成 ctest 用例（`docs_check_test`），所以 `ctest` 会自动守住这条线。
 
 ### 10.2 Windows 批量跑（带摘要）
 
