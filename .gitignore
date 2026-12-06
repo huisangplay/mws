@@ -1,6 +1,7 @@
 # ---- 构建产物 ----
 build/
 build_*/
+build-*/
 cmake-build-*/
 out/
 *.o

@@ -370,6 +370,23 @@ public:
         prune_dead_threads();
     }
 
+    // 清理已经结束的线程留下的缓冲。
+    //
+    // 为什么需要：短命线程（比如每请求一个线程的服务器）
+    // 会在 registered_ 里留下大量死记录。
+    //
+    // ⚠️ 正常情况下**不需要**它 ——
+    //    线程退出会通过 ThreadCtx 析构主动摘除登记 ✓
+    //    这里只是「兜底」（比如 ThreadCtx 析构时 owner 已经没了）。
+    //
+    //    flush_all_registered() 结尾也会调它。
+    //
+    // ✅ 公开：用户可能想主动回收（比如发现 registered_count() 一直涨）。
+    void prune_dead_threads() {
+        std::lock_guard<std::mutex> lk(reg_mtx_);
+        prune_dead_threads_locked();
+    }
+
 private:
     struct ThreadBuf {
         std::mutex mtx;
@@ -572,19 +589,6 @@ private:
             std::lock_guard<std::mutex> lk_reg(live->reg_mtx_);
             live->unregister_buf_locked(buf);
         }
-    }
-
-    // 清理已经结束的线程留下的缓冲。
-    //
-    // 为什么需要：短命线程（比如每请求一个线程的服务器）
-    // 会在 registered_ 里留下大量死记录。
-    //
-    // ⚠️ 正常情况下**不需要**它 ——
-    //    线程退出会通过 ThreadCtx 析构主动摘除登记 ✓
-    //    这里只是「兜底」（比如 ThreadCtx 析构时 owner 已经没了）。
-    void prune_dead_threads() {
-        std::lock_guard<std::mutex> lk(reg_mtx_);
-        prune_dead_threads_locked();
     }
 
     // prune_dead_threads 的无锁版本（调用方已经持有 reg_mtx_）

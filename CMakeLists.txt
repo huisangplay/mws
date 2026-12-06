@@ -630,6 +630,34 @@ mws_add_test(logger_level_test tests/logger_level_test.cpp)
 #     写时复制快照等边界）
 mws_add_test(logger_sink_test tests/logger_sink_test.cpp)
 
+# 属性测试（Property-Based Testing）/ 模糊测试
+#   —— 用**随机输入**验证数学不变量（编解码往返、dump 幂等、
+#      段数守恒、日期往返 ...），覆盖 25 万+ 随机样本。
+#   纯逻辑模块，不依赖网络，适合放进 CI 当回归网。
+mws_add_test(property_fuzz_test tests/property_fuzz_test.cpp)
+
+# 高争用并发竞态压力测试
+#   —— SSE 广播/订阅/断开三方竞态、限流器扣减 vs GC、
+#      AccessLogWriter 多线程写 vs prune、ThreadPool 提交 vs 关闭。
+mws_add_test(concurrency_stress_test tests/concurrency_stress_test.cpp)
+
+# 锁序检查器（替代 Windows 上不可用的 TSan）
+#   —— 静态检查 mutex 获取顺序，检测潜在死锁（AB-BA）。
+#
+# ⚠️ 必须定义 MWS_LOCK_CHECK ——
+#    否则 lock_order_checker.hpp 里的 MWS_TRACKED 宏会退化成普通
+#    std::mutex，检查器整个不生效 ——
+#    （测试里有「检查器确实生效了吗」的自检断言，会当场失败）
+mws_add_test(lock_order_test tests/lock_order_test.cpp)
+target_compile_definitions(lock_order_test PRIVATE MWS_LOCK_CHECK)
+
+# ⚠️ library_concurrency_test.cpp **不在这里注册** ——
+#    它需要插桩后的库（tools/instrument_locks.ps1 会生成
+#    build/instrumented/include/mws_lock_probe.hpp）。
+#    普通构建下没有这个头文件，会编译失败。
+#    单独跑它请用：
+#      powershell -File tools/verify_lock_checker.ps1
+
 
 # 调试构建（-O0 + 符号，用于 gdb）
 add_executable(client_test_dbg tests/client_test.cpp)
