@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_client.hpp —— HTTP/1.1 客户端（基于 uSockets，零额外依赖）
 //
 //   #include "mws_client.hpp"
@@ -835,7 +835,7 @@ public:
     int port() const { return port_; }
 
     // 当前 origin（"host:port"）—— 判断「是不是同一个服务」用
-    std::string origin() const {
+    [[nodiscard]] std::string origin() const {
         return host_ + ":" + std::to_string(port_);
     }
 
@@ -1383,7 +1383,7 @@ private:
         }
 
         // 这个响应本来就不应该有 body（RFC 9110 §15.4）
-        bool response_has_no_body() const {
+        [[nodiscard]] bool response_has_no_body() const {
             return status == 204 || status == 304 || (status / 100 == 1);
         }
 
@@ -2358,7 +2358,7 @@ private:
     }
 
     // ---- 生成 Cookie 请求头 ----
-    std::string build_cookie_header(const std::string& path) const {
+    [[nodiscard]] std::string build_cookie_header(const std::string& path) const {
         if (!cookie_jar_) return {};
         std::lock_guard<std::mutex> lk(jar_mtx_);
         if (jar_.empty()) return {};
@@ -3254,7 +3254,7 @@ public:
     //
     // 正常情况下等于「用过这个池、并且还活着的线程数」。
     // 池销毁后，登记的 Client 会全部析构（池是唯一所有者）。
-    size_t client_count() const {
+    [[nodiscard]] size_t client_count() const {
         std::lock_guard<std::mutex> lk(mtx_);
         return clients_.size();
     }

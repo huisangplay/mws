@@ -190,8 +190,9 @@ static int start_raw_server(std::vector<RawFrame> frames,
 //
 // WsClient 是「单线程 + 手动泵」模型 —— connect() 只泵到握手完成，
 // 之后必须自己调 poll()，数据才会被处理。
-static ws::WsClient* connect_and_pump(ws::WsClient& cli, int ms) {
-    cli.connect();
+  static ws::WsClient* connect_and_pump(ws::WsClient& cli, int ms) {
+      // 连接失败也继续泵 —— 有些用例就是要测「连不上」的行为。
+      (void)cli.connect();
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
     while (std::chrono::steady_clock::now() < deadline) {
         cli.poll();

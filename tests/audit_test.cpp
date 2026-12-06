@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // 全面自检：覆盖各功能的边界情况，用来发现 bug
 // ===========================================================================
 #include "mws.hpp"
@@ -128,7 +128,7 @@ int main() {
     mws::ws::SimpleWs ws(srv);
     ws.route("/ws", {
         .on_message = [](mws::ws::SimpleWs::Conn& c, std::string_view msg, bool) {
-            c.send_text(std::string("echo:") + std::string(msg));
+            (void)c.send_text(std::string("echo:") + std::string(msg));
         },
     });
 

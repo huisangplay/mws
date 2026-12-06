@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_ws.hpp —— WebSocket 支持（基于 uWebSockets）
 //
 //   #include "mws.hpp"
@@ -169,22 +169,22 @@ public:
         // ---- 发送 ----
 
         // 发送文本
-        SendResult send_text(std::string_view msg) {
+        [[nodiscard]] SendResult send_text(std::string_view msg) {
             return send(msg, uWS::OpCode::TEXT);
         }
 
         // 发送二进制
-        SendResult send_binary(std::string_view msg) {
+        [[nodiscard]] SendResult send_binary(std::string_view msg) {
             return send(msg, uWS::OpCode::BINARY);
         }
 
         // 发送任意类型
-        SendResult send(std::string_view msg, MsgType type) {
+        [[nodiscard]] SendResult send(std::string_view msg, MsgType type) {
             return send(msg, to_opcode(type));
         }
 
         // 发送并压缩（需要协商成功才有效）
-        SendResult send_compressed(std::string_view msg, MsgType type) {
+        [[nodiscard]] SendResult send_compressed(std::string_view msg, MsgType type) {
             if (!sock_) return SendResult::closed;
             auto st = sock_->send(msg, to_opcode(type),
                                   uWS::CompressFlags::COMPRESS);
@@ -238,11 +238,11 @@ public:
         //
         // 规则：publish 不会发给自己 —— uWS 的 TopicTree 在发布时
         // 会跳过 sender 本身（即使 sender 也订阅了该主题）。
-        bool subscribe(std::string_view topic) {
+        [[nodiscard]] bool subscribe(std::string_view topic) {
             return sock_ ? sock_->subscribe(topic) : false;
         }
 
-        bool unsubscribe(std::string_view topic) {
+        [[nodiscard]] bool unsubscribe(std::string_view topic) {
             return sock_ ? sock_->unsubscribe(topic) : false;
         }
 
@@ -256,7 +256,7 @@ public:
         //    「订阅了但收不到自己的消息」这种语义）。
         //
         // 返回 true = 消息已入 uWS 的投递队列（不代表已送达）。
-        bool publish(std::string_view topic, std::string_view msg,
+        [[nodiscard]] bool publish(std::string_view topic, std::string_view msg,
                      MsgType type = MsgType::text) {
             if (!sock_) return false;
             // 确保有 subscriber 身份（否则 publish 会静默失败）
@@ -398,11 +398,13 @@ public:
             std::string selected;
             if (!self->negotiate_subprotocol(behavior, proto, selected)) {
                 // 协商失败 -> 拒绝升级
-                res->writeStatus(detail::status_line(400));
-                res->writeHeader("Content-Type", mime::JSON);
-                res->end(detail::build_error_envelope(
+                //
+                // ⚠️ 用统一的 detail::write_error_envelope()，
+                //    和服务端其它错误路径的 envelope 格式保持一致。
+                detail::write_error_envelope(
+                    res, 400,
                     Err::bad_request("UNSUPPORTED_SUBPROTOCOL",
-                                     "unsupported subprotocol")));
+                                     "unsupported subprotocol"));
                 return;
             }
             ud.protocol = selected;
@@ -414,10 +416,9 @@ public:
                 if (!behavior.on_upgrade(conn)) {
                     // 鉴权失败 -> 拒绝升级
                     // 必须自己响应，否则 uWS 会因为「handler 返回但没响应」而 terminate
-                    res->writeStatus(detail::status_line(401));
-                    res->writeHeader("Content-Type", mime::JSON);
-                    res->end(detail::build_error_envelope(
-                        Err::unauthorized("UNAUTHORIZED", "unauthorized")));
+                    detail::write_error_envelope(
+                        res, 401,
+                        Err::unauthorized("UNAUTHORIZED", "unauthorized"));
                     return;
                 }
             }
@@ -556,15 +557,15 @@ public:
     // 广播给所有连接（返回成功发送的个数）
     //
     // ⚠️ 只能在 uWS 的事件循环线程上调用（见上面的线程模型说明）。
-    size_t broadcast_text(std::string_view msg) {
+    [[nodiscard]] size_t broadcast_text(std::string_view msg) {
         return broadcast(msg, MsgType::text);
     }
 
-    size_t broadcast_binary(std::string_view msg) {
+    [[nodiscard]] size_t broadcast_binary(std::string_view msg) {
         return broadcast(msg, MsgType::binary);
     }
 
-    size_t broadcast(std::string_view msg, MsgType type) {
+    [[nodiscard]] size_t broadcast(std::string_view msg, MsgType type) {
         // ---- 1) 锁内快照 ----
         std::vector<UwsSocket*> socks;
         {

@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_stream.hpp —— 流式响应扩展（目录列表 / 静态文件挂载）
 //
 // 核心的 SSE、Content Provider、文件流式发送已经内置在 mws.hpp 里：
@@ -136,7 +136,7 @@ public:
     //
     // rel: 相对于 root 的路径（"" 表示根目录）
     // 返回 false 表示目录不存在
-    bool render(std::string_view rel, std::string& out_html) const {
+    [[nodiscard]] bool render(std::string_view rel, std::string& out_html) const {
         // ---- 路径穿越防护 ----
         if (path_guard::looks_dangerous(rel)) {
             return false;

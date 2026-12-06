@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // WebSocket 子协议协商 + permessage-deflate 压缩测试
 // ===========================================================================
 #include "mws.hpp"
@@ -42,10 +42,10 @@ int main() {
     ws.route("/proto", {
         .subprotocols = {"superchat", "chat"},
         .on_open = [](ws::WsServer<>::Conn& c) {
-            c.send_text(std::string("proto=") + std::string(c.subprotocol()));
+            (void)c.send_text(std::string("proto=") + std::string(c.subprotocol()));
         },
         .on_message = [](ws::WsServer<>::Conn& c, std::string_view msg, bool) {
-            c.send_text(std::string("echo:") + std::string(msg));
+            (void)c.send_text(std::string("echo:") + std::string(msg));
         },
     });
 
@@ -61,7 +61,7 @@ int main() {
             return false;
         },
         .on_open = [](ws::WsServer<>::Conn& c) {
-            c.send_text(std::string("custom=") + std::string(c.subprotocol()));
+            (void)c.send_text(std::string("custom=") + std::string(c.subprotocol()));
         },
     });
 
@@ -69,17 +69,17 @@ int main() {
     ws.route("/strict", {
         .subprotocols = {"only-this"},
         .on_open = [](ws::WsServer<>::Conn& c) {
-            c.send_text(std::string("strict=") + std::string(c.subprotocol()));
+            (void)c.send_text(std::string("strict=") + std::string(c.subprotocol()));
         },
     });
 
     // ---- 路由 4：开启压缩的 echo ----
     ws.route("/deflate", {
         .on_open = [](ws::WsServer<>::Conn& c) {
-            c.send_text("ready");
+            (void)c.send_text("ready");
         },
         .on_message = [](ws::WsServer<>::Conn& c, std::string_view msg, bool) {
-            c.send_text(std::string("echo:") + std::string(msg));
+            (void)c.send_text(std::string("echo:") + std::string(msg));
         },
     });
 
@@ -88,11 +88,11 @@ int main() {
     // 用来验证「元信息是**每连接**的，不是服务器级的」。
     ws.route("/meta", {
         .on_open = [](ws::WsServer<>::Conn& c) {
-            c.send_text(std::string("path=") + std::string(c.path()) +
+            (void)c.send_text(std::string("path=") + std::string(c.path()) +
                         " query=" + std::string(c.query()));
         },
         .on_message = [](ws::WsServer<>::Conn& c, std::string_view msg, bool) {
-            c.send_text(std::string("path=") + std::string(c.path()) +
+            (void)c.send_text(std::string("path=") + std::string(c.path()) +
                         " msg=" + std::string(msg));
         },
     });

@@ -341,7 +341,7 @@ public:
     // 正常情况下这个数字应该接近「活着的线程数」。
     // 如果短命线程不断创建 / 退出，而它一直涨，
     // 说明清理逻辑坏了（内存会一直涨）。
-    size_t registered_count() {
+    [[nodiscard]] size_t registered_count() {
         std::lock_guard<std::mutex> lk(reg_mtx_);
         return registered_.size();
     }
@@ -1066,7 +1066,10 @@ class Limiter {
 public:
     virtual ~Limiter() = default;
     // 尝试消耗一个令牌
-    virtual Result acquire(std::string_view key) = 0;
+    //
+    // ⚠️ [[nodiscard]]：返回值决定了请求放不放行，
+    //    忽略它 = 限流形同虚设。
+    [[nodiscard]] virtual Result acquire(std::string_view key) = 0;
 
     // 清理长时间没用的条目（防止内存无限增长）
     //
@@ -1076,7 +1079,7 @@ public:
     //
     // **内置的内存限流器会自动调用它**（见 rate_limit 中间件），
     // 所以用户通常不需要手动调。
-    virtual size_t gc(std::chrono::seconds /*idle*/) { return 0; }
+    [[nodiscard]] virtual size_t gc(std::chrono::seconds /*idle*/) { return 0; }
 };
 
 // ---- 令牌桶 ----

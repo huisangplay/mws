@@ -187,11 +187,21 @@ inline double parse_q_value(std::string_view qstr) {
 //   * 缺省        -> 1.0
 //
 // 编码名统一转小写（RFC 9110 的 token 是大小写不敏感的）。
-inline std::unordered_map<std::string, double> parse_accept_encoding(
-    std::string_view accept_encoding) {
-    std::unordered_map<std::string, double> q_values;
-    if (accept_encoding.empty()) return q_values;
+//
+// ⚠️ 解析逻辑只写一份：
+//    下面 parse_accept_encoding()（返回 unordered_map，堆分配）
+//    和 parse_accept_encoding_fast()（返回栈上固定表，零堆分配）
+//    早期各写了一遍 —— 结果**改了一处忘了改另一处**，
+//    两种解析器对同一个头的行为会静默分叉。
+//    现在共用下面的 for_each_encoding()，只由「怎么存」区分。
+namespace compress_detail {
 
+// 遍历 Accept-Encoding 里的每个编码，调用 sink(name, q)。
+//
+// sink 必须保证：同一编码重复出现时取最大的 q
+//（RFC 9110 允许这样，AcceptEncodingTable::add 和 map 版本都这么处理）。
+template <typename Sink>
+inline void for_each_encoding(std::string_view accept_encoding, Sink&& sink) {
     size_t pos = 0;
     while (pos <= accept_encoding.size()) {
         size_t comma = accept_encoding.find(',', pos);
@@ -222,13 +232,26 @@ inline std::unordered_map<std::string, double> parse_accept_encoding(
             }
         }
 
+        sink(name, q);
+    }
+}
+
+}  // namespace compress_detail
+
+inline std::unordered_map<std::string, double> parse_accept_encoding(
+    std::string_view accept_encoding) {
+    std::unordered_map<std::string, double> q_values;
+    if (accept_encoding.empty()) return q_values;
+
+    compress_detail::for_each_encoding(
+        accept_encoding, [&](std::string_view name, double q) {
         // 同一编码出现多次时取最大的 q（RFC 9110 允许这样）
-        std::string key(detail::to_lower(name));
+        std::string key(mws::detail::to_lower(name));
         auto it = q_values.find(key);
         if (it == q_values.end() || q > it->second) {
             q_values[key] = q;
         }
-    }
+    });
     return q_values;
 }
 
@@ -312,40 +335,15 @@ inline AcceptEncodingTable parse_accept_encoding_fast(
     AcceptEncodingTable t;
     if (accept_encoding.empty()) return t;
 
-    size_t pos = 0;
-    while (pos <= accept_encoding.size()) {
-        size_t comma = accept_encoding.find(',', pos);
-        if (comma == std::string_view::npos) comma = accept_encoding.size();
-
-        std::string_view part = accept_encoding.substr(pos, comma - pos);
-        pos = (comma == accept_encoding.size()) ? accept_encoding.size() + 1
-                                                : comma + 1;
-        if (part.empty()) continue;
-
-        // "br" / "br;q=0.8" / "br ; q=0.8"
-        size_t semi = part.find(';');
-        std::string_view name = part.substr(0, semi);
-
-        // 去首尾空格
-        name = mws::detail::trim(name);
-        if (name.empty()) continue;
-
-        double q = 1.0;
-        if (semi != std::string_view::npos) {
-            std::string_view params = part.substr(semi);
-            size_t qp = params.find("q=");
-            if (qp != std::string_view::npos) {
-                std::string_view qstr = params.substr(qp + 2);
-                size_t end = qstr.find_first_of(" \t;,");
-                if (end != std::string_view::npos) qstr = qstr.substr(0, end);
-                q = parse_q_value(qstr);
-            }
-        }
-
+    // ⚠️ 和 parse_accept_encoding() 共用同一份解析逻辑
+    //    （detail::for_each_encoding）——
+    //    只有「怎么存」不同：这里存 string_view（零拷贝）。
+    compress_detail::for_each_encoding(
+        accept_encoding, [&](std::string_view name, double q) {
         // name 直接指向原缓冲区（不拷贝、不转小写）——
         // 比较时用 iequals（大小写不敏感）。
         t.add(name, q);
-    }
+    });
     return t;
 }
 

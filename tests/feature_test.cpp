@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // 新增功能测试：路由分组 / Cookie / 请求体限制 / WS 主题 / 优雅退出
 // ===========================================================================
 #include "mws.hpp"
@@ -55,16 +55,20 @@ int main() {
     // ---- WebSocket 主题 ----
     mws::ws::WsServer<WsState> ws(srv);
     ws.route("/ws", {
-        .on_open = [](mws::ws::WsServer<WsState>::Conn& c) {
-            c.user_data()->room = "lobby";
-            c.subscribe("lobby");
-            c.send_text("subscribed");
-        },
-        .on_message = [](mws::ws::WsServer<WsState>::Conn& c, std::string_view msg,
-                         bool) {
-            // 发给房间里的所有人（不含自己）
-            c.publish("lobby", std::string("broadcast:") + std::string(msg));
-        },
+          .on_open = [](mws::ws::WsServer<WsState>::Conn& c) {
+              c.user_data()->room = "lobby";
+              if (!c.subscribe("lobby")) {
+                  // 订阅失败 = socket 已关闭，通知一下再退出
+                  (void)c.send_text("subscribe failed");
+                  return;
+              }
+              (void)c.send_text("subscribed");
+          },
+          .on_message = [](mws::ws::WsServer<WsState>::Conn& c, std::string_view msg,
+                           bool) {
+              // 发给房间里的所有人（不含自己）
+              (void)c.publish("lobby", std::string("broadcast:") + std::string(msg));
+          },
     });
 
     // ---- 优雅退出 ----

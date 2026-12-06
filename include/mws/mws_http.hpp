@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_http.hpp —— HTTP 协议头语义（Range / ETag / 条件请求）
 //
 //   #include "mws.hpp"     // 已经自动包含本文件
@@ -379,12 +379,12 @@ struct ContentEncodings {
     std::vector<std::string_view> codings;
 
     bool empty() const { return codings.empty(); }
-    bool is_identity() const {
+    [[nodiscard]] bool is_identity() const {
         return codings.empty() ||
                (codings.size() == 1 && iequals(codings[0], "identity"));
     }
     // 解压顺序（从内到外）：先解最内层
-    std::vector<std::string_view> decode_order() const {
+    [[nodiscard]] std::vector<std::string_view> decode_order() const {
         std::vector<std::string_view> v(codings.rbegin(), codings.rend());
         return v;
     }

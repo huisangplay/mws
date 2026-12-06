@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_ws_client.hpp —— WebSocket 客户端
 //
 //   #include "mws_client.hpp"
@@ -415,7 +415,7 @@ public:
     //
     // 完成 TCP 连接 + WebSocket 握手。
     // 成功返回 true；失败返回 false（错误信息见 last_error()）。
-    bool connect() {
+    [[nodiscard]] bool connect() {
         if (sock_) return true;   // 已连接
 
         if (!ensure_loop()) {
@@ -495,33 +495,33 @@ public:
     //
     // 压缩：如果握手时协商成功了 permessage-deflate，
     // 这里默认就会压缩（RSV1 = 1）。用 send_*_uncompressed 可以关闭。
-    bool send_text(std::string_view msg) {
+    [[nodiscard]] bool send_text(std::string_view msg) {
         return send_frame(detail_ws::OP_TEXT, msg, deflate_active_);
     }
 
-    bool send_binary(std::string_view msg) {
+    [[nodiscard]] bool send_binary(std::string_view msg) {
         return send_frame(detail_ws::OP_BINARY, msg, deflate_active_);
     }
 
     // 明确不压缩（即使协商成功了扩展）
-    bool send_text_uncompressed(std::string_view msg) {
+    [[nodiscard]] bool send_text_uncompressed(std::string_view msg) {
         return send_frame(detail_ws::OP_TEXT, msg, false);
     }
 
-    bool send_binary_uncompressed(std::string_view msg) {
+    [[nodiscard]] bool send_binary_uncompressed(std::string_view msg) {
         return send_frame(detail_ws::OP_BINARY, msg, false);
     }
 
-    bool send_ping(std::string_view payload = {}) {
+    [[nodiscard]] bool send_ping(std::string_view payload = {}) {
         return send_frame(detail_ws::OP_PING, payload);
     }
 
-    bool send_pong(std::string_view payload = {}) {
+    [[nodiscard]] bool send_pong(std::string_view payload = {}) {
         return send_frame(detail_ws::OP_PONG, payload);
     }
 
     // 发送关闭帧
-    bool send_close(int code = 1000, std::string_view reason = {}) {
+    [[nodiscard]] bool send_close(int code = 1000, std::string_view reason = {}) {
         if (!sock_) return false;
         std::string payload;
         if (code != 1000 || !reason.empty()) {
@@ -592,9 +592,10 @@ public:
     }
 
     // ---- 关闭 ----
-    void close(int code = 1000, std::string_view reason = {}) {
-        if (!sock_) return;
-        send_close(code, reason);
+      void close(int code = 1000, std::string_view reason = {}) {
+          if (!sock_) return;
+          // 关闭帧发不出去也没辙 —— 下面还有超时兜底，直接关闭 socket。
+          (void)send_close(code, reason);
         // 等对方的 close 回帧（最多 1 秒）
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         detail::AdaptiveBackoff backoff;

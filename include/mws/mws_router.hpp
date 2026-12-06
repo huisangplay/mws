@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_router.hpp —— 路由约束（Route Constraints）
 //
 //   #include "mws.hpp"     // 已经自动包含本文件
@@ -88,7 +88,7 @@ struct ParamConstraint {
     //     1. 类型不匹配 -> false
     //     2. 长度不满足 -> false
     //   都没问题才 true。
-    bool matches(std::string_view v) const {
+    [[nodiscard]] bool matches(std::string_view v) const {
         if (!matches_type(v)) return false;
 
         // 长度约束（min / max / len）
@@ -101,7 +101,7 @@ struct ParamConstraint {
 
 private:
     // 只做类型检查（不含长度）
-    bool matches_type(std::string_view v) const {
+    [[nodiscard]] bool matches_type(std::string_view v) const {
         switch (kind) {
             case Kind::any:
                 break;
@@ -203,7 +203,7 @@ private:
 
 public:
     // 类型名（文档用）
-    std::string type_name() const {
+    [[nodiscard]] std::string type_name() const {
         switch (kind) {
             case Kind::any:      return "string";
             case Kind::integer:  return "integer";
@@ -509,7 +509,7 @@ public:
     const std::vector<RouteMeta>& routes() const { return route_meta_; }
 
     // 按标签筛选路由
-    std::vector<RouteMeta> routes_by_tag(std::string_view tag) const {
+    [[nodiscard]] std::vector<RouteMeta> routes_by_tag(std::string_view tag) const {
         std::vector<RouteMeta> out;
         for (auto& m : route_meta_) {
             if (m.tag == tag) out.push_back(m);
@@ -518,7 +518,7 @@ public:
     }
 
     // 按方法筛选
-    std::vector<RouteMeta> routes_by_method(std::string_view method) const {
+    [[nodiscard]] std::vector<RouteMeta> routes_by_method(std::string_view method) const {
         std::vector<RouteMeta> out;
         for (auto& m : route_meta_) {
             if (m.method == method) out.push_back(m);
@@ -529,7 +529,7 @@ public:
     // ---- OpenAPI 风格的文档 ----
     //
     // 生成一个简单的 JSON（不是完整 OpenAPI，但足够做接口列表 / 调试用）。
-    std::string openapi_json() const {
+    [[nodiscard]] std::string openapi_json() const {
         // 用 mws_json.hpp 的转义，不自己拼字符串 ——
         // 之前这里有一份自己的 escape_json，和 json_escape 重复，
         // 而且两边对控制字符的处理不完全一致，容易写出非法 JSON。

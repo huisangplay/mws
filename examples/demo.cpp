@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws 全功能演示 —— 一个 main.cpp 展示所有 API
 //
 // 用法：
@@ -179,15 +179,18 @@ static void setup_server(Server& srv) {
     // -----------------------------------------------------------------------
     g_ws = std::make_unique<ws::WsServer<DemoWsState>>(srv);
     g_ws->route("/ws", {
-        .on_open = [](ws::WsServer<DemoWsState>::Conn& c) {
-            c.user_data()->room = "lobby";
-            c.subscribe("lobby");
-            c.send_text("welcome to lobby");
-        },
+          .on_open = [](ws::WsServer<DemoWsState>::Conn& c) {
+              c.user_data()->room = "lobby";
+              if (!c.subscribe("lobby")) {
+                  (void)c.send_text("subscribe failed");
+                  return;
+              }
+              (void)c.send_text("welcome to lobby");
+          },
         .on_message = [](ws::WsServer<DemoWsState>::Conn& c, std::string_view msg,
                          bool binary) {
             if (!binary) {
-                c.publish("lobby", "broadcast:" + std::string(msg));
+                (void)c.publish("lobby", "broadcast:" + std::string(msg));
             }
         },
     });
@@ -355,8 +358,8 @@ static int run_selftest() {
 
         bool ok = wsc.connect();
         check(ok, "WS 连接成功");
-        if (ok) {
-            wsc.send_text("hi");
+          if (ok) {
+              (void)wsc.send_text("hi");
             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             while (msgs.empty() && std::chrono::steady_clock::now() < deadline) {
                 auto m = wsc.recv(std::chrono::milliseconds(100));

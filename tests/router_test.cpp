@@ -84,6 +84,24 @@ int main() {
     srv.get("/tagged", [](const Req&, Res& res) { res.text("t"); },
             RouteBuilder("GET", "/tagged").tag("public").summary("公开接口"));
 
+    // ---- 自定义 HTTP 方法 ----
+    //
+    // ⚠️ 回归用例：README 里一度写的是 srv.custom_method("PURGE", ...)，
+    //    但代码里从来没有这个方法 —— 照 README 写直接编译不过。
+    //    现在正式提供 Server::method()（并和 RouteGroup 对称）。
+    srv.method("PURGE", "/cache", [](const Req&, Res& res) {
+        res.text("purged");
+    });
+    // 方法名大小写不敏感（统一转大写）
+    srv.method("lock", "/doc", [](const Req&, Res& res) {
+        res.text("locked");
+    });
+    // 分组里的自定义方法（验证 RouteGroup::method 存在且会加前缀）
+    auto api = srv.group("/api");
+    api.method("PURGE", "/cache", [](const Req&, Res& res) {
+        res.text("api-purged");
+    });
+
     std::thread th([&] { srv.run("127.0.0.1", PORT); });
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
 
@@ -223,6 +241,38 @@ int main() {
         auto r3 = cli.get("/combo/abc");
         check(r3 && r3->status == 400, "combo: 非整数 -> 400（类型检查没被覆盖）",
               std::to_string(r3 ? r3->status : -1));
+    }
+
+    std::printf("== 自定义 HTTP 方法 ==\n");
+    //
+    // ⚠️ 回归用例 —— 验证 Server::method() / RouteGroup::method() 真的存在，
+    //    且自定义方法能匹配到路由。
+    {
+        // PURGE（标准 WebDAV/Redis 风格的大写方法）
+        auto r = cli.request("PURGE", "/cache");
+        check(r && r->status == 200, "method: PURGE 命中路由",
+              std::to_string(r ? r->status : -1));
+        check(r && r->body == "purged", "method: PURGE 响应体",
+              r ? r->body : "");
+
+        // 小写方法名 -> 统一转大写后仍能匹配
+        auto r2 = cli.request("LOCK", "/doc");
+        check(r2 && r2->status == 200, "method: LOCK 命中路由（小写注册）",
+              std::to_string(r2 ? r2->status : -1));
+        check(r2 && r2->body == "locked", "method: LOCK 响应体",
+              r2 ? r2->body : "");
+
+        // RouteGroup::method() 会自动加前缀 -> 实际路径是 /api/cache
+        auto r3 = cli.request("PURGE", "/api/cache");
+        check(r3 && r3->status == 200, "method: 分组前缀生效",
+              std::to_string(r3 ? r3->status : -1));
+        check(r3 && r3->body == "api-purged", "method: 分组响应体",
+              r3 ? r3->body : "");
+
+        // 没注册的方法 -> 404
+        auto r4 = cli.request("PURGE", "/nope");
+        check(r4 && r4->status == 404, "method: 未注册路径 -> 404",
+              std::to_string(r4 ? r4->status : -1));
     }
 
     std::printf("== 路由元数据反射 ==\n");

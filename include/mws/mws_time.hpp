@@ -231,6 +231,24 @@ inline void put4(std::string& out, int v) noexcept {
     out += static_cast<char>('0' + v % 10);
 }
 
+// 写 ISO 8601 的日期时间前缀（"YYYY-MM-DDTHH:MM:SS"）。
+//
+// ⚠️ format_iso8601() 和 format_iso8601_ms() 共用此函数 ——
+//    只有「毫秒部分」和结尾的 'Z' 不同。
+inline void put_civil_datetime(std::string& out, const Civil& c) noexcept {
+    put4(out, c.year);
+    out += '-';
+    put2(out, static_cast<int>(c.month));
+    out += '-';
+    put2(out, static_cast<int>(c.day));
+    out += 'T';
+    put2(out, static_cast<int>(c.hour));
+    out += ':';
+    put2(out, static_cast<int>(c.minute));
+    out += ':';
+    put2(out, static_cast<int>(c.second));
+}
+
 // 解析固定长度的纯数字 -> optional<int>
 // 用于 "06" / "1994" 这种已知长度的小段
 inline std::optional<int> parse_digits(std::string_view s, size_t pos, size_t n) noexcept {
@@ -499,46 +517,30 @@ inline sys_time from_unix_seconds(int64_t sec) noexcept {
     auto c = detail::to_civil(t);
     std::string out;
     out.reserve(20);
-    detail::put4(out, c.year);
-    out += '-';
-    detail::put2(out, static_cast<int>(c.month));
-    out += '-';
-    detail::put2(out, static_cast<int>(c.day));
-    out += 'T';
-    detail::put2(out, static_cast<int>(c.hour));
-    out += ':';
-    detail::put2(out, static_cast<int>(c.minute));
-    out += ':';
-    detail::put2(out, static_cast<int>(c.second));
+    detail::put_civil_datetime(out, c);
     out += 'Z';
     return out;
 }
 
 // 带毫秒的 ISO 8601（"1994-11-06T08:49:37.123Z"）
+//
+// ⚠️ 和 format_iso8601() 共用 detail::put_civil_datetime() ——
+//    早期两者各写了一份日期时间的拼接代码，
+//    改了一处（比如换分隔符）忘了另一处，
+//    于是两种格式悄悄不一致。
 [[nodiscard]] inline std::string format_iso8601_ms(sys_time t) {
     auto ms = std::chrono::duration_cast<milliseconds>(t.time_since_epoch()).count() % 1000;
     if (ms < 0) ms += 1000;
     auto c = detail::to_civil(t);
     std::string out;
     out.reserve(24);
-    detail::put4(out, c.year);
-    out += '-';
-    detail::put2(out, static_cast<int>(c.month));
-    out += '-';
-    detail::put2(out, static_cast<int>(c.day));
-    out += 'T';
-    detail::put2(out, static_cast<int>(c.hour));
-    out += ':';
-    detail::put2(out, static_cast<int>(c.minute));
-    out += ':';
-    detail::put2(out, static_cast<int>(c.second));
+    detail::put_civil_datetime(out, c);
     out += '.';
     detail::put2(out, static_cast<int>(ms / 10));
     detail::put2(out, static_cast<int>(ms % 10));
     out += 'Z';
     return out;
 }
-
 // 解析 ISO 8601 / RFC 3339。
 //
 // 严格程度：接受上面列出的所有变体，但**拒绝**其它（比如 "2024-1-1"）。

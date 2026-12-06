@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws.hpp —— 基于 uWebSockets 的易用 Web 框架（micro web server）
 //
 // 设计目标：
@@ -335,6 +335,34 @@ private:
     uWS::HttpResponse<false>* res_;
     size_t written_ = 0;
 };
+
+// 直接往 uWS 的 res 上写一个错误响应（跳过 Res 包装）。
+//
+// ⚠️ 为什么需要这个 helper：
+//    在「还没进入 Res 包装」的路径上（比如路由分派阶段的
+//    参数约束失败、body 大小超限、流式上传中断、Range 不可满足），
+//    只能直接操作 uWS 的 res 对象。
+//    早期这些地方各写一遍
+//        res->writeStatus(...);
+//        res->writeHeader("Content-Type", mime::JSON);
+//        res->end(detail::build_error_envelope(...));
+//    —— 共 10 处。漏一处就会让某个错误路径返回**非 envelope 格式**，
+//    客户端的 envelope 解析直接失效。
+//
+//    现在统一走这里，格式**只有一种**。
+//
+// extra_headers：额外要写的响应头（比如 416 的 "Content-Range"）。
+template <typename ResPtr>
+inline void write_error_envelope(ResPtr* res, int status, const ApiError& e,
+                                 const std::vector<std::pair<std::string, std::string>>&
+                                     extra_headers = {}) {
+    res->writeStatus(status_line(status));
+    res->writeHeader("Content-Type", mime::JSON);
+    for (const auto& h : extra_headers) {
+        res->writeHeader(h.first, h.second);
+    }
+    res->end(build_error_envelope(e));
+}
 
 }  // namespace detail
 
@@ -914,7 +942,7 @@ public:
     }
 
     // 取一个字段的值（按 name）
-    std::string multipart_field(std::string_view name) const {
+    [[nodiscard]] std::string multipart_field(std::string_view name) const {
         for (auto& p : multipart_parts()) {
             if (p->name() == name && !p->is_file()) return p->content();
         }
@@ -3509,12 +3537,12 @@ class Res {
                 //
                 // ⚠️ 统一 envelope 格式（和所有其他错误一样）。
                 //    以前这里是空 body。
-                raw->writeStatus(detail::status_line(416));
-                raw->writeHeader("Content-Type", mime::JSON);
-                raw->writeHeader("Content-Range", "bytes */" + std::to_string(total_size));
-                raw->end(detail::build_error_envelope(
+                detail::write_error_envelope(
+                    raw, 416,
                     Err::make(416, "RANGE_NOT_SATISFIABLE",
-                              "requested range not satisfiable")));
+                              "requested range not satisfiable"),
+                    {{"Content-Range",
+                      "bytes */" + std::to_string(total_size)}});
                 return true;
             }
             offset = br.offset;
@@ -3640,13 +3668,12 @@ class Res {
                     return false;
                 }
                 uWS::HttpResponse<false>* raw = r_;
-                raw->writeStatus(detail::status_line(416));
-                raw->writeHeader("Content-Type", mime::JSON);
-                raw->writeHeader("Content-Range",
-                                 "bytes */" + std::to_string(total_size));
-                raw->end(detail::build_error_envelope(
+                detail::write_error_envelope(
+                    raw, 416,
                     Err::make(416, "RANGE_NOT_SATISFIABLE",
-                              "requested range not satisfiable")));
+                              "requested range not satisfiable"),
+                    {{"Content-Range",
+                      "bytes */" + std::to_string(total_size)}});
                 return true;
             }
             partial = true;
@@ -3924,7 +3951,7 @@ private:
     //   超过 8 个头，索引开始明显占优。
     static constexpr size_t kHeaderIndexThreshold = 8;
 
-    bool use_header_index() const noexcept {
+    [[nodiscard]] bool use_header_index() const noexcept {
         return !header_index_.empty();
     }
 
@@ -6034,6 +6061,33 @@ public:
                        std::forward<Rest>(rest)...);
     }
 
+    // ---- 自定义 HTTP 方法 ----
+    //
+    //   srv.method("PURGE", "/cache", handler);
+    //   srv.method("LOCK",   "/doc",   handler);
+    //
+    // 标准动词（GET/POST/...）用上面那些快捷方法；
+    // 非标准动词（WebDAV 的 PROPFIND/MKCOL、Redis 的 PURGE 等）
+    // 用这个。
+    //
+    // ⚠️ 为什么要有它：
+    //    之前只能用 register_route("PURGE", ...) —— 能用，
+    //    但 register_route 是**内部实现**（签名和参数顺序会变），
+    //    把它当公开 API 用有风险。
+    //    README 里一度写的是不存在的 custom_method()，
+    //    照着写直接编译不过。
+    template <typename F, typename... Rest>
+    void method(std::string verb, std::string pattern, F&& f, Rest&&... rest) {
+        // 方法名统一转大写 —— HTTP 方法是大小写敏感的（RFC 9110 §9.1），
+        // 但大家习惯写小写。转大写能避免 "get" 和 "GET" 注册成两条路由。
+        std::string upper = std::move(verb);
+        for (auto& c : upper) {
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        }
+        register_route(std::move(upper), std::move(pattern),
+                       std::forward<F>(f), std::forward<Rest>(rest)...);
+    }
+
     // =========================================================================
     // 流式路由（Streaming Route）
     //
@@ -6792,11 +6846,10 @@ private:
                         // ⚠️ 这里直接操作 uWS 的 res（没有 Res 包装），
                         //    所以要手写 envelope —— 用同一个构造函数，
                         //    保证格式和 Res::fail() 完全一致。
-                        res->writeStatus(detail::status_line(400));
-                        res->writeHeader("Content-Type", mime::JSON);
-                        res->end(detail::build_error_envelope(
+                        detail::write_error_envelope(
+                            res, 400,
                             Err::bad_request("INVALID_PATH_PARAM",
-                                             "invalid path parameter")));
+                                             "invalid path parameter"));
                         return;
                     }
                 }
@@ -6823,10 +6876,9 @@ private:
                 // ⚠️ 统一 envelope：以前这里是空 body，
                 //    客户端拿到 404 什么信息都没有。
                 //    现在和其他错误一样是 {"ok":false,"error":{...}}。
-                res->writeStatus(detail::status_line(404));
-                res->writeHeader("Content-Type", mime::JSON);
-                res->end(detail::build_error_envelope(
-                    Err::not_found("ROUTE_NOT_FOUND", "route not found")));
+                detail::write_error_envelope(
+                    res, 404,
+                    Err::not_found("ROUTE_NOT_FOUND", "route not found"));
             };
 
             app_->any("/*", [catch_all](uWS::HttpResponse<false>* res,
@@ -6918,11 +6970,10 @@ private:
                 allow = accept_filter_(ip);
             }
             if (!allow) {
-                res->writeStatus(detail::status_line(reject_status_));
-                res->writeHeader("Content-Type", mime::JSON);
-                res->end(detail::build_error_envelope(
+                detail::write_error_envelope(
+                    res, reject_status_,
                     Err::make(reject_status_, "CONNECTION_REJECTED",
-                              "connection rejected")));
+                              "connection rejected"));
                 return;
             }
         }
@@ -7204,11 +7255,10 @@ private:
                 if (limit > 0 &&
                     parser->bytes_received() + chunk.size() > limit) {
                     *finished = true;
-                    res->writeStatus(detail::status_line(413));
-                    res->writeHeader("Content-Type", mime::JSON);
-                    res->end(detail::build_error_envelope(
+                    detail::write_error_envelope(
+                        res, 413,
                         Err::make(413, "PAYLOAD_TOO_LARGE",
-                                  "payload too large")));
+                                  "payload too large"));
                     return;
                 }
 
@@ -7216,10 +7266,9 @@ private:
                 if (!parser->ok()) {
                     // 解析出错（或者用户中止了）
                     *finished = true;
-                    res->writeStatus(detail::status_line(400));
-                    res->writeHeader("Content-Type", mime::JSON);
-                    res->end(detail::build_error_envelope(
-                        Err::bad_request("INVALID_BODY", parser->error())));
+                    detail::write_error_envelope(
+                        res, 400,
+                        Err::bad_request("INVALID_BODY", parser->error()));
                     return;
                 }
                 if (is_last) {
@@ -7254,11 +7303,10 @@ private:
 
             if (limit > 0 && stream->bytes_received() + chunk.size() > limit) {
                 *finished = true;
-                res->writeStatus(detail::status_line(413));
-                res->writeHeader("Content-Type", mime::JSON);
-                res->end(detail::build_error_envelope(
+                detail::write_error_envelope(
+                    res, 413,
                     Err::make(413, "PAYLOAD_TOO_LARGE",
-                              "payload too large")));
+                              "payload too large"));
                 return;
             }
 
@@ -7266,10 +7314,9 @@ private:
             if (!cont) {
                 // 回调返回 false —— 用户要中止
                 *finished = true;
-                res->writeStatus(detail::status_line(499));
-                res->writeHeader("Content-Type", mime::JSON);
-                res->end(detail::build_error_envelope(
-                    Err::make(499, "CLIENT_ABORTED", "client aborted")));
+                detail::write_error_envelope(
+                    res, 499,
+                    Err::make(499, "CLIENT_ABORTED", "client aborted"));
                 return;
             }
             if (is_last) {
@@ -7370,10 +7417,9 @@ private:
                 *too_large = true;
                 *finished = true;
                 // 直接回 413 并断开，不继续收数据
-                res->writeStatus(detail::status_line(413));
-                res->writeHeader("Content-Type", mime::JSON);
-                res->end(detail::build_error_envelope(
-                    Err::make(413, "PAYLOAD_TOO_LARGE", "payload too large")));
+                    detail::write_error_envelope(
+                        res, 413,
+                        Err::make(413, "PAYLOAD_TOO_LARGE", "payload too large"));
                 return;
             }
 
@@ -7503,6 +7549,25 @@ private:
 
     // 执行所有匹配的后置切面
     void run_afters(std::shared_ptr<Ctx> ctx) {
+        // 快路径：没有任何带前缀的后置切面 -> 全部匹配，
+        // 省掉每个切面一次的 starts_with 判断。
+        //
+        // ⚠️ 这和 has_prefix_mw_ 是**对称**的：
+        //    中间件链有「无前缀 = 走预拼好的共享链」快路径，
+        //    后置切面链有「无前缀 = 不用过滤」快路径。
+        if (!has_prefix_after_) {
+            for (const auto* a : sorted_afters_) {
+                try {
+                    a->fn(ctx->req, ctx->res);
+                } catch (...) {
+                    // 后置切面抛异常不应该影响已经生成的响应。
+                    // 记录一下然后继续跑下一个。
+                    std::fprintf(stderr, "[mws] 后置切面抛出异常（已忽略）\n");
+                }
+            }
+            return;
+        }
+
         std::string_view path = ctx->req.path();
         for (const auto* a : sorted_afters_) {
             // 前缀过滤（全局切面 prefix 为空，永远匹配）
@@ -7892,6 +7957,12 @@ public:
     void any(std::string pattern, F&& f, Rest&&... rest) {
         srv_->any(join(prefix_, pattern), std::forward<F>(f),
                   std::forward<Rest>(rest)...);
+    }
+    // 非标准 HTTP 方法（和 Server::method() 对称）
+    template <typename F, typename... Rest>
+    void method(std::string verb, std::string pattern, F&& f, Rest&&... rest) {
+        srv_->method(std::move(verb), join(prefix_, pattern),
+                     std::forward<F>(f), std::forward<Rest>(rest)...);
     }
 
     // ---- 流式路由（自动加前缀）----

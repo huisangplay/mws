@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_decompress.hpp —— 内容解码（Content-Encoding 解压）
 //
 // 用途：
@@ -386,7 +386,7 @@ public:
     }
 
     // 这个解码器能不能用
-    bool supported() const {
+    [[nodiscard]] bool supported() const {
         return mode_ != Mode::unsupported;
     }
 
@@ -396,7 +396,7 @@ public:
     // 喂一块数据，把解出来的内容追加到 out。
     //
     // 返回 false 表示解码失败（数据损坏 / 编码不支持）。
-    bool feed(const char* data, size_t size, std::string& out) {
+    [[nodiscard]] bool feed(const char* data, size_t size, std::string& out) {
         // 输出上限检查（在解压**之前**）——
         // 已经超了就直接失败，不要再往里灌数据。
         //
@@ -411,7 +411,7 @@ public:
         return ok;
     }
 
-    bool feed(std::string_view data, std::string& out) {
+    [[nodiscard]] bool feed(std::string_view data, std::string& out) {
         return feed(data.data(), data.size(), out);
     }
 

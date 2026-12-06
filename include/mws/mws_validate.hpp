@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_validate.hpp —— 请求校验 DSL
 //
 // 手写校验的痛点：
@@ -110,7 +110,7 @@ struct ValidationError {
     // 错误信息
     std::string message;
 
-    std::string to_json() const {
+    [[nodiscard]] std::string to_json() const {
         std::string out = "{\"field\":";
         detail::json_escape(out, field);
         out += ",\"message\":";
@@ -258,8 +258,11 @@ public:
     // out   —— 校验通过后的值（按 kind 解析）
     //
     // 返回 false 表示校验失败，err 里是错误信息。
-    bool check(std::string_view raw, bool present, std::string& out,
-               std::string& err) const {
+    //
+    // ⚠️ [[nodiscard]]：忽略返回值 = 把校验失败的字段也当成合法的，
+    //    校验就形同虚设。
+    [[nodiscard]] bool check(std::string_view raw, bool present, std::string& out,
+                             std::string& err) const {
         std::string v;
         if (present) {
             v.assign(raw);
@@ -405,7 +408,7 @@ private:
     // 校验失败的地方有十几处，每处都写一遍
     // `has_custom_message_ ? custom_message_ : "..."` 太啰嗦，
     // 而且容易漏改 —— 统一走这里。
-    std::string fail(std::string_view fallback) const {
+    [[nodiscard]] std::string fail(std::string_view fallback) const {
         return has_custom_message_ ? custom_message_ : std::string(fallback);
     }
 

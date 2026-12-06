@@ -131,13 +131,16 @@ target_link_libraries(app PRIVATE mws)
 srv.get("/path", handler);
 srv.post("/path", handler);
 srv.put("/path", handler);
-srv.delete("/path", handler);
+srv.del("/path", handler);        // DELETE 用 del（delete 是 C++ 关键字）
 srv.patch("/path", handler);
 srv.head("/path", handler);
 srv.options("/path", handler);
 
 // 任意方法
-srv.custom_method("PURGE", "/cache", handler);
+srv.any("/path", handler);
+
+// 非标准 HTTP 方法（WebDAV / PURGE 等）
+srv.method("PURGE", "/cache", handler);
 ```
 
 Handler 有两种签名（编译期自动识别）：
@@ -609,7 +612,9 @@ srv.post("/upload", [](const Req& req, Res& res) {
 
 `MultipartPart` 的常用接口：
 `name()` / `filename()` / `content_type()` / `headers()` /
-`content()` / `write_to(fd)` / `stream_to_file(path)` / `collect_field()`
+`content()` / `is_file()` / `spilled()` / `temp_path()` /
+`bytes_received()` / `safe_filename()` /
+`write_to(os)` / `stream_to_file(path)`
 
 ---
 
@@ -835,7 +840,7 @@ mws::Client cli("http://api.example.com");
 auto r = cli.get("/users/1");
 auto r = cli.post("/users", R"({"name":"x"})", "application/json");
 auto r = cli.put("/users/1", body, "application/json");
-auto r = cli.delete("/users/1");
+auto r = cli.del("/users/1");        // DELETE 用 del（delete 是 C++ 关键字）
 auto r = cli.head("/users/1");
 auto r = cli.request("PURGE", "/cache");
 ```

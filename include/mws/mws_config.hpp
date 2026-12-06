@@ -164,7 +164,7 @@ struct ConfigError {
     // 错误信息
     std::string message;
 
-    std::string to_json() const {
+    [[nodiscard]] std::string to_json() const {
         std::string out = "{\"key\":";
         detail::json_escape(out, key);
         out += ",\"message\":";
@@ -907,6 +907,95 @@ extern "C" char*** __p__environ(void);
 
 }  // namespace detail
 
+// ===========================================================================
+// 配置文本解析的公共零件
+//
+// ⚠️ .env 和 INI 的「行级处理」几乎一样：
+//    按行切分 -> 去掉 \r -> trim -> 找 '=' -> 拆键值 -> 去引号。
+//    早期这两个解析器各写了一遍 —— 结果 .env 支持「行尾 # 注释」
+//    而 INI 不支持（行为静默分叉），修一处也容易漏另一处。
+//
+//    现在把共用的行级逻辑抽到下面几个 helper，
+//    两个解析器只保留**各自特有**的语义：
+//      * .env：export 前缀、行尾 # 注释
+//      * INI： [section] 段落
+// ===========================================================================
+namespace detail {
+
+// 把一行的值部分规范化：
+//   * 去掉成对的单/双引号
+//   * 去掉引号外的行尾注释（仅 strip_comment 为 true 时）
+//
+// ⚠️ 注释只在「# 前面是空白或行首」时才算注释 ——
+//    "KEY=a#b" 里的 '#' 是值的一部分。
+[[nodiscard]] inline std::string_view normalize_config_value(
+        std::string_view val, bool strip_comment) {
+    if (val.size() >= 2 &&
+        ((val.front() == '"' && val.back() == '"') ||
+         (val.front() == '\'' && val.back() == '\''))) {
+        val = val.substr(1, val.size() - 2);
+    } else if (strip_comment) {
+        size_t hash = val.find('#');
+        if (hash != std::string_view::npos) {
+            if (hash == 0 || val[hash - 1] == ' ' || val[hash - 1] == '\t') {
+                val = mws::detail::trim(val.substr(0, hash));
+            }
+        }
+    }
+    return val;
+}
+
+// 逐行迭代配置文本。
+//
+// 回调签名：bool(int line_no, std::string_view line)
+//   * line 已经去掉 \r 并 trim 过
+//   * 返回 false 表示**停止**迭代（提前结束）
+template <typename Fn>
+inline void for_each_config_line(std::string_view text, Fn&& fn) {
+    size_t pos = 0;
+    int line_no = 0;
+    while (pos <= text.size()) {
+        size_t eol = text.find('\n', pos);
+        std::string_view line =
+            (eol == std::string_view::npos)
+                ? text.substr(pos)
+                : text.substr(pos, eol - pos);
+        ++line_no;
+
+        // 去掉 \r（Windows 换行）
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        // 去掉首尾空白
+        line = mws::detail::trim(line);
+
+        if (!fn(line_no, line)) return;
+
+        if (eol == std::string_view::npos) break;
+        pos = eol + 1;
+    }
+}
+
+// 记录一条「缺少 '='」的错误。
+inline void add_missing_eq_error(std::vector<ConfigError>* errors_out,
+                                 int line_no, std::string_view line,
+                                 const char* what) {
+    if (!errors_out) return;
+    errors_out->push_back(ConfigError{
+        "", "第 " + std::to_string(line_no) + " 行" + what + ": " +
+            std::string(line)
+    });
+}
+
+// 记录一条「键名为空」的错误。
+inline void add_empty_key_error(std::vector<ConfigError>* errors_out,
+                                int line_no) {
+    if (!errors_out) return;
+    errors_out->push_back(ConfigError{
+        "", "第 " + std::to_string(line_no) + " 行键名为空"
+    });
+}
+
+}  // namespace detail
+
 // 从环境变量构造。
 //
 // ⚠️ Windows 上环境变量名**大小写不敏感**，Linux 上敏感。
@@ -951,73 +1040,36 @@ inline Source env_source() {
 inline Source parse_dotenv(std::string_view text,
                            std::vector<ConfigError>* errors_out = nullptr) {
     Source src;
-    size_t pos = 0;
-    int line_no = 0;
 
-    while (pos <= text.size()) {
-        size_t eol = text.find('\n', pos);
-        std::string_view line =
-            (eol == std::string_view::npos)
-                ? text.substr(pos)
-                : text.substr(pos, eol - pos);
-        ++line_no;
+    detail::for_each_config_line(
+        text, [&](int line_no, std::string_view line) -> bool {
+        if (line.empty() || line.front() == '#') return true;
 
-        // 去掉 \r（Windows 换行）
-        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-
-        // 去掉首尾空白
-        line = mws::detail::trim(line);
-
-        if (!line.empty() && line.front() != '#') {
-            // 去掉 export 前缀
-            if (line.size() > 7 &&
-                (line.substr(0, 7) == "export " || line.substr(0, 7) == "export\t")) {
-                line = mws::detail::trim(line.substr(7));
-            }
-
-            size_t eq = line.find('=');
-            if (eq == std::string_view::npos) {
-                if (errors_out) {
-                    errors_out->push_back(ConfigError{
-                        "", "第 " + std::to_string(line_no) + " 行缺少 '='： " +
-                            std::string(line)
-                    });
-                }
-            } else {
-                std::string_view key = mws::detail::trim(line.substr(0, eq));
-                std::string_view val = mws::detail::trim(line.substr(eq + 1));
-
-                if (key.empty()) {
-                    if (errors_out) {
-                        errors_out->push_back(ConfigError{
-                            "", "第 " + std::to_string(line_no) + " 行键名为空"
-                        });
-                    }
-                } else {
-                    // 处理引号
-                    if (val.size() >= 2 &&
-                        ((val.front() == '"' && val.back() == '"') ||
-                         (val.front() == '\'' && val.back() == '\''))) {
-                        val = val.substr(1, val.size() - 2);
-                    } else {
-                        // 去掉行尾注释（引号外）
-                        size_t hash = val.find('#');
-                        if (hash != std::string_view::npos) {
-                            // # 前面必须有空白才算注释，否则是值的一部分
-                            if (hash == 0 || val[hash - 1] == ' ' ||
-                                val[hash - 1] == '\t') {
-                                val = mws::detail::trim(val.substr(0, hash));
-                            }
-                        }
-                    }
-                    src.emplace(std::string(key), std::string(val));
-                }
-            }
+        // 去掉 export 前缀
+        if (line.size() > 7 &&
+            (line.substr(0, 7) == "export " || line.substr(0, 7) == "export\t")) {
+            line = mws::detail::trim(line.substr(7));
         }
 
-        if (eol == std::string_view::npos) break;
-        pos = eol + 1;
-    }
+        size_t eq = line.find('=');
+        if (eq == std::string_view::npos) {
+            detail::add_missing_eq_error(errors_out, line_no, line, "缺少 '='");
+            return true;
+        }
+
+        std::string_view key = mws::detail::trim(line.substr(0, eq));
+        std::string_view val = mws::detail::trim(line.substr(eq + 1));
+
+        if (key.empty()) {
+            detail::add_empty_key_error(errors_out, line_no);
+            return true;
+        }
+
+        // .env 特有：行尾 # 注释（引号外）
+        val = detail::normalize_config_value(val, /*strip_comment=*/true);
+        src.emplace(std::string(key), std::string(val));
+        return true;
+    });
 
     return src;
 }
@@ -1052,78 +1104,58 @@ inline Source dotenv_source(const std::string& path,
 inline Source parse_ini(std::string_view text,
                         std::vector<ConfigError>* errors_out = nullptr) {
     Source src;
-    size_t pos = 0;
-    int line_no = 0;
     std::string section;
 
-    while (pos <= text.size()) {
-        size_t eol = text.find('\n', pos);
-        std::string_view line =
-            (eol == std::string_view::npos)
-                ? text.substr(pos)
-                : text.substr(pos, eol - pos);
-        ++line_no;
-
-        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-        line = mws::detail::trim(line);
-
-        if (!line.empty() && line.front() != '#' && line.front() != ';') {
-            if (line.front() == '[') {
-                size_t close = line.find(']');
-                if (close == std::string_view::npos) {
-                    if (errors_out) {
-                        errors_out->push_back(ConfigError{
-                            "", "第 " + std::to_string(line_no) + " 行段落未闭合: " +
-                                std::string(line)
-                        });
-                    }
-                } else {
-                    section = std::string(mws::detail::trim(line.substr(1, close - 1)));
-                }
-            } else {
-                size_t eq = line.find('=');
-                if (eq == std::string_view::npos) {
-                    if (errors_out) {
-                        errors_out->push_back(ConfigError{
-                            "", "第 " + std::to_string(line_no) + " 行缺少 '=': " +
-                                std::string(line)
-                        });
-                    }
-                } else {
-                    std::string_view key = mws::detail::trim(line.substr(0, eq));
-                    std::string_view val = mws::detail::trim(line.substr(eq + 1));
-                    // 去掉引号
-                    if (val.size() >= 2 &&
-                        ((val.front() == '"' && val.back() == '"') ||
-                         (val.front() == '\'' && val.back() == '\''))) {
-                        val = val.substr(1, val.size() - 2);
-                    }
-                    if (key.empty()) {
-                        if (errors_out) {
-                            errors_out->push_back(ConfigError{
-                                "", "第 " + std::to_string(line_no) + " 行键名为空"
-                            });
-                        }
-                    } else {
-                        std::string k(key);
-                        std::string v(val);
-                        if (section.empty()) {
-                            src.emplace(k, v);
-                        } else {
-                            // "section.key"
-                            src.emplace(section + "." + k, v);
-                            // "section_key" 别名（不覆盖已有精确键）
-                            std::string alias = section + "_" + k;
-                            src.emplace(std::move(alias), std::move(v));
-                        }
-                    }
-                }
-            }
+    detail::for_each_config_line(
+        text, [&](int line_no, std::string_view line) -> bool {
+        // .env 用 '#' 注释，INI 用 ';'（两种都接受）
+        if (line.empty() || line.front() == '#' || line.front() == ';') {
+            return true;
         }
 
-        if (eol == std::string_view::npos) break;
-        pos = eol + 1;
-    }
+        // ---- [section] ----
+        if (line.front() == '[') {
+            size_t close = line.find(']');
+            if (close == std::string_view::npos) {
+                detail::add_missing_eq_error(errors_out, line_no, line,
+                                            "段落未闭合");
+            } else {
+                section = std::string(mws::detail::trim(line.substr(1, close - 1)));
+            }
+            return true;
+        }
+
+        size_t eq = line.find('=');
+        if (eq == std::string_view::npos) {
+            detail::add_missing_eq_error(errors_out, line_no, line, "缺少 '='");
+            return true;
+        }
+
+        std::string_view key = mws::detail::trim(line.substr(0, eq));
+        std::string_view val = mws::detail::trim(line.substr(eq + 1));
+
+        if (key.empty()) {
+            detail::add_empty_key_error(errors_out, line_no);
+            return true;
+        }
+
+        // INI 不做行尾 # 注释（strip_comment=false）——
+        // 和 .env 的差异是**有意**的：INI 的值可能含 '#'。
+        val = detail::normalize_config_value(val, /*strip_comment=*/false);
+
+        std::string k(key);
+        std::string v(val);
+        if (section.empty()) {
+            src.emplace(std::move(k), std::move(v));
+        } else {
+            // "section.key"
+            src.emplace(section + "." + k, v);
+            // "section_key" 别名（不覆盖已有精确键）
+            std::string alias = section + "_" + k;
+            src.emplace(std::move(alias), std::move(v));
+        }
+        return true;
+    });
 
     return src;
 }

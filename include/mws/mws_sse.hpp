@@ -395,9 +395,28 @@ public:
     // 广播到所有主题（"*" 通配 topic 也支持，见 send_to）。
     size_t broadcast(std::string_view event, std::string_view data);
 
+    // 用完整的 SseEvent 广播（能带 id / extra 字段）。
+    //
+    // ⚠️ 为什么要这个重载？
+    //    SseTopic 有 broadcast(const SseEvent&)，
+    //    SseHub 只有 broadcast(event, data) ——
+    //    不对称，导致 Hub 侧**发不出带 id 的事件**。
+    //
+    //    带 id 很重要：SSE 的断线重连靠 Last-Event-ID 定位，
+    //    没有 id 的话客户端重连后拿不到补发位置。
+    size_t broadcast(const SseEvent& ev);
+
     // 定向发送：只发给某个 topic 里的某个订阅者
     bool send_to(std::string_view topic_name, std::string_view subscriber_id,
                  std::string_view event, std::string_view data);
+
+    // 用完整的 SseEvent 定向发送（能带 id / extra 字段）。
+    //
+    // ⚠️ 和 broadcast(const SseEvent&) 对称 ——
+    //    SseTopic 有 send_to(id, const SseEvent&)，
+    //    Hub 层之前只有 (event, data) 版本，不对称。
+    bool send_to(std::string_view topic_name, std::string_view subscriber_id,
+                 const SseEvent& ev);
 
     // ---- 统计 ----
     [[nodiscard]] size_t total_subscribers() const;
@@ -890,9 +909,16 @@ inline std::shared_ptr<SseSubscription> SseHub::attach(
 
 inline size_t SseHub::broadcast(std::string_view event,
                                 std::string_view data) {
+    SseEvent ev;
+    ev.event = std::string(event);
+    ev.data = std::string(data);
+    return broadcast(ev);
+}
+
+inline size_t SseHub::broadcast(const SseEvent& ev) {
     size_t total = 0;
     for (auto& t : snapshot_topics()) {
-        total += t->broadcast(event, data);
+        total += t->broadcast(ev);
     }
     // 顺手清理已经没有订阅者的 topic
     //
@@ -978,10 +1004,19 @@ inline void SseHub::prune_empty_topics() {
 inline bool SseHub::send_to(std::string_view topic_name,
                             std::string_view subscriber_id,
                             std::string_view event, std::string_view data) {
+    SseEvent ev;
+    ev.event = std::string(event);
+    ev.data = std::string(data);
+    return send_to(topic_name, subscriber_id, ev);
+}
+
+inline bool SseHub::send_to(std::string_view topic_name,
+                            std::string_view subscriber_id,
+                            const SseEvent& ev) {
     // shared_ptr 版本 —— 保证 topic 在发送期间不会被 remove_topic() 销毁
     auto t = find_topic_shared(topic_name);
     if (!t) return false;
-    return t->send_to(subscriber_id, event, data);
+    return t->send_to(subscriber_id, ev);
 }
 
 inline size_t SseHub::total_subscribers() const {

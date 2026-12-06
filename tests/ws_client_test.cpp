@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // WebSocket 客户端测试
 // ===========================================================================
 #include "mws.hpp"
@@ -36,15 +36,15 @@ int main() {
     ws::WsServer<> ws(srv);
     ws.route("/ws", {
         .on_open = [](ws::WsServer<>::Conn& c) {
-            c.send_text("welcome");
+            (void)c.send_text("welcome");
         },
         .on_message = [](ws::WsServer<>::Conn& c, std::string_view msg, bool is_text) {
             if (msg == "ping-me") {
-                c.send_text("pong-from-server");
+                (void)c.send_text("pong-from-server");
             } else if (msg == "binary") {
-                c.send_binary(std::string_view("\x01\x02\x03", 3));
+                (void)c.send_binary(std::string_view("\x01\x02\x03", 3));
             } else {
-                c.send_text("echo: " + std::string(msg));
+                (void)c.send_text("echo: " + std::string(msg));
             }
         },
     });
@@ -136,7 +136,7 @@ int main() {
         cli.on_text([&](std::string_view s) { got = std::string(s); });
         check(cli.connect(), "cb: connect ok", cli.last_error());
 
-        cli.send_text("cbtest");
+          (void)cli.send_text("cbtest");
         // 等回调触发
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
         while (got.empty() && std::chrono::steady_clock::now() < deadline) {

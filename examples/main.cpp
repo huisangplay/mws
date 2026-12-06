@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws 演示 —— 完整功能总览
 //
 // 本文件把 mws 的所有能力集中演示一遍：
@@ -590,18 +590,21 @@ int main() {
     // ------------------------------------------------------------------
     mws::ws::WsServer<WsState> ws(srv);
     ws.route("/ws", {
-        .on_open = [](mws::ws::WsServer<WsState>::Conn& c) {
-            c.user_data()->room = "lobby";
-            c.subscribe("lobby");
-            c.send_text("welcome to mws websocket");
-        },
+          .on_open = [](mws::ws::WsServer<WsState>::Conn& c) {
+              c.user_data()->room = "lobby";
+              if (!c.subscribe("lobby")) {
+                  (void)c.send_text("subscribe failed");
+                  return;
+              }
+              (void)c.send_text("welcome to mws websocket");
+          },
         .on_message = [](mws::ws::WsServer<WsState>::Conn& c, std::string_view msg,
                          bool is_text) {
             if (is_text) {
                 // 广播给房间里的所有人（不含自己）
-                c.publish("lobby", std::string("broadcast:") + std::string(msg));
+                (void)c.publish("lobby", std::string("broadcast:") + std::string(msg));
             } else {
-                c.send_binary(msg);
+                (void)c.send_binary(msg);
             }
         },
         .on_close = [](mws::ws::WsServer<WsState>::Conn& c, const mws::ws::CloseInfo& info) {

@@ -1,4 +1,4 @@
-﻿// WebSocket 测试
+// WebSocket 测试
 #include "mws.hpp"
 #include "mws_ws.hpp"
 
@@ -25,16 +25,16 @@ int main() {
             auto* st = c.user_data();
             st->id = 42;
             st->name = "client";
-            c.send_text("welcome");
+            (void)c.send_text("welcome");
             std::fprintf(stderr, "[ws] open path=%s\n",
                          std::string(c.path()).c_str());
         },
         .on_message = [](mws::ws::WsServer<ClientState>::Conn& c,
                          std::string_view msg, bool is_text) {
             if (is_text) {
-                c.send_text("echo: " + std::string(msg));
+                (void)c.send_text("echo: " + std::string(msg));
             } else {
-                c.send_binary(msg);
+                (void)c.send_binary(msg);
             }
         },
         .on_close = [](mws::ws::WsServer<ClientState>::Conn& c,
@@ -48,7 +48,7 @@ int main() {
     mws::ws::SimpleWs simple(srv);
     simple.route("/simple", {
         .on_message = [](mws::ws::SimpleWs::Conn& c, std::string_view msg, bool) {
-            c.send_text("simple echo: " + std::string(msg));
+            (void)c.send_text("simple echo: " + std::string(msg));
         },
     });
 

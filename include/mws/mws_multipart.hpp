@@ -53,27 +53,34 @@ public:
     // ---- 元信息 ----
 
     // 表单字段名（Content-Disposition 里的 name=）
-    const std::string& name() const { return name_; }
+    [[nodiscard]] const std::string& name() const { return name_; }
     // 文件名（Content-Disposition 里的 filename=），字段部分为空
-    const std::string& filename() const { return filename_; }
+    [[nodiscard]] const std::string& filename() const { return filename_; }
     // Content-Type，缺省为 application/octet-stream
-    const std::string& content_type() const { return content_type_; }
+    [[nodiscard]] const std::string& content_type() const { return content_type_; }
     // 该部件的所有头（原始名字，小写）
-    const std::vector<std::pair<std::string, std::string>>& headers() const {
+    [[nodiscard]] const std::vector<std::pair<std::string, std::string>>& headers() const {
         return headers_;
     }
 
     // ---- 内容访问 ----
 
     // 完整内容（字段部分 / 小文件）
-    const std::string& content() const { return content_; }
+    [[nodiscard]] const std::string& content() const { return content_; }
 
     // 是否是文件（有 filename）
     [[nodiscard]] bool is_file() const { return !filename_.empty(); }
-    // 内容是否大于阈值（已转存临时文件）
+    // 内容是否已转存到临时文件
+    //
+    // ⚠️ 单一事实来源：只看 temp_path_ 是否为空。
+    //    早期版本这里还有**另一个** spilled_ 布尔字段，
+    //    由 mark_spilled() 设置 —— 但 spilled() 根本不看它，
+    //    于是 mark_spilled() 是个**空操作**（写进去没人读）。
+    //    两个字段表达同一件事 = 必然不同步。
+    //    现在只保留 temp_path_ 作为唯一依据。
     [[nodiscard]] bool spilled() const { return !temp_path_.empty(); }
     // 落盘后的临时文件路径（spilled() 为真时有效）
-    const std::string& temp_path() const { return temp_path_; }
+    [[nodiscard]] const std::string& temp_path() const { return temp_path_; }
 
     // 把内容追加到输出流（已落盘则从文件复制，否则从内存写）
     //
@@ -102,13 +109,16 @@ public:
     //   * 必须在**部件还没结束时**调用（也就是在 on_part 的数据回调里），
     //     否则数据已经在内存里了（但仍然可以正确写出）
     //   * 返回 false 表示打开文件失败
+    //
+    // ⚠️ [[nodiscard]]：打开失败时**什么都没发生**，
+    //    忽略返回值 = 上传文件静默丢失。
+    //    这点和同类的 write_to() 保持一致。
     // =========================================================================
-    bool stream_to_file(const std::string& path) {
+    [[nodiscard]] bool stream_to_file(const std::string& path) {
         if (!file_.is_open()) {
             file_.open(path, std::ios::binary | std::ios::trunc);
             if (!file_) return false;
         }
-        streaming_path_ = path;
         return true;
     }
 
@@ -216,7 +226,6 @@ public:
     void release_memory() { content_.clear(); content_.shrink_to_fit(); }
 
     void set_temp_path(std::string v) { temp_path_ = std::move(v); }
-    void mark_spilled() { spilled_ = true; }
 
     // ---- 复制支持 ----
     //
@@ -226,8 +235,7 @@ public:
         : name_(o.name_), filename_(o.filename_),
           content_type_(o.content_type_), headers_(o.headers_),
           content_(o.content_), bytes_(o.bytes_),
-          streaming_path_(o.streaming_path_), temp_path_(o.temp_path_),
-          spilled_(o.spilled_) {}
+          temp_path_(o.temp_path_) {}
 
     MultipartPart& operator=(const MultipartPart&) = delete;
     MultipartPart(MultipartPart&&) = default;
@@ -241,9 +249,7 @@ private:
     std::string content_;
     size_t bytes_ = 0;
     std::ofstream file_;
-    std::string streaming_path_;
     std::string temp_path_;
-    bool spilled_ = false;
 };
 
 // ===========================================================================
@@ -288,7 +294,7 @@ public:
     }
 
     // 解析错误信息（空 = 没错误）
-    const std::string& error() const { return error_; }
+    [[nodiscard]] const std::string& error() const { return error_; }
 
     [[nodiscard]] bool ok() const { return error_.empty(); }
 
@@ -310,7 +316,6 @@ public:
             // 会有 "--boundary--"，这里允许宽容处理
             close_part();
         }
-        saw_final_ = true;
     }
 
     // 解析出的部件数
@@ -339,7 +344,6 @@ private:
     std::string buf_;
     std::string error_;
     bool in_part_ = false;
-    bool saw_final_ = false;
     size_t part_count_ = 0;
     size_t received_ = 0;
     State state_ = kSeekBoundary;
@@ -408,7 +412,6 @@ private:
             }
             // "--boundary--" 表示结束
             if (buf_[after] == '-' && buf_[after + 1] == '-') {
-                saw_final_ = true;
                 buf_.clear();
                 state_ = kDone;
                 return false;
@@ -736,8 +739,8 @@ public:
         streaming_ = true;
     }
 
-    bool streaming() const { return streaming_; }
-    bool has_handler() const { return (bool)handler_; }
+    [[nodiscard]] bool streaming() const { return streaming_; }
+    [[nodiscard]] bool has_handler() const { return (bool)handler_; }
 
     // 已接收的字节数（用于大小限制检查）
     [[nodiscard]] size_t bytes_received() const { return received_; }

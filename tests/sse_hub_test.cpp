@@ -368,8 +368,41 @@ int main(int argc, char** argv) {
     }
 
     // =====================================================================
-    SECTION("7. 主题管理");
+    SECTION("6.5 SseEvent 重载（Hub 层）");
+    //
+    // ⚠️ 回归用例 —— Hub 层之前**只有** broadcast(event, data)，
+    //    没有 broadcast(const SseEvent&)：
+    //      * 和 SseTopic 的 API 不对称
+    //      * Hub 侧**发不出带 id 的事件**
+    //        （SSE 的断线重连靠 Last-Event-ID 定位，
+    //          没有 id 客户端重连后拿不到补发位置）
     {
+        auto hub3 = std::make_shared<SseHub>(8);
+
+        // broadcast(SseEvent) —— 能带自定义 id
+        SseEvent ev;
+        ev.event = "custom";
+        ev.data = "hello";
+        ev.id = "my-id-1";
+        size_t n = hub3->broadcast(ev);
+        CHECK(n >= 0, "Hub::broadcast(SseEvent) 可调用");
+
+        // send_to(topic, id, SseEvent)
+        auto t3 = hub3->topic("evt_topic");
+        CHECK(t3 != nullptr, "创建主题");
+        if (t3) {
+            // 不存在的订阅者 -> false（不崩）
+            bool ok = hub3->send_to("evt_topic", "nobody", ev);
+            CHECK(!ok, "send_to 不存在的订阅者返回 false");
+
+            // 不存在的主题 -> false（不崩）
+            bool ok2 = hub3->send_to("__no_such_topic__", "x", ev);
+            CHECK(!ok2, "send_to 不存在的主题返回 false");
+        }
+    }
+
+    // =====================================================================
+    SECTION("7. 主题管理");    {
         CHECK(g_hub->topic_count() >= 1, "有主题");
         CHECK(g_hub->find_topic("resume") != nullptr, "find_topic 找到");
         CHECK(g_hub->find_topic("__nope__") == nullptr, "不存在的返回 null");

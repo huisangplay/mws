@@ -1069,49 +1069,7 @@ public:
     //    这靠 ValueFallback 这个 trait 规范化。
     template <typename T>
     typename ValueFallback<T>::type value(std::string_view key, T fallback = T{}) const {
-        using R = typename ValueFallback<T>::type;
-
-        const JsonValue* v = find(key);
-        if (!v) return to_result<R>(fallback);
-
-        if constexpr (std::same_as<R, bool>) {
-            if (v->type == Type::Bool) return v->boolean;
-            if (v->type == Type::Number) return v->number != 0;
-            return to_result<R>(fallback);
-        } else if constexpr (std::is_arithmetic_v<R>) {
-            if (v->type == Type::Number) {
-                // ⚠️ 不能直接 static_cast<R>(v->number) ——
-                //   JSON 数字可能是 1e300，转成 int 是 UB。
-                //   越界时返回 fallback。
-                R out{};
-                if (detail::double_to_arith(v->number, out)) return out;
-                return to_result<R>(fallback);
-            }
-            if (v->type == Type::Bool) {
-                return static_cast<R>(v->boolean ? 1 : 0);
-            }
-            return to_result<R>(fallback);
-        } else if constexpr (std::same_as<R, std::string>) {
-            if (v->type == Type::String) return v->str;
-            if (v->type == Type::Number) {
-                // 数字转字符串：整数不要小数点
-                //
-                // ⚠️ 必须用 detail::double_to_ll() ——
-                //   `v->number == static_cast<long long>(v->number)` 这种写法
-                //   会**先执行转换**，对 1e300 / inf / NaN 就是 UB。
-                long long n = 0;
-                if (detail::double_to_ll(v->number, n) &&
-                    static_cast<double>(n) == v->number) {
-                    return std::to_string(n);
-                }
-                return std::to_string(v->number);
-            }
-            if (v->type == Type::Bool) return v->boolean ? "true" : "false";
-            return to_result<R>(fallback);
-        } else {
-            // 其它类型（自定义 struct 等）：交给 json_read 体系处理
-            return to_result<R>(fallback);
-        }
+        return convert_value<T>(find(key), fallback);
     }
 
     // ---- 点号路径取值 + 默认值 ----
@@ -1126,44 +1084,7 @@ public:
     template <typename T>
     typename ValueFallback<T>::type value_at_path(std::string_view path,
                                                  T fallback = T{}) const {
-        using R = typename ValueFallback<T>::type;
-
-        const JsonValue* v = at_path(path);
-        if (!v) return to_result<R>(fallback);
-
-        if constexpr (std::same_as<R, bool>) {
-            if (v->type == Type::Bool) return v->boolean;
-            if (v->type == Type::Number) return v->number != 0;
-            return to_result<R>(fallback);
-        } else if constexpr (std::is_arithmetic_v<R>) {
-            if (v->type == Type::Number) {
-                // ⚠️ 不能直接 static_cast<R>(v->number) ——
-                //   JSON 数字可能是 1e300，转成 int 是 UB。
-                //   越界时返回 fallback。
-                R out{};
-                if (detail::double_to_arith(v->number, out)) return out;
-                return to_result<R>(fallback);
-            }
-            if (v->type == Type::Bool) return static_cast<R>(v->boolean ? 1 : 0);
-            return to_result<R>(fallback);
-        } else if constexpr (std::same_as<R, std::string>) {
-            if (v->type == Type::String) return v->str;
-            if (v->type == Type::Number) {
-                // ⚠️ 必须用 detail::double_to_ll() ——
-                //   `v->number == static_cast<long long>(v->number)` 这种写法
-                //   会**先执行转换**，对 1e300 / inf / NaN 就是 UB。
-                long long n = 0;
-                if (detail::double_to_ll(v->number, n) &&
-                    static_cast<double>(n) == v->number) {
-                    return std::to_string(n);
-                }
-                return std::to_string(v->number);
-            }
-            if (v->type == Type::Bool) return v->boolean ? "true" : "false";
-            return to_result<R>(fallback);
-        } else {
-            return to_result<R>(fallback);
-        }
+        return convert_value<T>(at_path(path), fallback);
     }
 
     // string_view 版本（避免拷贝）
@@ -1265,6 +1186,61 @@ private:
             }
         } else {
             return static_cast<R>(fallback);
+        }
+    }
+
+    // 把一个 JsonValue 转成目标类型 R（带 fallback）。
+    //
+    // ⚠️ value() 和 value_at_path() 共用这一个实现。
+    //    早期两者各写了一份**完全一样**的转换逻辑 ——
+    //    改了一处（比如加了 bool->number 的转换）忘了改另一处，
+    //    于是 "顶层取值" 和 "点号路径取值" 行为静默分叉。
+    //
+    // v == nullptr 表示「没找到」-> 返回 fallback。
+    template <typename T>
+    typename ValueFallback<T>::type convert_value(const JsonValue* v,
+                                                  const T& fallback) const {
+        using R = typename ValueFallback<T>::type;
+
+        if (!v) return to_result<R>(fallback);
+
+        if constexpr (std::same_as<R, bool>) {
+            if (v->type == Type::Bool) return v->boolean;
+            if (v->type == Type::Number) return v->number != 0;
+            return to_result<R>(fallback);
+        } else if constexpr (std::is_arithmetic_v<R>) {
+            if (v->type == Type::Number) {
+                // ⚠️ 不能直接 static_cast<R>(v->number) ——
+                //   JSON 数字可能是 1e300，转成 int 是 UB。
+                //   越界时返回 fallback。
+                R out{};
+                if (detail::double_to_arith(v->number, out)) return out;
+                return to_result<R>(fallback);
+            }
+            if (v->type == Type::Bool) {
+                return static_cast<R>(v->boolean ? 1 : 0);
+            }
+            return to_result<R>(fallback);
+        } else if constexpr (std::same_as<R, std::string>) {
+            if (v->type == Type::String) return v->str;
+            if (v->type == Type::Number) {
+                // 数字转字符串：整数不要小数点
+                //
+                // ⚠️ 必须用 detail::double_to_ll() ——
+                //   `v->number == static_cast<long long>(v->number)` 这种写法
+                //   会**先执行转换**，对 1e300 / inf / NaN 就是 UB。
+                long long n = 0;
+                if (detail::double_to_ll(v->number, n) &&
+                    static_cast<double>(n) == v->number) {
+                    return std::to_string(n);
+                }
+                return std::to_string(v->number);
+            }
+            if (v->type == Type::Bool) return v->boolean ? "true" : "false";
+            return to_result<R>(fallback);
+        } else {
+            // 其它类型（自定义 struct 等）：交给 json_read 体系处理
+            return to_result<R>(fallback);
         }
     }
 
