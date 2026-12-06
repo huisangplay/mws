@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #ifndef MWS_MOD_CONFIG
 #define MWS_MOD_CONFIG
@@ -281,6 +281,47 @@ public:
         return *parsed;
     }
 
+    // 取整数；缺失或非法 -> 记错误，返回 0
+    //
+    // ⚠️ 和 get_int 的区别：
+    //    get_int 缺失时返回 fallback（fallback 可能是 0，也可能是别的）；
+    //    require_int **没有 fallback** —— 缺失就是缺失，返回 0 表示"没拿到"，
+    //    错误已经记进 errors() 里了。
+    //
+    //    为什么之前只有 require_str？
+    //      因为「必填」这个语义在字符串上最常见（密钥、地址、DSN）。
+    //      但整数配置同样有必填场景（PORT、WORKER_COUNT），
+    //      没有 require_int 就只能用 get_int + 手动检查 errors()，
+    //      API 这里是**不对称**的。
+    [[nodiscard]] int require_int(std::string_view key) const {
+        const Value* v = find(key);
+        if (!v) {
+            add_error(key, "缺少必填配置项（期望整数）");
+            return 0;
+        }
+        auto parsed = mws::detail::num::parse_int<int>(*v);
+        if (!parsed) {
+            add_error(key, "不是合法整数: " + *v);
+            return 0;
+        }
+        return *parsed;
+    }
+
+    // 取 64 位整数；缺失或非法 -> 记错误，返回 0
+    [[nodiscard]] int64_t require_int64(std::string_view key) const {
+        const Value* v = find(key);
+        if (!v) {
+            add_error(key, "缺少必填配置项（期望 64 位整数）");
+            return 0;
+        }
+        auto parsed = mws::detail::num::parse_int<int64_t>(*v);
+        if (!parsed) {
+            add_error(key, "不是合法整数: " + *v);
+            return 0;
+        }
+        return *parsed;
+    }
+
     // 取整数；缺失或非法 -> 返回 nullopt（不记录错误）
     [[nodiscard]] std::optional<int> try_int(std::string_view key) const {
         const Value* v = find(key);
@@ -337,6 +378,21 @@ public:
         return mws::detail::num::parse_double(*v);
     }
 
+    // 取浮点数；缺失或非法 -> 记错误，返回 0
+    [[nodiscard]] double require_double(std::string_view key) const {
+        const Value* v = find(key);
+        if (!v) {
+            add_error(key, "缺少必填配置项（期望浮点数）");
+            return 0.0;
+        }
+        auto parsed = mws::detail::num::parse_double(*v);
+        if (!parsed) {
+            add_error(key, "不是合法浮点数: " + *v);
+            return 0.0;
+        }
+        return *parsed;
+    }
+
     // ---- 布尔 ----
     //
     // 接受的字面量（和全 SDK 的 parse_bool 一致）：
@@ -361,6 +417,21 @@ public:
         const Value* v = find(key);
         if (!v) return std::nullopt;
         return mws::detail::parse_bool(*v);
+    }
+
+    // 取布尔值；缺失或非法 -> 记错误，返回 false
+    [[nodiscard]] bool require_bool(std::string_view key) const {
+        const Value* v = find(key);
+        if (!v) {
+            add_error(key, "缺少必填配置项（期望布尔值）");
+            return false;
+        }
+        auto parsed = mws::detail::parse_bool(*v);
+        if (!parsed) {
+            add_error(key, "不是合法布尔值: " + *v);
+            return false;
+        }
+        return *parsed;
     }
 
     // ---- 列表（逗号分隔） ----
@@ -1000,7 +1071,7 @@ inline void add_empty_key_error(std::vector<ConfigError>* errors_out,
 //
 // ⚠️ Windows 上环境变量名**大小写不敏感**，Linux 上敏感。
 //    这里原样保留键名，需要时用 alias() 做兼容。
-inline Source env_source() {
+[[nodiscard]] inline Source env_source() {
     Source src;
 #if defined(_WIN32)
     char** env = *detail::__p__environ();
@@ -1037,7 +1108,7 @@ inline Source env_source() {
 //
 // 非法行会被跳过（返回的 Source 里没有这一项），
 // 同时记录在 errors_out 里（如果传了的话）。
-inline Source parse_dotenv(std::string_view text,
+[[nodiscard]] inline Source parse_dotenv(std::string_view text,
                            std::vector<ConfigError>* errors_out = nullptr) {
     Source src;
 
@@ -1078,7 +1149,7 @@ inline Source parse_dotenv(std::string_view text,
 //
 // ⚠️ 文件不存在不算错误（返回空 Source）——
 //    .env 通常是可选的，缺失时用环境变量就行。
-inline Source dotenv_source(const std::string& path,
+[[nodiscard]] inline Source dotenv_source(const std::string& path,
                             std::vector<ConfigError>* errors_out = nullptr) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return {};
@@ -1101,7 +1172,7 @@ inline Source dotenv_source(const std::string& path,
 // "section_key" 两种形式注册，方便 "PORT" 和 "server.port" 都能取到。
 //
 // ⚠️ 别名不会覆盖已有的精确匹配。
-inline Source parse_ini(std::string_view text,
+[[nodiscard]] inline Source parse_ini(std::string_view text,
                         std::vector<ConfigError>* errors_out = nullptr) {
     Source src;
     std::string section;
@@ -1161,7 +1232,7 @@ inline Source parse_ini(std::string_view text,
 }
 
 // 从 INI 文件读取
-inline Source ini_source(const std::string& path,
+[[nodiscard]] inline Source ini_source(const std::string& path,
                           std::vector<ConfigError>* errors_out = nullptr) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return {};
@@ -1176,7 +1247,7 @@ inline Source ini_source(const std::string& path,
 // ===========================================================================
 
 // 从环境变量构造 Config
-inline Config from_env() {
+[[nodiscard]] inline Config from_env() {
     return Config(env_source());
 }
 
@@ -1184,19 +1255,19 @@ inline Config from_env() {
 //
 // ⚠️ 只含 .env 的值（不含环境变量）。
 //    要「环境变量优先」用 from_env_with_dotenv()。
-inline Config from_dotenv(const std::string& path) {
+[[nodiscard]] inline Config from_dotenv(const std::string& path) {
     return Config(dotenv_source(path));
 }
 
 // 从 INI 文件构造 Config
-inline Config from_ini(const std::string& path) {
+[[nodiscard]] inline Config from_ini(const std::string& path) {
     return Config(ini_source(path));
 }
 
 // 环境变量 + .env（环境变量优先）。
 //
 // .env 只做**补充**：真实环境变量已有的 key 不会被 .env 覆盖。
-inline Config from_env_with_dotenv(const std::string& path) {
+[[nodiscard]] inline Config from_env_with_dotenv(const std::string& path) {
     Config cfg;
     cfg.merge(dotenv_source(path));   // 低的先
     cfg.merge(env_source());          // 高的后（不覆盖已有的）
@@ -1204,7 +1275,7 @@ inline Config from_env_with_dotenv(const std::string& path) {
 }
 
 // 环境变量 + .env + INI（环境变量 > .env > INI）
-inline Config from_all(const std::string& dotenv_path,
+[[nodiscard]] inline Config from_all(const std::string& dotenv_path,
                        const std::string& ini_path) {
     Config cfg;
     cfg.merge(ini_source(ini_path));
@@ -1228,28 +1299,42 @@ inline Config from_all(const std::string& dotenv_path,
 namespace env {
 
 // 取环境变量的原始值
-inline std::optional<std::string> get(std::string_view key) {
+[[nodiscard]] inline std::optional<std::string> get(std::string_view key) {
     const char* v = std::getenv(std::string(key).c_str());
     if (!v) return std::nullopt;
     return std::string(v);
 }
 
 // 取环境变量，缺失时用 fallback
-inline std::string get_or(std::string_view key, std::string_view fallback = "") {
+[[nodiscard]] inline std::string get_or(std::string_view key,
+                                        std::string_view fallback = "") {
     auto v = get(key);
     return v ? *v : std::string(fallback);
 }
 
 // 取整数，缺失或非法时用 fallback
-inline int get_int(std::string_view key, int fallback = 0) {
+[[nodiscard]] inline int get_int(std::string_view key, int fallback = 0) {
     auto v = get(key);
     if (!v) return fallback;
     auto parsed = mws::detail::num::parse_int<int>(*v);
     return parsed ? *parsed : fallback;
 }
 
+// 取 64 位整数，缺失或非法时用 fallback
+//
+// 为什么要单独一个？
+//   get_int 返回 int —— 超过 INT_MAX 的值（比如纳秒时间戳、
+//   大端口号、64 位 ID）会被**静默截断**。
+//   Config 那边有 get_int64 对应，这里也补上，保持两边对称。
+[[nodiscard]] inline int64_t get_int64(std::string_view key, int64_t fallback = 0) {
+    auto v = get(key);
+    if (!v) return fallback;
+    auto parsed = mws::detail::num::parse_int<int64_t>(*v);
+    return parsed ? *parsed : fallback;
+}
+
 // 取浮点数，缺失或非法时用 fallback
-inline double get_double(std::string_view key, double fallback = 0.0) {
+[[nodiscard]] inline double get_double(std::string_view key, double fallback = 0.0) {
     auto v = get(key);
     if (!v) return fallback;
     auto parsed = mws::detail::num::parse_double(*v);
@@ -1257,7 +1342,7 @@ inline double get_double(std::string_view key, double fallback = 0.0) {
 }
 
 // 取布尔值，缺失或非法时用 fallback
-inline bool get_bool(std::string_view key, bool fallback = false) {
+[[nodiscard]] inline bool get_bool(std::string_view key, bool fallback = false) {
     auto v = get(key);
     if (!v) return fallback;
     auto parsed = mws::detail::parse_bool(*v);
@@ -1265,7 +1350,7 @@ inline bool get_bool(std::string_view key, bool fallback = false) {
 }
 
 // 取逗号分隔的列表
-inline std::vector<std::string> get_list(std::string_view key) {
+[[nodiscard]] inline std::vector<std::string> get_list(std::string_view key) {
     std::vector<std::string> out;
     auto v = get(key);
     if (!v) return out;

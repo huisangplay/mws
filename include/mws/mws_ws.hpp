@@ -75,11 +75,11 @@ struct CloseInfo {
 //     `type == MsgType::text ? uWS::OpCode::TEXT : uWS::OpCode::BINARY`
 //
 // 统一到这里之后，加一种消息类型只需要改一处。
-inline uWS::OpCode to_opcode(MsgType type) noexcept {
+[[nodiscard]] inline uWS::OpCode to_opcode(MsgType type) noexcept {
     return (type == MsgType::text) ? uWS::OpCode::TEXT : uWS::OpCode::BINARY;
 }
 
-inline MsgType to_msg_type(uWS::OpCode op) noexcept {
+[[nodiscard]] inline MsgType to_msg_type(uWS::OpCode op) noexcept {
     return (op == uWS::OpCode::TEXT) ? MsgType::text : MsgType::binary;
 }
 
@@ -317,14 +317,24 @@ public:
         //
         // 3) 都不配 -> 不做子协议协商（响应里不带该头）。
         //
-        std::vector<std::string> subprotocols;
+        // ⚠️ 每个成员都有显式默认初始化（= {}）——
+        //    这样 Behavior 就不是聚合类型了，用户**不能**再用
+        //    `Behavior{fn1, fn2}` 这种位置初始化（顺序容易搞错）。
+        //    必须写 `Behavior{.on_message = fn}` 这种具名初始化。
+        //
+        //    为什么要这么做？
+        //      * 位置初始化对 9 个回调来说极易写错顺序
+        //        （编译器只报 -Wmissing-field-initializers，不报错）
+        //      * 具名初始化自解释，加字段也不会打乱已有代码
+        //      * 顺带把那个 96 条的 -Wmissing-field-initializers 警告消掉
+        std::vector<std::string> subprotocols = {};
 
         // 自定义选择逻辑（可选）。offered 是客户端原始的候选列表字符串。
         std::function<bool(std::string_view offered, std::string& selected)>
-            on_negotiate;
+            on_negotiate = {};
 
         // 连接建立
-        std::function<void(Conn&)> on_open;
+        std::function<void(Conn&)> on_open = {};
         // 收到消息（is_text 表示是文本帧）
         //
         // 注意：这里用的是 `bool`，而客户端（WsMessage）用的是 `MsgType` ——
@@ -333,19 +343,19 @@ public:
         //
         // on_message 和 on_message_typed **可以同时设**，
         // 两个都会被调用（on_message 先）。
-        std::function<void(Conn&, std::string_view, bool)> on_message;
+        std::function<void(Conn&, std::string_view, bool)> on_message = {};
         // 收到消息（用 MsgType 表示类型 —— 和客户端 mws::ws::MsgType 一致）
-        std::function<void(Conn&, std::string_view, MsgType)> on_message_typed;
+        std::function<void(Conn&, std::string_view, MsgType)> on_message_typed = {};
         // 连接关闭
-        std::function<void(Conn&, const CloseInfo&)> on_close;
+        std::function<void(Conn&, const CloseInfo&)> on_close = {};
         // 收到 ping
-        std::function<void(Conn&, std::string_view)> on_ping;
+        std::function<void(Conn&, std::string_view)> on_ping = {};
         // 收到 pong
-        std::function<void(Conn&, std::string_view)> on_pong;
+        std::function<void(Conn&, std::string_view)> on_pong = {};
         // 背压解除（可以继续发了）
-        std::function<void(Conn&)> on_drain;
+        std::function<void(Conn&)> on_drain = {};
         // 升级完成前（可以在这里做鉴权，失败就 reject）
-        std::function<bool(Conn&)> on_upgrade;
+        std::function<bool(Conn&)> on_upgrade = {};
     };
 
     explicit WsServer(Server& srv) : srv_(srv) {}

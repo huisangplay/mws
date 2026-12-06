@@ -207,7 +207,7 @@ struct Civil {
     return c;
 }
 
-inline constexpr sys_time from_civil(int y, unsigned mo, unsigned d,
+[[nodiscard]] inline constexpr sys_time from_civil(int y, unsigned mo, unsigned d,
                                      unsigned h = 0, unsigned mi = 0,
                                      unsigned s = 0) noexcept {
     int64_t days = days_from_civil(y, mo, d);
@@ -294,7 +294,7 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
 }
 
 // Unix 时间戳 -> sys_time
-inline sys_time from_unix_seconds(int64_t sec) noexcept {
+[[nodiscard]] inline sys_time from_unix_seconds(int64_t sec) noexcept {
     return sys_time{seconds{sec}};
 }
 
@@ -821,12 +821,12 @@ inline sys_time from_unix_seconds(int64_t sec) noexcept {
 // ===========================================================================
 
 // 安全的偏移：加一个 duration 到时间点
-inline sys_time add(sys_time t, Duration d) noexcept {
+[[nodiscard]] inline sys_time add(sys_time t, Duration d) noexcept {
     return t + std::chrono::duration_cast<seconds>(d);
 }
 
 // 现在 + duration
-inline sys_time now_plus(Duration d) noexcept {
+[[nodiscard]] inline sys_time now_plus(Duration d) noexcept {
     return add(now(), d);
 }
 

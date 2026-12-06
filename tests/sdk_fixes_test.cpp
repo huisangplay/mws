@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // SDK 易用性 / Bug 修复回归测试
 //
 // 覆盖本轮修掉的问题：
@@ -29,29 +29,46 @@ using namespace mws;
 
 static int g_pass = 0, g_fail = 0;
 
-#define CHECK(cond, ...)                                                     \
+// CHECK(cond, msg) —— msg 必须是 const char*（字面量）
+//
+// ⚠️ 之前这里是 `std::printf("  [PASS] %s\n", __VA_ARGS__)` ——
+//    宏是可变参数的，调用方写成 CHECK(cond, "msg", extra) 时
+//    extra 会被**静默丢弃**（格式串只有一个 %s，多余参数被忽略），
+//    而且编译器会报 -Wformat-extra-args。
+//
+//    现在明确只收一个 msg 参数：
+//      * 多传参数 -> 编译错误（而不是静默丢信息）
+//      * 少传参数 -> 编译错误
+//    需要带上下文用 CHECKS(cond, msg, ctx)。
+#define CHECK(cond, msg)                                                    \
     do {                                                                    \
         if (cond) {                                                         \
             ++g_pass;                                                       \
-            std::printf("  [PASS] %s\n", __VA_ARGS__);                      \
+            std::printf("  [PASS] %s\n", std::string(msg).c_str());                            \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", __VA_ARGS__, __FILE__,    \
+            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__,          \
                         __LINE__);                                          \
         }                                                                   \
         std::fflush(stdout);                                                \
     } while (0)
 
 // 带上下文（字符串）的检查：自动用 .c_str()，避免把 std::string 当 %s 传
+//
+// ⚠️ msg 也用 std::string(msg).c_str() 包一层 ——
+//    调用方有可能传 std::string（比如 "前缀: " + 变量），
+//    直接传给 %s 是**未定义行为**。
 #define CHECKS(cond, msg, ctx)                                              \
     do {                                                                    \
         if (cond) {                                                         \
             ++g_pass;                                                       \
-            std::printf("  [PASS] %s (%s)\n", msg, ctx.c_str());             \
+            std::printf("  [PASS] %s (%s)\n", std::string(msg).c_str(),     \
+                        ctx.c_str());                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s (ctx=%s)  (%s:%d)\n", msg, ctx.c_str(),\
-                        __FILE__, __LINE__);                                  \
+            std::printf("  [FAIL] %s (ctx=%s)  (%s:%d)\n",                  \
+                        std::string(msg).c_str(), ctx.c_str(),              \
+                        __FILE__, __LINE__);                                 \
         }                                                                   \
         std::fflush(stdout);                                                \
     } while (0)
@@ -399,7 +416,7 @@ int main() {
         auto r = cli.post("/post-redirect", "payload");
         CHECK(r.has_value(), "redirect: POST 302 成功");
         if (r) {
-            CHECK(r->body.find("method=GET") != std::string::npos,
+            CHECKS(r->body.find("method=GET") != std::string::npos,
                   "redirect: 302 后变成 GET", r->body);
         }
     }
@@ -441,7 +458,7 @@ int main() {
             // has_cookie("session") 应为 1
             // 但关键是 has_cookie("sess") 不能因为 "session" 而误判 ——
             // 两者都存在，所以这里只能验证「不会漏」
-            CHECK(r->body == "1|1", "srv: has_cookie 精确匹配", r->body);
+            CHECKS(r->body == "1|1", "srv: has_cookie 精确匹配", r->body);
         }
 
         // 只有 session=abc 时，has_cookie("sess") 必须是 0
@@ -482,7 +499,7 @@ int main() {
             auto r = pool.get("/chain");
             CHECK(r.has_value(), "pool: 第一个池请求成功");
             auto st = pool.stats();
-            CHECK(st.created >= 1, "pool: 第一个池 stats 有记录",
+            CHECKS(st.created >= 1, "pool: 第一个池 stats 有记录",
                   std::to_string(st.created));
         }
         {
@@ -491,7 +508,7 @@ int main() {
             auto r = pool2.get("/chain");
             CHECK(r.has_value(), "pool: 第二个池请求成功");
             auto st = pool2.stats();
-            CHECK(st.created >= 1, "pool: 第二个池 stats 有独立记录",
+            CHECKS(st.created >= 1, "pool: 第二个池 stats 有独立记录",
                   std::to_string(st.created));
         }
     }
@@ -524,7 +541,7 @@ int main() {
             auto r = cli.get("/cookie-special");
             CHECK(r.has_value(), "cookie: 特殊字符请求成功");
             // 值 "a;b c=d" 编码后应该是 "a%3Bb%20c%3Dd"
-            CHECK(cli.jar_cookie("token") == "a;b c=d",
+            CHECKS(cli.jar_cookie("token") == "a;b c=d",
                   "cookie: 特殊字符的值被编码后能原样还原",
                   cli.jar_cookie("token"));
         }
@@ -555,7 +572,7 @@ int main() {
         auto r = cli.get("/status-418");
         CHECK(r.has_value(), "status: 418 请求成功");
         if (r) {
-            CHECK(r->status == 418, "status: 418 原样返回",
+            CHECKS(r->status == 418, "status: 418 原样返回",
                   std::to_string(r->status));
             CHECK(r->body == "teapot", "status: 418 body 正确");
         }
@@ -563,7 +580,7 @@ int main() {
         auto r2 = cli.get("/status-451");
         CHECK(r2.has_value(), "status: 451 请求成功");
         if (r2) {
-            CHECK(r2->status == 451, "status: 451 原样返回",
+            CHECKS(r2->status == 451, "status: 451 原样返回",
                   std::to_string(r2->status));
         }
 
@@ -571,7 +588,7 @@ int main() {
         auto r3 = cli.get("/status-307");
         CHECK(r3.has_value(), "status: 307 请求成功");
         if (r3) {
-            CHECK(r3->status == 200, "status: 307 被跟随后到目标",
+            CHECKS(r3->status == 200, "status: 307 被跟随后到目标",
                   std::to_string(r3->status));
         }
     }
@@ -588,7 +605,7 @@ int main() {
         Res a(nullptr);
         a.type("application/vnd.custom+json");
         Res b(std::move(a));
-        CHECK(b.content_type() == "application/vnd.custom+json",
+        CHECKS(b.content_type() == "application/vnd.custom+json",
               "move: 移动后 Content-Type 保持不变",
               std::string(b.content_type()));
 
@@ -596,7 +613,7 @@ int main() {
         c.type("text/plain");
         Res d(nullptr);
         d = std::move(c);
-        CHECK(d.content_type() == "text/plain",
+        CHECKS(d.content_type() == "text/plain",
               "move: 移动赋值后 Content-Type 保持不变",
               std::string(d.content_type()));
     }
@@ -608,9 +625,9 @@ int main() {
         a.header("X-Moved", "value1");
         a.header("X-Other", "value2");
         Res b(std::move(a));
-        CHECK(b.header("x-moved") == "value1", "move: 移动后 header 仍可读",
+        CHECKS(b.header("x-moved") == "value1", "move: 移动后 header 仍可读",
               std::string(b.header("x-moved")));
-        CHECK(b.header("x-other") == "value2", "move: 第二个 header 仍在",
+        CHECKS(b.header("x-other") == "value2", "move: 第二个 header 仍在",
               std::string(b.header("x-other")));
     }
 

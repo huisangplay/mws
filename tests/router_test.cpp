@@ -62,6 +62,19 @@ int main() {
         res.text("s=" + std::string(req.param("s")));
     });
 
+    // ⚠️ 回归用例 —— "<len=0>" 的 max_len == 0 曾经被当成「不限」，
+    //    导致 ":s<len=0>" 匹配**任意长度**（约束完全失效）。
+    //    现在用 has_max_len 区分「没设」和「设成 0」。
+    //
+    // ⚠️ 参数**不能放在最后一段**：
+    //    路由器（uWS 和 mws 的约束路由器都）会跳过空段，
+    //    所以 "/zerolen/" 的段数是 1，而路由 "/zerolen/:s" 是 2 段 ——
+    //    永远匹配不上（404）。
+    //    所以这里把参数放在**中间**：/zerolen/:s/end
+    srv.get("/zerolen/:s<len=0>/end", [](const Req& req, Res& res) {
+        res.text("s=[" + std::string(req.param("s")) + "]");
+    });
+
     // 类型 + 长度**组合**约束（曾经的 bug：min/max 会把 int 类型覆盖掉）
     srv.get("/combo/:n<int,min=1,max=3>", [](const Req& req, Res& res) {
         res.text("n=" + std::string(req.param("n")));
@@ -211,6 +224,32 @@ int main() {
         check(r3 && r3->status == 400, "range: below min -> 400");
         auto r4 = cli.get("/range/abcde");
         check(r4 && r4->status == 400, "range: above max -> 400");
+    }
+
+    std::printf("== <len=0> 精确零长度约束 ==\n");
+    //
+    // ⚠️ 回归用例 —— 曾经的 bug：
+    //   max_len 用 0 表示「不限」，所以 "<len=0>"（长度正好 0）
+    //   被解析成「长度不限」—— ":s<len=0>" 匹配**任意长度**，约束彻底失效。
+    //
+    //   现在用 has_max_len 单独表示「是否设置过上限」，
+    //   max_len == 0 就是真的 0。
+    {
+        // 空参数：/zerolen//end -> 中间那段是空串（长度 0）
+        auto r = cli.get("/zerolen//end");
+        check(r && r->status == 200, "zerolen: 空串 ok",
+              std::to_string(r ? r->status : -1));
+        if (r) check(r->body == "s=[]", "zerolen: 参数为空", r->body);
+
+        // 长度 1 -> 必须被拒（这正是旧 bug 漏掉的情况）
+        auto r2 = cli.get("/zerolen/a/end");
+        check(r2 && r2->status == 400, "zerolen: 长度 1 -> 400",
+              std::to_string(r2 ? r2->status : -1));
+
+        // 长度 3 -> 必须被拒
+        auto r3 = cli.get("/zerolen/abc/end");
+        check(r3 && r3->status == 400, "zerolen: 长度 3 -> 400",
+              std::to_string(r3 ? r3->status : -1));
     }
 
     std::printf("== 无约束路由不受影响 ==\n");

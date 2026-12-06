@@ -654,7 +654,7 @@ public:
     Validator() = default;
 
     // ---- 构造 ----
-    static Validator for_request(const Req& req, std::string body = {}) {
+    [[nodiscard]] static Validator for_request(const Req& req, std::string body = {}) {
         Validator v;
         // ⚠️ req_ 只是**构造期**的临时借用，不是长期持有的指针。
         //
@@ -736,7 +736,7 @@ public:
     // 跑过一次了吗
     [[nodiscard]] bool ran() const noexcept { return ran_; }
 
-    const std::vector<ValidationError>& errors() const {
+    [[nodiscard]] const std::vector<ValidationError>& errors() const {
         const_cast<Validator*>(this)->ensure_run();
         return errors_;
     }
@@ -1071,7 +1071,7 @@ private:
 // ===========================================================================
 // 便捷入口
 // ===========================================================================
-inline Validator validate(const Req& req, std::string body = {}) {
+[[nodiscard]] inline Validator validate(const Req& req, std::string body = {}) {
     return Validator::for_request(req, std::move(body));
 }
 

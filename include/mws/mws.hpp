@@ -4797,7 +4797,6 @@ inline constexpr bool handler_returns_result_v =
 //    这时候 sent_ 还是 false，但内容已经定了 —— 再写会覆盖它。
 template <typename F>
 inline Middleware as_result_middleware(F&& f) {
-    using Fn = std::remove_cvref_t<F>;
     return [fn = std::forward<F>(f)](const Req& req, Res& res,
                                      const Next& next) {
         auto r = fn(req, res, next);
@@ -5172,7 +5171,13 @@ public:
         // 以前是放在 match_one() 里，每试一条路由就把整个 path
         // 又扫一遍。N 条路由就是 O(N × path_length)，
         // 现在是 O(path_length + N)。
-        const size_t seg_count = count_segments(path);
+        //
+        // ⚠️ 但「允许空段的路由」（含 <len=0> 参数的）需要**另一种**段数 ——
+        //    那种路由下空段也算一段，否则 "/x//y" 算出 2 段，
+        //    而路由 "/x/:id<len=0>/y" 是 3 段，段数筛不上，永远 404。
+        //    所以两种段数各算一次，按路由选用。
+        const size_t seg_count = count_segments(path, /*allow_empty_seg=*/false);
+        const size_t seg_count_with_empty = count_segments(path, /*allow_empty_seg=*/true);
 
         // 复用的参数缓冲区：匹配失败时直接 clear() 重用，
         // 不用每次都重新分配一个 vector（那是一次堆分配）。
@@ -5181,7 +5186,12 @@ public:
 
         for (auto& r : routes_) {
             scratch.clear();
-            int state = match_one(r, path, seg_count, scratch);
+            // 选对该路由适用的段数：
+            //   - 允许空段的路由 -> 用「空段也算一段」的那个
+            //   - 普通路由       -> 用「跳过空段」的那个
+            const bool allow_empty = route_allows_empty_seg(r);
+            const size_t use_count = allow_empty ? seg_count_with_empty : seg_count;
+            int state = match_one(r, path, use_count, scratch);
             if (state == 1) {
                 out_params = std::move(scratch);
                 return r.entry;         // 完全匹配
@@ -5213,17 +5223,46 @@ private:
     //
     //    以前的实现是「数 '/' 的个数再减 1」，
     //    对 "/" 算出 1 段，而 parse_path 算出 0 段 —— 根路由匹配不上。
-    static size_t count_segments(std::string_view path) {
+    //
+    // ⚠️ allow_empty_seg：允许「空段也算一段」吗？
+    //
+    //    这是给 <len=0> 这类「参数可以取空值」的约束用的。
+    //    普通路由必须保持「跳过空段」的语义（否则 "/a//b" 会变成 3 段，
+    //    把所有已有的 2 段路由全部打乱）。
+    //
+    //    所以这里按调用方的路由决定：
+    //      - 路由里没有任何「允许空值」的参数 -> 跳过空段（普通语义）
+    //      - 路由里有 -> 空段保留，交给 match_one 逐段判断
+    //
+    // ⚠️ **前导 '/' 不算段**：
+    //    "/a/b" 的前导 '/' 前面是空的，如果算进去就会多出一段。
+    //    所以先把开头的 '/' 去掉再数。
+    static size_t count_segments(std::string_view path, bool allow_empty_seg) {
+        // 去掉前导 '/'（只去一个 —— "//a" 的第二个 '/' 是真的空段）
+        if (!path.empty() && path[0] == '/') path.remove_prefix(1);
+
         size_t seg_count = 0;
         size_t i = 0;
         while (i <= path.size()) {
             size_t slash = path.find('/', i);
             size_t end = (slash == std::string_view::npos) ? path.size() : slash;
-            if (end > i) ++seg_count;   // 非空段
+            // 空段：allow_empty_seg 时也算一段（由 match_one 再判断能不能匹配）
+            if (end > i || allow_empty_seg) ++seg_count;
             if (slash == std::string_view::npos) break;
             i = slash + 1;
         }
         return seg_count;
+    }
+
+    // 这条路由里有没有「允许取空值」的参数？
+    //
+    // 有的话，段数统计必须把空段也算进去 —— 否则 "/x//y" 算出 2 段，
+    // 而路由 "/x/:id<len=0>/y" 是 3 段，段数筛不上，永远匹配不上。
+    static bool route_allows_empty_seg(const Route& r) {
+        for (const auto& s : r.segs) {
+            if (s.is_param && s.constraint.may_be_empty) return true;
+        }
+        return false;
     }
 
     // 返回值：
@@ -5241,6 +5280,16 @@ private:
         //  失败时不会污染上一次的匹配结果）
         bool constraint_failed = false;
 
+        // 这条路由允许「空段当参数值」吗？
+        const bool allow_empty_seg = route_allows_empty_seg(r);
+
+        // ⚠️ **去掉前导 '/'** ——
+        //    "/a/b" 的第一个 '/' 前面是空的，
+        //    不去掉的话会被当成一个空段（allow_empty_seg 时），
+        //    或者让所有段错位一格。
+        //    count_segments 里也做了同样的处理 —— 两边必须一致。
+        if (!path.empty() && path[0] == '/') path.remove_prefix(1);
+
         // 逐段推进（跳过空段 —— 和 count_segments / parse_path 一致）
         //
         // ⚠️ 不能用「for i + continue」来跳过空段 ——
@@ -5250,28 +5299,48 @@ private:
         size_t pos = 0;
         size_t i = 0;
         while (i < r.segs.size()) {
-            // 找下一个非空段
+            // 找下一个段。
+            //
+            // ⚠️ allow_empty_seg 时**不能跳过空段** ——
+            //    空段可能是「允许取空值的参数」的值本身
+            //    （"/x//y" 的中间那个空段就是 ":id<len=0>" 的值）。
+            //    空段保留下来，交给下面的参数分支判断能不能接住。
+            //
+            //    但这里有个细节：普通路由语义下空段要被跳过，
+            //    所以「跳过空段」和「保留空段」的区别在于
+            //    找到空段之后是否还要继续往后找非空段。
             size_t slash = std::string_view::npos;
             size_t start = pos;
             size_t end = pos;
+            bool is_empty_seg = false;
             while (true) {
                 slash = path.find('/', start);
                 end = (slash == std::string_view::npos) ? path.size() : slash;
                 if (end > start) break;         // 非空段
+                // 空段
                 if (slash == std::string_view::npos) break;  // 到头了
+                if (allow_empty_seg) {
+                    // 保留这个空段 —— 交给参数分支处理
+                    is_empty_seg = true;
+                    break;
+                }
                 start = slash + 1;
             }
-            if (end <= start) break;   // 没有更多段了
+            if (end <= start && !is_empty_seg) break;   // 没有更多段了
 
             std::string_view part = path.substr(start, end - start);
 
             const auto& s = r.segs[i];
             if (!s.is_param) {
+                // 字面量段不能是空段 —— 路由模式里不会有空字面量段
+                if (part.empty()) return 0;
                 if (part != s.literal) return 0;
             } else {
-                // 参数段不能为空（parse_path 也不会生成空参数段，
-                // 但这里再挡一次，防止 ".." 之类的退化输入）
-                if (part.empty()) return 0;
+                // 参数段：
+                //   - 普通参数：不能为空（parse_path 也不会生成空参数段，
+                //     但这里再挡一次，防止 ".." 之类的退化输入）
+                //   - 允许空值的参数（<len=0> 等）：空段就是它的值（空串）
+                if (part.empty() && !s.constraint.may_be_empty) return 0;
                 // 校验约束
                 bool need_check =
                     (s.constraint.kind != ParamConstraint::Kind::any) ||
@@ -5291,6 +5360,11 @@ private:
             ++i;
             pos = (slash == std::string_view::npos) ? path.size() : slash + 1;
         }
+
+        // ⚠️ 所有段都消耗完了才算出匹配成功 ——
+        //    否则 "/x//y/extra" 会被 "/x/:id<len=0>/y" 误判为匹配
+        //    （段数筛已经挡住了大部分情况，但这里再兜一层更稳）。
+        if (i != r.segs.size()) return 0;
 
         if (constraint_failed) return 2;
 
@@ -6366,6 +6440,17 @@ private:
         auto segs = detail_route::parse_path(e.raw_pattern);
         for (auto& s : segs) {
             if (!s.is_param) continue;
+            // ⚠️ 约束串里的类型名打错了 -> 约束**完全失效**。
+            //    比如 ":id<bogus>" 会被当成"无约束"，任何值都能匹配。
+            //    这里告警一次（注册期），比上线后排查半天强。
+            if (!s.constraint.unknown_type.empty()) {
+                std::fprintf(stderr,
+                             "[mws] 路由 %s %s 的参数 :%s 使用了未知的约束类型 '%s'"
+                             "（该约束不生效）\n",
+                             e.method.c_str(), e.raw_pattern.c_str(),
+                             s.constraint.name.c_str(),
+                             s.constraint.unknown_type.c_str());
+            }
             e.constraints.push_back(std::move(s.constraint));
         }
     }

@@ -79,7 +79,7 @@ enum class Encoding {
     zstd,
 };
 
-inline std::string_view to_string(Encoding e) {
+[[nodiscard]] inline std::string_view to_string(Encoding e) {
     switch (e) {
         case Encoding::gzip:   return "gzip";
         case Encoding::deflate: return "deflate";
@@ -90,7 +90,7 @@ inline std::string_view to_string(Encoding e) {
 }
 
 // 当前构建里可用的编码（按优先级从高到低）
-inline std::vector<Encoding> available() {
+[[nodiscard]] inline std::vector<Encoding> available() {
     std::vector<Encoding> v;
 #ifdef MWS_WITH_BROTLI
     v.push_back(Encoding::br);
@@ -128,7 +128,7 @@ inline std::vector<Encoding> available() {
 //
 // 解析失败一律当成 0（= 不接受）——
 // 宁可保守（不压缩）也不要激进（用了一个非法 q 值）。
-inline double parse_q_value(std::string_view qstr) {
+[[nodiscard]] inline double parse_q_value(std::string_view qstr) {
     if (qstr.empty()) return 0.0;
 
     // 只允许 "0." / "1." 开头，后面最多 3 位数字
@@ -238,7 +238,7 @@ inline void for_each_encoding(std::string_view accept_encoding, Sink&& sink) {
 
 }  // namespace compress_detail
 
-inline std::unordered_map<std::string, double> parse_accept_encoding(
+[[nodiscard]] inline std::unordered_map<std::string, double> parse_accept_encoding(
     std::string_view accept_encoding) {
     std::unordered_map<std::string, double> q_values;
     if (accept_encoding.empty()) return q_values;
@@ -257,8 +257,8 @@ inline std::unordered_map<std::string, double> parse_accept_encoding(
 
 // 从已解析的表里查 q 值。
 // 没出现返回 -1；出现但被 "q=0" 禁用返回 0。
-inline double quality_of(const std::unordered_map<std::string, double>& q_values,
-                         std::string_view token) {
+[[nodiscard]] inline double quality_of(const std::unordered_map<std::string, double>& q_values,
+                                  std::string_view token) {
     auto it = q_values.find(detail::to_lower(token));
     return (it == q_values.end()) ? -1.0 : it->second;
 }
@@ -348,7 +348,8 @@ inline AcceptEncodingTable parse_accept_encoding_fast(
 }
 
 // 客户端是否接受该编码（且没被 q=0 禁用）
-inline bool accepts(std::string_view accept_encoding, std::string_view token) {
+[[nodiscard]] inline bool accepts(std::string_view accept_encoding,
+                                  std::string_view token) {
     return quality_of(parse_accept_encoding(accept_encoding), token) > 0.0;
 }
 
@@ -407,7 +408,7 @@ inline Encoding negotiate(std::string_view accept_encoding,
 // ===========================================================================
 // 3. 可压缩类型判断
 // ===========================================================================
-inline bool compressible_type(std::string_view content_type) {
+[[nodiscard]] inline bool compressible_type(std::string_view content_type) {
     // 只看 media type（去掉 ";charset=..."），转小写后匹配。
     content_type = detail::content_type_media(content_type);
 
@@ -860,7 +861,7 @@ inline std::string zstd_decompress(std::string_view data) {
 // ===========================================================================
 
 // 按编码压缩。失败返回空字符串。
-inline std::string encode(std::string_view data, Encoding enc) {
+[[nodiscard]] inline std::string encode(std::string_view data, Encoding enc) {
     switch (enc) {
         case Encoding::gzip:   return gzip_compress(data);
         case Encoding::deflate: return deflate_compress(data);
@@ -883,7 +884,7 @@ inline std::string encode(std::string_view data, Encoding enc) {
 //
 // （各编码的等级语义不一样，不能用同一个数字硬套 ——
 //  brotli 的 quality 和 zlib 的 level 不是一个尺度。）
-inline std::string encode(std::string_view data, Encoding enc, int level) {
+[[nodiscard]] inline std::string encode(std::string_view data, Encoding enc, int level) {
     switch (enc) {
         case Encoding::gzip:
             return gzip_compress(data, level < 0 ? Z_DEFAULT_COMPRESSION : level);
@@ -903,7 +904,7 @@ inline std::string encode(std::string_view data, Encoding enc, int level) {
 }
 
 // 按编码解压（用于测试和客户端侧）。
-inline std::string decode(std::string_view data, Encoding enc) {
+[[nodiscard]] inline std::string decode(std::string_view data, Encoding enc) {
     switch (enc) {
         case Encoding::gzip:
         case Encoding::deflate: return zlib_decompress(data);
@@ -918,7 +919,7 @@ inline std::string decode(std::string_view data, Encoding enc) {
 }
 
 // 按编码名（字符串）压缩，方便手写用。
-inline std::string encode(std::string_view data, std::string_view name) {
+[[nodiscard]] inline std::string encode(std::string_view data, std::string_view name) {
     if (name == "gzip")   return gzip_compress(data);
     if (name == "deflate") return deflate_compress(data);
 #ifdef MWS_WITH_BROTLI
@@ -934,7 +935,7 @@ inline std::string encode(std::string_view data, std::string_view name) {
 //
 // 和 encode(data, name) 对称 —— 之前只有 encode 有字符串重载，
 // 用起来不对称（想解只能先查表把名字转成 Encoding）。
-inline std::string decode(std::string_view data, std::string_view name) {
+[[nodiscard]] inline std::string decode(std::string_view data, std::string_view name) {
     if (name == "gzip")   return zlib_decompress(data);
     if (name == "deflate") return zlib_decompress(data);
 #ifdef MWS_WITH_BROTLI
@@ -970,7 +971,7 @@ struct Options {
 // 改一处忘另一处很容易（Vary 的注释就写了两遍）。
 //
 // 返回 true = 已经压缩并替换了 body。
-inline bool apply_compression(Res& res, std::string_view body,
+[[nodiscard]] inline bool apply_compression(Res& res, std::string_view body,
                                Encoding enc, const Options& opts) {
     if (body.empty() || body.size() < opts.min_size) return false;
 
@@ -1020,7 +1021,9 @@ void compress_all(S& srv, Options opts = {}) {
 
             next();
 
-            apply_compression(res, res.body_view(), enc, opts);
+            // 压不压由 apply_compression 自己判断（内容类型 / 压完更大就不压）。
+            // 这里没有「失败」要处理 —— 返回 false 只是表示「没压」。
+            (void)apply_compression(res, res.body_view(), enc, opts);
         },
         order::LOW);
 }
@@ -1040,7 +1043,8 @@ void fixed_encoding(S& srv, Encoding enc, Options opts = {}) {
             }
             next();
 
-            apply_compression(res, res.body_view(), enc, opts);
+            // 同上：没压是正常结果，不是错误。
+            (void)apply_compression(res, res.body_view(), enc, opts);
         },
         order::LOW);
 }

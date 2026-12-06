@@ -14,7 +14,7 @@ static int g_fail = 0;
 #define CHECK(cond, msg)                                                      \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            std::printf("  [FAIL] %s  (line %d)\n", msg, __LINE__);            \
+            std::printf("  [FAIL] %s  (line %d)\n", std::string(msg).c_str(), __LINE__);            \
             ++g_fail;                                                          \
         }                                                                      \
     } while (0)
@@ -22,7 +22,7 @@ static int g_fail = 0;
     do {                                                                       \
         auto _a = (a); auto _b = (b);                                         \
         if (!(_a == _b)) {                                                     \
-            std::printf("  [FAIL] %s: %s != %s  (line %d)\n", msg, #a, #b,    \
+            std::printf("  [FAIL] %s: %s != %s  (line %d)\n", std::string(msg).c_str(), #a, #b,    \
                         __LINE__);                                             \
             ++g_fail;                                                          \
         }                                                                      \

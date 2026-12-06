@@ -26,7 +26,7 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -37,7 +37,9 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s (得到: %s)  (%s:%d)\n", msg, got,      \
+            std::printf("  [FAIL] %s (得到: %s)  (%s:%d)\n",                \
+                        std::string(msg).c_str(),                            \
+                        std::string(got).c_str(),                            \
                         __FILE__, __LINE__);                                 \
             std::fflush(stdout);                                            \
         }                                                                   \

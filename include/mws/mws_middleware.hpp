@@ -65,12 +65,12 @@ namespace mw {
 //   * 实际请求在响应里加上 Access-Control-Allow-* 头
 // ===========================================================================
 struct CorsOptions {
-    std::vector<std::string> allow_origins;   // 空 = 不启用
-    std::vector<std::string> allow_methods = {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"};
-    std::vector<std::string> allow_headers = {"Content-Type", "Authorization", "X-Token"};
-    bool allow_credentials = false;
-    std::string expose_headers;
-    long long max_age = 86400;
+  std::vector<std::string> allow_origins = {};   // 空 = 不启用
+  std::vector<std::string> allow_methods = {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"};
+  std::vector<std::string> allow_headers = {"Content-Type", "Authorization", "X-Token"};
+  bool allow_credentials = false;
+  std::string expose_headers = {};
+  long long max_age = 86400;
 };
 
 // 把字符串列表拼成 "a, b, c"

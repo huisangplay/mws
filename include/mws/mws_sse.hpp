@@ -211,12 +211,12 @@ public:
     [[nodiscard]] size_t broadcast(const SseEvent& ev);
     [[nodiscard]] size_t broadcast(std::string_view event, std::string_view data);
 
-      // ---- 只发给某个订阅者 ----
-      //
-      // 订阅者不在本主题里时返回 false。
-      [[nodiscard]] bool send_to(std::string_view subscriber_id, const SseEvent& ev);
-      [[nodiscard]] bool send_to(std::string_view subscriber_id, std::string_view event,
-                                 std::string_view data);
+    // ---- 只发给某个订阅者 ----
+    //
+    // 订阅者不在本主题里时返回 false。
+    [[nodiscard]] bool send_to(std::string_view subscriber_id, const SseEvent& ev);
+    [[nodiscard]] bool send_to(std::string_view subscriber_id, std::string_view event,
+                               std::string_view data);
 
     // ---- 统计 ----
     [[nodiscard]] size_t subscriber_count() const;
@@ -228,7 +228,7 @@ public:
 
     // 补发：把 id 之后的事件依次发给 sub
     // 返回补发的条数
-      [[nodiscard]] size_t replay(SseSubscription* sub, std::string_view last_event_id) const;
+    [[nodiscard]] size_t replay(SseSubscription* sub, std::string_view last_event_id) const;
 
     // 缓冲区里最早/最新的 id
     [[nodiscard]] std::string oldest_id() const;
@@ -314,7 +314,7 @@ public:
     //
     // 返回 shared_ptr 就没这个问题了：
     // 调用方持有引用计数，topic 至少活到用完为止。
-    std::shared_ptr<SseTopic> topic(std::string_view name);
+    [[nodiscard]] std::shared_ptr<SseTopic> topic(std::string_view name);
 
     // 原子地「取（或建）topic + 挂上订阅者」。
     //
@@ -340,7 +340,7 @@ public:
     // 这和 prune_empty_topics() 的设计一致
     // （它先拷出候选、释放 hub 锁、再去拿 topic 锁），
     // 不会造成锁顺序反转。
-    std::shared_ptr<SseTopic> add_subscriber(
+    [[nodiscard]] std::shared_ptr<SseTopic> add_subscriber(
         std::string_view name, std::shared_ptr<SseSubscription> sub);
 
     // 看一个主题存不存在（不创建）
@@ -404,19 +404,19 @@ public:
     //
     //    带 id 很重要：SSE 的断线重连靠 Last-Event-ID 定位，
     //    没有 id 的话客户端重连后拿不到补发位置。
-      [[nodiscard]] size_t broadcast(const SseEvent& ev);
+    [[nodiscard]] size_t broadcast(const SseEvent& ev);
 
-      // 定向发送：只发给某个 topic 里的某个订阅者
-      [[nodiscard]] bool send_to(std::string_view topic_name, std::string_view subscriber_id,
-                                 std::string_view event, std::string_view data);
+    // 定向发送：只发给某个 topic 里的某个订阅者
+    [[nodiscard]] bool send_to(std::string_view topic_name, std::string_view subscriber_id,
+                               std::string_view event, std::string_view data);
 
-      // 用完整的 SseEvent 定向发送（能带 id / extra 字段）。
-      //
-      // ⚠️ 和 broadcast(const SseEvent&) 对称 ——
-      //    SseTopic 有 send_to(id, const SseEvent&)，
-      //    Hub 层之前只有 (event, data) 版本，不对称。
-      [[nodiscard]] bool send_to(std::string_view topic_name, std::string_view subscriber_id,
-                                 const SseEvent& ev);
+    // 用完整的 SseEvent 定向发送（能带 id / extra 字段）。
+    //
+    // ⚠️ 和 broadcast(const SseEvent&) 对称 ——
+    //    SseTopic 有 send_to(id, const SseEvent&)，
+    //    Hub 层之前只有 (event, data) 版本，不对称。
+    [[nodiscard]] bool send_to(std::string_view topic_name, std::string_view subscriber_id,
+                               const SseEvent& ev);
 
     // ---- 统计 ----
     [[nodiscard]] size_t total_subscribers() const;
@@ -812,7 +812,7 @@ inline std::shared_ptr<SseSubscription> SseHub::subscribe(
     // 用 add_subscriber 而不是「topic() + add()」两步走 ——
     // 两步之间有竞态窗口，prune_empty_topics() 可能把刚建的 topic 删掉，
     // 导致订阅者挂在孤儿 topic 上（详见 add_subscriber 的注释）。
-    add_subscriber(topic_name, sub);
+    (void)add_subscriber(topic_name, sub);
     return sub;
 }
 

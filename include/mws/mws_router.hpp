@@ -73,9 +73,42 @@ struct ParamConstraint {
     std::string name;              // 参数名（不含 : 和 <>）
     Kind kind = Kind::any;
     size_t min_len = 0;
-    size_t max_len = 0;            // 0 = 不限
+    size_t max_len = 0;
     bool has_len = false;
+    // max_len 是否已显式设置。
+    //
+    // 为什么需要这个标志？
+    //   之前用「max_len == 0 表示不限」来区分，但这样一来
+    //   "<len=0>"（长度正好 0）就变成了「长度不限」——
+    //   结果 ":id<len=0>" 会匹配**任意长度**，完全失效。
+    //
+    // 现在「是否设置」和「设成什么值」是两件事：
+    //   has_max_len == false -> 不限
+    //   has_max_len == true  -> 严格不超过 max_len（包括 max_len == 0）
+    bool has_max_len = false;
+    // 这个参数**允许**取空值（长度为 0）。
+    //
+    // 为什么要单独一个标志？
+    //   路由器在切段时会**跳过空段**（"/a//b" -> 2 段 "/a" "/b"）。
+    //   这意味着「参数值为空」这件事在普通路由里**根本无法表达** ——
+    //   "/x/:id" 永远匹配不到 "/x/"。
+    //
+    //   于是 "<len=0>" 这个约束就变成了**永远匹配不上**的死约束：
+    //   用户写了 "/x/:id<len=0>"，以为能匹配空串，实际上 100% 404。
+    //
+    // 现在：只有显式允许空值的参数（min_len == 0 且设了长度约束）
+    // 才参与「空段也算一段」的匹配逻辑，其他参数保持原有语义不变。
+    bool may_be_empty = false;
     std::string pattern;           // 原始约束串（用于文档）
+    // 约束串里出现了**不认识**的类型名时，记下来。
+    //
+    // 为什么要记？
+    //   之前未知类型名（比如 ":id<bogus>"）会被**完全静默忽略** ——
+    //   约束失效，路由照样匹配，"看起来生效了"其实是没生效。
+    //   这种"打错字 = 约束消失"的行为在生产里非常危险。
+    //
+    // 现在保留下来，由 Server 在注册路由时告警（见 register_route_meta）。
+    std::string unknown_type;      // 空 = 没有未知类型名
 
     // 校验一个值是否满足约束
     //
@@ -94,7 +127,7 @@ struct ParamConstraint {
         // 长度约束（min / max / len）
         if (has_len) {
             if (v.size() < min_len) return false;
-            if (max_len > 0 && v.size() > max_len) return false;
+            if (has_max_len && v.size() > max_len) return false;
         }
         return true;
     }
@@ -235,7 +268,7 @@ struct RouteMeta {
     std::vector<ParamConstraint> constraints;
 
     // 该路由的参数约束（按名字索引）
-    const ParamConstraint* constraint(std::string_view name) const {
+    [[nodiscard]] const ParamConstraint* constraint(std::string_view name) const {
         for (auto& c : constraints) {
             if (c.name == name) return &c;
         }
@@ -302,8 +335,21 @@ inline bool parse_constraint_spec(std::string_view spec,
                 };
 
                 // 没有 '=' 的字段才可能是类型名
-                if (part.find('=') == std::string_view::npos &&
-                    apply_type(part)) {
+                //
+                // ⚠️ 未知类型名不能静默忽略：
+                //    ":id<bogus>" 如果被忽略，约束就消失了，
+                //    路由会匹配任何值 —— 打错一个字的代价是整条路由失去防护。
+                //    所以这里记下来，交给 Server 注册时告警。
+                if (part.find('=') == std::string_view::npos) {
+                    if (apply_type(part)) {
+                        if (comma == std::string_view::npos) break;
+                        start = comma + 1;
+                        continue;
+                    }
+                    // 不是已知类型名 —— 记下来（第一个未知名就够了）
+                    if (out.unknown_type.empty()) {
+                        out.unknown_type = std::string(part);
+                    }
                     if (comma == std::string_view::npos) break;
                     start = comma + 1;
                     continue;
@@ -339,14 +385,24 @@ inline bool parse_constraint_spec(std::string_view spec,
                         out.has_len = true;
                         out.min_len = (size_t)n;
                         out.max_len = (size_t)n;
+                        out.has_max_len = true;
+                        // len=0 表示「长度正好 0」——
+                        // 也就是这个参数**允许取空值**。
+                        // 不标记的话路由器会跳过空段，这条路由永远匹配不上。
+                        out.may_be_empty = (n == 0);
                     } else if (key == "min") {
                         set_kind_length();
                         out.has_len = true;
                         out.min_len = (size_t)n;
+                        // min=0 同样允许空值（长度下界是 0）。
+                        if (n == 0) out.may_be_empty = true;
                     } else if (key == "max") {
                         set_kind_length();
                         out.has_len = true;
                         out.max_len = (size_t)n;
+                        out.has_max_len = true;
+                        // max=0 只允许长度 0 —— 也是允许空值。
+                        if (n == 0) out.may_be_empty = true;
                     }
                 }
             }

@@ -175,9 +175,26 @@ srv.get("/codes/:code<alnum>", ...);
 srv.get("/uuids/:uid<uuid>", ...);
 srv.get("/names/:name<len=3,20>", ...);
 srv.get("/scores/:s<min=0,max=100>", ...);
+srv.get("/opts/:v<len=0>", ...);         // 允许空值（匹配 /opts/）
 ```
 
 约束不满足 → **400 Bad Request**（形状不匹配才是 404）。
+
+> **`<len=0>`（允许空值）**
+>
+> 路由器在切段时会跳过空段，所以默认情况下「参数值为空」是无法表达的 ——
+> `/x/:id` 永远匹配不到 `/x/`。
+>
+> 显式写 `<len=0>`（或 `<min=0>` / `<max=0>`）即可开启空值匹配：
+>
+> ```cpp
+> srv.get("/zerolen/:s<len=0>/end", ...);
+> // GET /zerolen//end   -> 200，参数 s = ""
+> // GET /zerolen/a/end  -> 400（长度 1，不满足 len=0）
+> ```
+>
+> 只有**显式声明**允许空值的参数才参与「空段也算一段」的匹配，
+> 其他路由的语义完全不变（`/a//b` 依然是 2 段）。
 
 配合带类型的取值：
 

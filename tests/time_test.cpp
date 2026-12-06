@@ -26,7 +26,7 @@ static int g_fail = 0;
             ++g_pass;                                                           \
         } else {                                                               \
             ++g_fail;                                                           \
-            std::printf("  [FAIL] %s\n", desc);                                 \
+            std::printf("  [FAIL] %s\n", std::string(desc).c_str());                                 \
             std::printf("         at %s:%d\n", __FILE__, __LINE__);              \
         }                                                                       \
     } while (0)
@@ -39,7 +39,7 @@ static int g_fail = 0;
             ++g_pass;                                                           \
         } else {                                                               \
             ++g_fail;                                                           \
-            std::printf("  [FAIL] %s\n", desc);                                 \
+            std::printf("  [FAIL] %s\n", std::string(desc).c_str());                                 \
             std::printf("         got:      %s\n", std::string(_a).c_str());     \
             std::printf("         expected: %s\n", std::string(_b).c_str());     \
             std::printf("         at %s:%d\n", __FILE__, __LINE__);              \

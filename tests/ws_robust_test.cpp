@@ -31,7 +31,12 @@
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
+// ⚠️ "#pragma comment(lib, ...)" 是 **MSVC 专有**语法。
+//    GCC / Clang 会忽略它并报 -Wunknown-pragmas。
+//    MinGW 不需要它（链接时用 -lws2_32 就行，CMake 已经带上了）。
+#if defined(_MSC_VER)
 #pragma comment(lib, "ws2_32.lib")
+#endif
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -52,7 +57,7 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)

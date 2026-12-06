@@ -24,6 +24,34 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # ---------------------------------------------------------------------------
+# 警告开关
+#
+# 为什么必须加？
+#   之前**完全没有** -Wall/-Wextra —— 也就是说：
+#     * 未使用变量 / 未使用函数
+#     * 有符号 vs 无符号比较
+#     * 返回值被忽略（[[nodiscard]] 才有效果）
+#     * 截断（int -> char 之类）
+#   这些问题在编译时**全部静默通过**，只有运行时才炸。
+#
+#   上一轮加 [[nodiscard]] 之后，靠默认的 -Wunused-result 就已经抓到了
+#   好几个「返回值被忽略」的真实问题 —— 加上 -Wall/-Wextra 能抓到的更多。
+#
+# ⚠️ 为什么不加 -Werror？
+#   第三方头文件（uWebSockets / uSockets / zlib / libuv）也会被扫到，
+#   它们的警告会让构建**直接失败** —— 那是别人的代码，不是我们的问题。
+#   所以这里只开警告，不开 -Werror；
+#   我们自己的代码保持 0 警告，由 CI 检查输出而不是由编译器拦下。
+# ---------------------------------------------------------------------------
+if(MSVC)
+  add_compile_options(/W4)
+else()
+  add_compile_options(-Wall -Wextra)
+  # 第三方头文件（vendor/）的警告压掉 —— 它们不是我们的代码
+  add_compile_options(-Wno-unused-parameter)
+endif()
+
+# ---------------------------------------------------------------------------
 # C++26 静态反射需要 GCC 16 的 -freflection 开关
 #   注意：只对 C++ 生效（C 编译器会警告该选项无效）
 # ---------------------------------------------------------------------------
@@ -189,8 +217,12 @@ if(MWS_VENDORED_DEPS)
     INTERFACE_INCLUDE_DIRECTORIES "${VENDOR_INC}/zlib")
 
   # uWebSockets（纯头文件）
+  #
+  # ⚠️ 用 SYSTEM 包含路径 —— 第三方头文件的警告不该污染我们的构建输出。
+  #    （uWebSockets 的 HttpCache.h 有一处 signed/unsigned 比较警告，
+  #      那是它的代码，不是我们的。）
   add_library(uWebSockets INTERFACE)
-  target_include_directories(uWebSockets INTERFACE "${VENDOR_INC}")
+  target_include_directories(uWebSockets SYSTEM INTERFACE "${VENDOR_INC}")
 
   # ---- brotli / zstd（可选压缩）----
   if(EXISTS "${VENDOR_LIB}/libbrotlienc.a")
@@ -269,7 +301,7 @@ else()
   if(NOT EXISTS "${UWS_ALIAS_DIR}/uWebSockets")
     file(CREATE_LINK "${UWEBSOCKETS_SRC_DIR}/src" "${UWS_ALIAS_DIR}/uWebSockets" SYMBOLIC)
   endif()
-  target_include_directories(uWebSockets INTERFACE "${UWS_ALIAS_DIR}")
+  target_include_directories(uWebSockets SYSTEM INTERFACE "${UWS_ALIAS_DIR}")
 
   if(TARGET brotlienc AND TARGET brotlidec)
     set(MWS_HAS_BROTLI 1)
@@ -384,11 +416,28 @@ endfunction()
 #   90 秒足够慢机器（CI 冷启动）跑完，又不会让卡死的测试挂到天荒地老。
 # ---------------------------------------------------------------------------
 function(_mws_register_test target source)
-  if(NOT EXISTS "${source}")
+  # ⚠️ 必须把 source 转成**绝对路径**！
+  #
+  #   之前写的是 `if(NOT EXISTS "${source}")` —— source 是相对的
+  #   （"tests/audit_test.cpp"）。
+  #
+  #   CMake 的 EXISTS 对相对路径的解析**不是**相对于
+  #   CMAKE_CURRENT_SOURCE_DIR，而是相对于 **CMake 进程的工作目录**。
+  #   也就是「你在哪个目录敲 cmake 命令」——
+  #   在项目根敲就碰巧能用，在别处敲（比如 cmake -S .. -B build）
+  #   就**全部注册失败**，而且没有任何报错提示。
+  #
+  #   症状：ctest 报 "No tests were found!!!"，
+  #         但 CMakeLists 里明明有几十个 mws_add_test 调用。
+  #
+  #   修法：用 CMAKE_CURRENT_SOURCE_DIR 拼成绝对路径。
+  get_filename_component(_abs_source "${source}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(NOT EXISTS "${_abs_source}")
+    message(WARNING "ctest: 找不到测试源文件 ${_abs_source}，跳过注册 ${target}")
     return()
   endif()
 
-  file(READ "${source}" _src)
+  file(READ "${_abs_source}" _src)
 
   # 判定「会不会一直挂着」
   #

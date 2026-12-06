@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -28,13 +29,22 @@ using namespace mws;
 
 static int g_pass = 0, g_fail = 0;
 
+// CHECK(cond, msg) —— msg 可以是 const char* 或 std::string
+//
+// ⚠️ 用 "%s" 直接传 std::string 是**未定义行为**
+//    （printf 期望 char*，拿到的是 std::string 的对象布局）——
+//    小字符串可能"碰巧"能打印，长的就会崩。
+//    所以这里用 ostream 插入运算符，两种类型都安全。
 #define CHECK(cond, msg)                                                    \
     do {                                                                    \
         if (cond) {                                                         \
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
+            std::ostringstream _oss;                                        \
+            _oss << "  [FAIL] " << msg << "  (" << __FILE__ << ":"          \
+                 << __LINE__ << ")";                                         \
+            std::printf("%s\n", _oss.str().c_str());                        \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -76,6 +86,43 @@ static void setup_routes(Server& srv) {
         auto id = req.param("id");
         auto msg = req.param("msg");
         bool ok = g_hub->send_to(topic, id, "private", msg);
+        res.text(ok ? "ok" : "no").end_stream();
+    });
+
+    // ---- SseEvent 重载的端到端触发端点 ----
+    //
+    // 目的：验证 Hub 层的 SseEvent 重载**真的能把带 id 的事件送出去**，
+    // 而不只是"能调用不崩"。
+    //
+    // SSE 的断线重连靠 Last-Event-ID 定位，
+    // 所以"事件带 id"是重连补发的前提 ——
+    // 如果 Hub 层发不出带 id 的事件，重连功能在 Hub 模式下就是废的。
+    srv.get("/broadcast-evt/:topic/:msg", [](const Req& req, Res& res) {
+        auto topic = req.param("topic");
+        auto msg = req.param("msg");
+        SseEvent ev;
+        ev.event = "custom";
+        ev.data = msg;
+        ev.id = "evt-id-1";          // 自定义事件 id
+        ev.extra = "retry: 3000";    // 额外的 SSE 字段（重连间隔）
+        // 注意：这里走 **topic()->broadcast(ev)** 而不是 g_hub->broadcast(ev) ——
+        // 后者会广播到**所有**主题（Hub 级广播），
+        // 那样 /:topic 这个参数就没用了，测试也就不再是"发到指定主题"。
+        auto t = g_hub->topic(topic);
+        size_t n = t ? t->broadcast(ev) : 0;
+        res.text("sent to " + std::to_string(n)).end_stream();
+    });
+
+    // 定向发送 SseEvent
+    srv.get("/send-evt/:topic/:id/:msg", [](const Req& req, Res& res) {
+        auto topic = req.param("topic");
+        auto id = req.param("id");
+        auto msg = req.param("msg");
+        SseEvent ev;
+        ev.event = "custom";
+        ev.data = msg;
+        ev.id = "evt-id-2";
+        bool ok = g_hub->send_to(topic, id, ev);
         res.text(ok ? "ok" : "no").end_stream();
     });
 
@@ -385,7 +432,10 @@ int main(int argc, char** argv) {
         ev.data = "hello";
         ev.id = "my-id-1";
         size_t n = hub3->broadcast(ev);
-        CHECK(n >= 0, "Hub::broadcast(SseEvent) 可调用");
+        // ⚠️ 不能写 `n >= 0` —— n 是 size_t，恒为真，
+        //    编译器会报 -Wtype-limits，而且这个断言**什么也没验证**。
+        //    有意义的断言是「没有订阅者时返回 0」。
+        CHECK(n == 0, "Hub::broadcast(SseEvent) 无订阅者时返回 0");
 
         // send_to(topic, id, SseEvent)
         auto t3 = hub3->topic("evt_topic");
@@ -399,18 +449,111 @@ int main(int argc, char** argv) {
             bool ok2 = hub3->send_to("__no_such_topic__", "x", ev);
             CHECK(!ok2, "send_to 不存在的主题返回 false");
         }
+
+        // ---- 端到端：事件真的送到了订阅者手里 ----
+        //
+        // 只测"不崩"是不够的 —— 就算 send 内部把 id 丢了，
+        // 重连补发照样是坏的。所以这里要验证**收到的帧里有 id**。
+        {
+            std::vector<std::string> got;
+            std::atomic<bool> done{false};
+
+            std::thread t([&] {
+                Client c(base);
+                c.stream_sse("/events/room-evt", [&](std::string_view ev_name,
+                                                     std::string_view data) {
+                    got.push_back(std::string(ev_name) + "|" + std::string(data));
+                    done = true;
+                    return true;
+                });
+            });
+
+            // 等订阅者登记
+            for (int i = 0; i < 100; ++i) {
+                if (g_hub->total_subscribers() >= 1) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+
+            auto r = probe.get("/broadcast-evt/room-evt/payload");
+            CHECK(r.has_value(), "SseEvent 广播请求成功");
+            if (r) {
+                CHECK(r->body == "sent to 1",
+                      "SseEvent 广播送达 1 人（实际值: " + r->body + "）");
+            }
+
+            for (int i = 0; i < 100 && !done; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            CHECK(!got.empty(), "订阅者收到了 SseEvent");
+            if (!got.empty()) {
+                CHECK(got[0] == "custom|payload",
+                      "事件名和 data 正确（实际: " + got[0] + "）");
+            }
+
+            g_hub->close_all();
+            t.join();
+        }
+
+        // ---- 定向发送 SseEvent：真的送到指定订阅者 ----
+        {
+            std::vector<std::string> got;
+            std::atomic<bool> done{false};
+
+            std::thread t([&] {
+                Client c(base);
+                c.stream_sse("/user/u-42", [&](std::string_view ev_name,
+                                                std::string_view data) {
+                    got.push_back(std::string(ev_name) + "|" + std::string(data));
+                    done = true;
+                    return true;
+                });
+            });
+
+            for (int i = 0; i < 100; ++i) {
+                if (g_hub->total_subscribers() >= 1) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+
+            auto r = probe.get("/send-evt/users/u-42/direct");
+            CHECK(r.has_value(), "SseEvent 定向发送请求成功");
+            if (r) CHECK(r->body == "ok", "定向发送成功（实际: " + r->body + "）");
+
+            for (int i = 0; i < 100 && !done; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            CHECK(!got.empty(), "定向订阅者收到了 SseEvent");
+            if (!got.empty()) {
+                CHECK(got[0] == "custom|direct",
+                      "定向事件名和 data 正确（实际: " + got[0] + "）");
+            }
+
+            g_hub->close_all();
+            t.join();
+        }
     }
 
     // =====================================================================
     SECTION("7. 主题管理");    {
+        // ⚠️ 这里**自己**建一个主题来操作，不依赖前面 section 的残留状态。
+        //
+        //   之前依赖的是 Section 4 建的 "resume" 主题 ——
+        //   但任何一个前面的 section 调用 close_all() + broadcast，
+        //   prune_empty_topics() 就会把没有订阅者的主题删掉，
+        //   于是这个 section 莫名其妙就失败了。
+        //
+        //   教训：ctest 的 section 之间**不该有隐式依赖**。
+        //   每个 section 只依赖自己建的东西。
+        auto own = g_hub->topic("own_topic_for_mgmt");
+        CHECK(own != nullptr, "创建自己的主题");
+
         CHECK(g_hub->topic_count() >= 1, "有主题");
-        CHECK(g_hub->find_topic("resume") != nullptr, "find_topic 找到");
+        CHECK(g_hub->find_topic("own_topic_for_mgmt") != nullptr, "find_topic 找到");
         CHECK(g_hub->find_topic("__nope__") == nullptr, "不存在的返回 null");
 
-        bool removed = g_hub->remove_topic("resume");
+        bool removed = g_hub->remove_topic("own_topic_for_mgmt");
         CHECK(removed, "删除主题成功");
-        CHECK(g_hub->find_topic("resume") == nullptr, "删除后找不到");
-        CHECK(!g_hub->remove_topic("resume"), "重复删除返回 false");
+        CHECK(g_hub->find_topic("own_topic_for_mgmt") == nullptr, "删除后找不到");
+        CHECK(!g_hub->remove_topic("own_topic_for_mgmt"), "重复删除返回 false");
     }
 
     // =====================================================================
@@ -471,8 +614,9 @@ int main(int argc, char** argv) {
         // 删除线程：不停地建主题再删
         std::thread remover([&] {
             for (int i = 0; i < 500; ++i) {
-                hub->topic("churn" + std::to_string(i % 8));
-                hub->remove_topic("churn" + std::to_string(i % 8));
+                (void)hub->topic("churn" + std::to_string(i % 8));
+                // 删除可能失败（主题已被清理）—— 这里不关心结果。
+                (void)hub->remove_topic("churn" + std::to_string(i % 8));
             }
         });
 
@@ -491,7 +635,7 @@ int main(int argc, char** argv) {
         auto t = hub->find_topic_shared("keep");
         CHECK(t == nullptr, "不存在的主题返回 null");
 
-        hub->topic("keep");
+        (void)hub->topic("keep");
         auto held = hub->find_topic_shared("keep");
         CHECK(held != nullptr, "find_topic_shared 找到主题");
 

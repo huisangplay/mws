@@ -39,7 +39,7 @@ static int g_pass = 0, g_fail = 0;
             ++g_pass;                                                       \
         } else {                                                            \
             ++g_fail;                                                       \
-            std::printf("  [FAIL] %s  (%s:%d)\n", msg, __FILE__, __LINE__); \
+            std::printf("  [FAIL] %s  (%s:%d)\n", std::string(msg).c_str(), __FILE__, __LINE__); \
             std::fflush(stdout);                                            \
         }                                                                   \
     } while (0)
@@ -240,10 +240,6 @@ static us_socket_t* on_client_end(us_socket_t* s) {
         if (p->server) us_socket_close(0, p->server, 0, nullptr);
     }
     return s;
-}
-
-static void noop(us_socket_t* s, int code, void* reason) {
-    (void)s; (void)code; (void)reason;
 }
 
 // uSockets 要求 pre_cb / post_cb / wakeup_cb 非空（libuv 后端会崩溃）

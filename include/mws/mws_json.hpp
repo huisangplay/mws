@@ -390,13 +390,26 @@ template <typename T>
     requires JsonReflectable<T>
 inline void json_write(std::string& out, const T& v) {
     out += '{';
-    bool first = true;
-    template for (constexpr auto m : member_array<std::remove_cvref_t<T>>()) {
-        if (!first) out += ',';
-        first = false;
-        json_escape(out, std::meta::identifier_of(m));
-        out += ':';
-        json_write(out, v.[:m:]);
+    // ⚠️ 不用 `bool first` 标志位来控制逗号：
+    //
+    //   GCC 在 member_array 为空时（Empty{} 这种没成员的类型）
+    //   会把 `first` 判定成「只写不读」—— 报 -Wunused-but-set-variable。
+    //
+    //   改用「先判断是不是第一个」的方式：
+    //   空类型 -> 直接输出 "{}"
+    //   非空   -> 第一个字段不加逗号，后面的都加
+    //
+    //   成员数量用 member_array<T>().size() 得到
+    //   （std::meta::member_count 在 GCC 16 里还没有）。
+    constexpr size_t kMemberCount = member_array<std::remove_cvref_t<T>>().size();
+    if constexpr (kMemberCount > 0) {
+        size_t index = 0;
+        template for (constexpr auto m : member_array<std::remove_cvref_t<T>>()) {
+            if (index++ > 0) out += ',';
+            json_escape(out, std::meta::identifier_of(m));
+            out += ':';
+            json_write(out, v.[:m:]);
+        }
     }
     out += '}';
 }

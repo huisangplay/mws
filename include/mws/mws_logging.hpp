@@ -65,7 +65,7 @@ namespace mw {
 //   高频场景下吞吐会从 4 万 req/s 掉到 130 req/s。
 //   批量 flush 既能保证 tail -f 实时看到日志，吞吐又基本不受影响。
 template <int = 0>
-inline AccessLogFn logger_access_logger(bool flush_each = false,
+[[nodiscard]] inline AccessLogFn logger_access_logger(bool flush_each = false,
                                          size_t flush_every = 100,
                                          long long flush_interval_ms = 1000) {
     // 计数器 + 上次 flush 时间（用 shared_ptr，多线程下原子操作）
