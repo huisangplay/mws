@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <concepts>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -33,6 +34,8 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -299,14 +302,39 @@ public:
     [[nodiscard]] bool ok() const { return error_.empty(); }
 
     // 喂一块数据进来
-    void feed(std::string_view data) { feed(data.data(), data.size()); }
+    void feed(std::string_view data) {
+        feed_impl(data.data(), data.size());
+    }
 
+    // ⭐ 用 std::span<const char> 而不是 (const char*, size_t)：
+    //    指针和长度打包成一个值，不可能出现「指针对、长度错」。
+    //
+    // ⚠️ 但**不能**让 span 重载参与 `feed(std::string)` 这类调用的重载决议：
+    //    std::string 既能转成 string_view 又能转成 span<const char>，
+    //    两者都可行 -> **歧义**。
+    //    所以这里用模板 + 约束把 span 限制成「确实是 span 类型」才参与。
+    template <std::ranges::contiguous_range R>
+        requires std::convertible_to<std::ranges::range_value_t<R>, char>
+    void feed(R&& r) {
+        auto* p = std::ranges::data(r);
+        auto n = std::ranges::size(r);
+        feed_impl(p, n);
+    }
+
+    // 保留 (ptr, len) 形态的便利重载
     void feed(const char* data, size_t len) {
+        feed_impl(data, len);
+    }
+
+private:
+    void feed_impl(const char* data, size_t len) {
         if (!error_.empty()) return;
         buf_.append(data, len);
         received_ += len;
         process();
     }
+
+public:
 
     // 结束解析（检查是否有未闭合的部件）
     void finish() {

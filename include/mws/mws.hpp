@@ -45,6 +45,7 @@
 #include <optional>
 #include <queue>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -318,15 +319,29 @@ public:
     explicit DataSink(uWS::HttpResponse<false>* res) : res_(res) {}
 
     // 写入数据，返回写入的字节数
-    size_t write(const char* data, size_t len) {
-        if (!res_ || len == 0) return 0;
-        res_->write(std::string_view(data, len));
-        written_ += len;
-        return len;
+    //
+    // ⭐ 主接口用 std::span<const char> 而不是 (const char*, size_t)：
+    //    指针和长度**打包成一个值**，不可能出现「指针对、长度错」
+    //    这种失配（那会读到越界内存）。
+    size_t write(std::span<const char> data) {
+        if (!res_ || data.empty()) return 0;
+        res_->write(std::string_view(data.data(), data.size()));
+        written_ += data.size();
+        return data.size();
     }
 
-    size_t write(std::string_view s) { return write(s.data(), s.size()); }
+    size_t write(std::string_view s) {
+        return write(std::span<const char>(s.data(), s.size()));
+    }
 
+    // 保留 (ptr, len) 形态的便利重载
+    //
+    // ⚠️ std::span **不能**从 `f(ptr, len)` 隐式构造
+    //    （span 的两参构造函数不是隐式转换），所以这个重载必须显式保留，
+    //    否则 `sink.write(buf.data(), buf.size())` 这种调用会编译失败。
+    size_t write(const char* data, size_t len) {
+        return write(std::span<const char>(data, len));
+    }
     // 已写入的总字节数（框架用它判断 provider 是否还有数据）
     [[nodiscard]] size_t bytes_written() const noexcept { return written_; }
 
@@ -6074,13 +6089,17 @@ public:
     }
 
     // 清理失效条目（调用方必须持有 sse_probe_mtx_）
+    //
+    // ⭐ 用 std::erase_if（C++20）而不是手写
+    //    erase(remove_if(begin, end, pred), end)：
+    //    手写版里 erase 和 remove_if 的参数必须**配对**，
+    //    漏掉中间的 remove_if 会变成「什么都没删」（静默 bug），
+    //    写错迭代器范围则直接 UB。std::erase_if 没有这种失配空间。
     void prune_sse_probes_locked() {
-        sse_probes_.erase(
-            std::remove_if(sse_probes_.begin(), sse_probes_.end(),
-                           [](const std::weak_ptr<SseProbeEntry>& w) {
-                               return w.expired();
-                           }),
-            sse_probes_.end());
+        std::erase_if(sse_probes_,
+                      [](const std::weak_ptr<SseProbeEntry>& w) {
+                          return w.expired();
+                      });
     }
 
     // 探测所有活着的 SSE 会话，找出已经断开的
@@ -7344,8 +7363,11 @@ private:
         // 这里只是把「这次请求带没带 Expect」告诉 handler，
         // 让用户知道可以主动回 417 拒绝。
         std::string_view expect_hdr = req->getHeader("expect");
-        bool has_expect = expect_hdr.size() >= 15 &&
-                          expect_hdr.compare(0, 15, "100-continue") == 0;
+        // ⭐ starts_with（C++20）而不是
+        //    `size() >= 15 && compare(0, 15, "100-continue") == 0`：
+        //    * starts_with 自带长度检查，短字符串安全 —— 不需要额外守卫
+        //    * 原来那个 `15` 是手数的，和字面量长度重复 —— 改字面量就可能漏改
+        bool has_expect = expect_hdr.starts_with("100-continue");
         res.set_expect_continue(has_expect);
     }
     void dispatch_streaming(RouteEntry* entry, uWS::HttpResponse<false>* res,
@@ -8031,8 +8053,9 @@ private:
         // 尾部通配
         if (!pattern.empty() && pattern.back() == '*') {
             std::string_view prefix = pattern.substr(0, pattern.size() - 1);
-            return url.size() >= prefix.size() &&
-                   url.compare(0, prefix.size(), prefix) == 0;
+            // ⭐ starts_with（C++20）—— 自带长度检查，
+            //    不用手写 `url.size() >= prefix.size() &&`。
+            return url.starts_with(prefix);
         }
 
         // 逐段比较（:param 匹配任意一段）

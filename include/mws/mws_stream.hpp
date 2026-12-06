@@ -84,7 +84,9 @@ namespace path_guard {
     auto root_str = canon_root.string();
     auto full_str = canon_full.string();
     if (full_str.size() < root_str.size()) return false;
-    if (full_str.compare(0, root_str.size(), root_str) != 0) return false;
+    // ⭐ starts_with（C++20）—— 自带长度检查，
+    //    不用手写 `size() < root_str.size() &&` 守卫。
+    if (!full_str.starts_with(root_str)) return false;
     if (full_str.size() > root_str.size()) {
         // root_str 结尾是分隔符的情况不用再查
         char last = root_str.back();
@@ -373,8 +375,11 @@ public:
 
         auto handler = [this, url_prefix](const Req& req, Res& res) {
             std::string_view path = req.path();
+            // ⭐ starts_with（C++20）—— 自带长度检查。
+            //    注意 `path.size() <= url_prefix.size()` 这个「必须更长」
+            //    的条件要保留（下面要 substr 掉前缀，路径不能正好等于前缀）。
             if (path.size() <= url_prefix.size() ||
-                path.compare(0, url_prefix.size(), url_prefix) != 0) {
+                !path.starts_with(url_prefix)) {
                 res.fail(status::NOT_FOUND, "not found");
                 return;
             }

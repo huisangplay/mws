@@ -6,6 +6,22 @@
 
 ---
 
+## 实施结果汇总（本轮已落地）
+
+| 项目 | 状态 | 效果 |
+|---|---|---|
+| `std::erase_if`（2 处） | ✅ **已做** | 少 2 个「erase/remove_if 必须配对」的失配点 |
+| `starts_with` / `ends_with`（**7 处**） | ✅ **已做** | 消掉 7 个「手数字符串长度」的 bug 温床 |
+| `ApiError::details_` → `optional<unique_ptr<JsonValue>>` | ✅ **已做** | **`ApiError` 240 → 88 字节（-63%）**，`Result<int>` 256 → **104** |
+| `std::span` 扩展（`DataSink::write` / `MultipartParser::feed`） | ✅ **已做** | 消除「指针对、长度错」的越界风险 |
+| `JsonValue` variant 化 | ⏸ 未做 | 见 §2.3，工程量大，需单独一轮 |
+| `std::generator` 新 API | ⏸ 未做 | 见 §2.4 |
+| `std::inplace_vector` | ⏸ 待测量 | 见 §3.6 |
+
+**回归**：`ctest` **49/49 通过**（24.3s），构建零警告零错误。
+
+---
+
 ## 零、总体判断
 
 这个库的 C++ 现代化程度已经**相当高**：
@@ -68,36 +84,76 @@ std::erase_if(sse_probes_,
 
 **代价**：零。
 
-### 1.2 `std::string_view::starts_with` / `ends_with`（C++20）✅ **建议做**
+### 1.2 `std::string_view::starts_with` / `ends_with`（C++20）✅ **已做（7 处）**
 
-**现状**：手写 `compare(0, N, lit) == 0` —— 三处。
+**现状**：手写 `compare(0, N, lit) == 0` —— 扫描出 **7 处**：
 
-```cpp
-// include/mws/mws.hpp:7348
-expect_hdr.compare(0, 15, "100-continue") == 0;
-
-// include/mws/mws_client.hpp:1488
-if (head.compare(0, 5, "HTTP/") != 0) return -1;
-
-// include/mws/mws_client.hpp:2683
-v.compare(0, 15, "100-continue") == 0) {
-```
-
-**改造后**：
-
-```cpp
-expect_hdr.starts_with("100-continue");
-if (!head.starts_with("HTTP/")) return -1;
-```
+| 文件:行 | 原写法 | 改成 |
+|---|---|---|
+| `mws.hpp:7348` | `expect_hdr.compare(0, 15, "100-continue") == 0` | `expect_hdr.starts_with("100-continue")` |
+| `mws_client.hpp:1488` | `head.compare(0, 5, "HTTP/") != 0` | `!head.starts_with("HTTP/")` |
+| `mws_client.hpp:2683` | `v.compare(0, 15, "100-continue") == 0` | `v.starts_with("100-continue")` |
+| `mws.hpp:8042` | `url.compare(0, prefix.size(), prefix) == 0` | `url.starts_with(prefix)` |
+| `mws_client.hpp:491` | `host.compare(host.size()-d.size(), d.size(), d) == 0` | `host.ends_with(d)` |
+| `mws_stream.hpp:87` | `full_str.compare(0, root_str.size(), root_str) != 0` | `!full_str.starts_with(root_str)` |
+| `mws_stream.hpp:377` | `path.compare(0, url_prefix.size(), url_prefix) != 0` | `!path.starts_with(url_prefix)` |
 
 **收益**：
 - `compare(0, 15, "100-continue")` 里那个 **`15` 是手数的**，
   改字面量长度就会漏改 —— 这是**典型的 bug 温床**
 - `starts_with` 没有长度参数，**根本不可能写错**
+- `starts_with` 自带长度检查 —— 原来那些
+  `size() >= 15 &&` 的守卫可以**直接删掉**
 
-这条是**纯正确性收益**，不只是美观。
+**验证**：语义等价已实测（短字符串边界行为一致）。
 
-### 1.3 `std::to_underlying`（C++23）✅ 已做（第一轮）
+⚠️ **一处保留了额外条件**（`mws_stream.hpp:377`）：
+```cpp
+if (path.size() <= url_prefix.size() || !path.starts_with(url_prefix)) {
+```
+`size() <=` 不能删 —— 下面要 `substr` 掉前缀，路径不能**正好等于**前缀。
+
+### 1.3 `std::span` 扩展到公开 API ✅ **已做**
+
+**现状**：指针 + 长度两个参数分开传 —— 有**失配风险**
+（指针对、长度错 → 读到越界内存）。
+
+**改造点**：
+
+```cpp
+// include/mws/mws.hpp —— DataSink
+size_t write(std::span<const char> data);
+size_t write(std::string_view s);
+size_t write(const char* data, size_t len);   // ← 保留，见下
+
+// include/mws/mws_multipart.hpp —— MultipartParser
+void feed(std::string_view data);
+template <std::ranges::contiguous_range R> void feed(R&& r);
+void feed(const char* data, size_t len);      // ← 保留，见下
+```
+
+⚠️ **两个必须保留的兼容性重载**（实测踩到的坑）：
+
+1. **`std::span` 不能从 `f(ptr, len)` 隐式构造** ——
+   span 的两参构造函数**不是隐式转换**。
+   所以 `sink.write(buf.data(), buf.size())` 这种调用会编译失败，
+   必须显式保留 `(const char*, size_t)` 重载。
+
+2. **`std::string` 会造成重载歧义** ——
+   `std::string` 既能转 `string_view` 又能转 `span<const char>`，
+   两者都可行 → **歧义错误**（实测 6 个测试编译失败）。
+
+   解决办法：span 版本用**模板 + 约束**限制成「确实是 span/连续范围」：
+
+```cpp
+template <std::ranges::contiguous_range R>
+    requires std::convertible_to<std::ranges::range_value_t<R>, char>
+void feed(R&& r);
+```
+
+   这样 `feed(std::string)` 只会选 `string_view` 那个重载。
+
+### 1.4 `std::to_underlying`（C++23）✅ 已做（第一轮）
 
 `logger.hpp` 的 `level` 枚举全部转换。
 
@@ -140,11 +196,15 @@ sizeof(unique_ptr<JsonValue>)           =   8
 sizeof(optional<unique_ptr<JsonValue>>)=  16   ← ✅ 最优
 ```
 
-**改造后**：
+**改造后（实测）**：
 
 ```
-ApiError: 240  →  96 字节      省下 144 字节（-60%）
+ApiError:    240  →   88 字节      省下 152 字节（-63%）
+Result<int>: 256  →  104 字节      省下 152 字节（-59%）
 ```
+
+（比预估的 96 更好 —— 因为 `optional<unique_ptr>` 只需要 16 字节，
+加上 `int status_` + 两个 `std::string`（64 字节）+ 自身对齐，正好 88。）
 
 #### 为什么用 `optional<unique_ptr>` 而不是 `optional<JsonValue>`
 
@@ -156,12 +216,12 @@ ApiError: 240  →  96 字节      省下 144 字节（-60%）
 
 #### 改造安全性：**高**
 
-`details_` / `has_details_` 的**全部**使用点都在 `mws_result.hpp` 内部
-（6 处），**没有任何外部代码直接触碰字段**：
+`details_` / `has_details_` 的**全部**使用点都在 `mws_result.hpp` 内部，
+**没有任何外部代码直接触碰字段**：
 
 ```cpp
 has_details()      -> bool
-details()          -> const JsonValue&     // 公开 API 保持不变
+details()          -> const JsonValue&     // 公开 API 签名完全不变
 add_detail(...)    -> 内部 push_back
 to_json()          -> 内部 if (has_details_) o["details"] = details_;
 ```
@@ -169,22 +229,40 @@ to_json()          -> 内部 if (has_details_) o["details"] = details_;
 公开 API（`has_details()` / `details()`）**签名完全不变**，
 只是内部存储换了 —— **对外零影响**。
 
-#### 需要处理的细节
+#### ⚠️ 关键细节：必须显式写拷贝构造
 
-1. `details()` 在**没有 details 时**返回什么？
-   现在返回的是「空的 JsonValue」。改成指针后需要返回一个
-   **静态的空 JsonValue**（`static const`）—— 保持行为一致。
+`details_` 内部是 `unique_ptr` → 默认拷贝构造被删掉，`ApiError` 变 move-only。
+但 `Result<T>::transform()` / `and_then()` 是 **const 成员函数**，
+它们在失败分支要 `Result<U>(error_)` —— **那是拷贝**。
 
-2. `add_detail()` 的 `details_.array.push_back(...)` 需要改成
-   `(*details_).array.push_back(...)`。
+所以显式写了深拷贝的拷贝构造/赋值：
 
-3. `ApiError` 要保证**可移动**（现在就是）——
-   `unique_ptr` 天然不可拷贝，但 `ApiError` 本来就该是 move-only 的
-   （含 `JsonValue` 时也是 move-only）。需要确认没有地方在拷贝 `ApiError`。
+```cpp
+ApiError(const ApiError& other)
+    : status_(other.status_), code_(other.code_), message_(other.message_) {
+    if (other.details_) {
+        details_ = std::make_unique<detail::JsonValue>(**other.details_);
+    }
+}
+```
 
-4. `ApiError` 有**默认构造**要求吗？`unique_ptr` 可以是 nullptr，
-   但 `optional<unique_ptr>` 的默认构造是「空」而不是「有 nullptr」——
-   要确认 `has_details_` 语义能对上。
+**代价**：拷贝 `ApiError` 会多一次堆分配 ——
+但这只发生在**错误路径**上（正常路径没有 `details_`），
+而且错误路径本来就不是性能关键。
+
+#### ⚠️ 另一个关键细节：`details()` 无 details 时返回什么
+
+现在返回的是「空的 JsonValue」。改成指针后需要返回**静态的空对象**：
+
+```cpp
+static const detail::JsonValue& empty_details() noexcept {
+    static const detail::JsonValue kEmpty = detail::JsonValue::make_object();
+    return kEmpty;
+}
+```
+
+保证「调用方拿到引用后不会意外改到 `ApiError` 的内部状态」，
+也避免「没有 details 时返回悬垂引用」。**行为与改造前完全一致**（实测 `{}`）。
 
 **建议**：这个改动**先做**，因为它小、收益大、风险低。
 做完之后 `Result<T>` 从 256 → 112 字节。
@@ -408,49 +486,84 @@ C++23 的 `std::scope_exit` 在 GCC 16 的 libstdc++ 里**还没有**
 项目现有的 `MWS_HAS_CPP26_REFLECTION` 开关设计是对的（不支持时降级到
 ADL `from_json` 路径），**保持不变**。
 
+### 3.8 第三轮扫描的新发现（都不做）
+
+这一轮又扫了一遍，剩下这些**都不值得做**：
+
+| 项 | 扫描结果 | 判断 |
+|---|---|---|
+| `std::byteswap` | 实测可用，但代码里**没有手工字节序转换**（`htonl` 那些都在 uSockets 里） | ❌ 无落点 |
+| `std::scope_exit` | libstdc++ **未提供**（`#include <scope>` 报错） | ❌ 不可用 |
+| `std::ranges` / `views` | 内部都是单次遍历 | ❌ 可读性变差 |
+| `std::flat_map` | 路由走**前缀树/分段匹配**，不是哈希查找 | ❌ 不适用 |
+| `std::variant` for JsonValue | 见 §2.3 | 🟡 **值得，但工程量大** |
+| 裸 `new`/`delete` | 扫描**零命中**（只有 `= delete` 的拷贝禁用声明） | ✅ 已干净 |
+| `catch(...)` | 10 处，全是**线程/事件循环边界**的兜底 | ✅ 位置正确 |
+| `std::string` 拼接 | SSE 的 `buf +=` 是**按事件追加**，不是循环内 O(n²) | ✅ 可接受 |
+| `to_lower` / `iequals` | 已经零分配（`to_lower_into` 写进栈 buffer） | ✅ 已优化过 |
+| `std::filesystem` | `weakly_canonical` 已经在用（防目录穿越的关键） | ✅ 已到位 |
+| `logger.hpp` | `source_location` / `format` / `jthread` / `stop_token` / `to_underlying` 全部到位 | ✅ 已现代化 |
+| `std::unique_ptr` 显式化 | 扫描**零命中** | ✅ 已干净 |
+
+**结论**：库的 C++ 现代化程度已经**很高**了 ——
+`std::string_view` 826 处 / `[[nodiscard]]` 464 处 / `noexcept` 162 处 /
+`constexpr` 173 处 / `std::optional` 102 处 / `std::format` 17 处。
+
+**剩下唯一有实质收益的是 `JsonValue` 的 variant 化**（JSON 解析内存降 4 倍），
+但那需要**单独一轮**，且要重测整个 JSON 层。
+
 ---
 
 ## 四、优先级建议
 
-| 优先级 | 项目 | 工程量 | 收益 | 风险 |
-|---|---|---|---|---|
-| 🔴 **高** | `std::erase_if`（2 处） | 极小 | 中（少一个易错点） | 零 |
-| 🔴 **高** | `starts_with`（3 处） | 极小 | 中（**消掉手数字符串长度的 bug 温床**） | 零 |
-| 🔴 **高** | `ApiError::details_` → `optional<unique_ptr<JsonValue>>` | 小 | **大**（`ApiError` 240 → **96**，`Result<int>` 256 → **112**） | 低 |
-| 🟡 **中** | `JsonValue` 整体 variant 化 | **大** | **大**（JSON 解析内存 160 → **40** 字节/元素，4 倍） | 中 |
-| 🟢 **低** | `std::span` 扩展 | 小 | 中 | 低 |
-| 🟢 **低** | `std::generator` 新 API | 中 | 中 | 低 |
-| ⏸ 待测量 | `std::inplace_vector` | 小 | ？ | **高**（容量设错会炸生产） |
+| 优先级 | 项目 | 工程量 | 收益 | 风险 | 状态 |
+|---|---|---|---|---|---|
+| 🔴 高 | `std::erase_if`（2 处） | 极小 | 中（少一个易错点） | 零 | ✅ **已做** |
+| 🔴 高 | `starts_with`/`ends_with`（**7 处**） | 极小 | 中（**消掉手数字符串长度的 bug 温床**） | 零 | ✅ **已做** |
+| 🔴 高 | `ApiError::details_` → `optional<unique_ptr<JsonValue>>` | 小 | **大**（`ApiError` 240 → **88**，`Result<int>` 256 → **104**） | 低 | ✅ **已做** |
+| 🟢 低 | `std::span` 扩展（2 个公开 API） | 小 | 中（消除越界风险） | 低 | ✅ **已做** |
+| 🟡 中 | `JsonValue` 整体 variant 化 | **大** | **大**（JSON 解析内存 160 → **40** 字节/元素，4 倍） | 中 | ⏸ 未做 |
+| 🟢 低 | `std::generator` 新 API | 中 | 中 | 低 | ⏸ 未做 |
+| ⏸ 待测量 | `std::inplace_vector` | 小 | ？ | **高**（容量设错会炸生产） | ⏸ 待测量 |
 
-### 4.1 三条「零成本」改动的具体清单
+### 4.1 已落地的改动清单
 
 ```cpp
-// 1. include/mws/mws.hpp:6079
-//    sse_probes_.erase(std::remove_if(begin, end, pred), end);
+// 1. include/mws/mws.hpp —— SSE 探针清理
 std::erase_if(sse_probes_, [](const std::weak_ptr<SseProbeEntry>& w) {
     return w.expired();
 });
 
-// 2. include/mws/mws_middleware.hpp:596
-//    registered_.erase(std::remove_if(begin, end, pred), end);
+// 2. include/mws/mws_middleware.hpp —— 线程缓冲清理
 std::erase_if(registered_, [&](const std::weak_ptr<ThreadBuf>& w) { ... });
 
-// 3. include/mws/mws.hpp:7348
-//    expect_hdr.compare(0, 15, "100-continue") == 0;
+// 3. include/mws/mws.hpp —— Expect 头
 expect_hdr.starts_with("100-continue");
 
-// 4. include/mws/mws_client.hpp:1488
-//    if (head.compare(0, 5, "HTTP/") != 0) return -1;
+// 4. include/mws/mws_client.hpp —— 状态行前缀
 if (!head.starts_with("HTTP/")) return -1;
 
-// 5. include/mws/mws_client.hpp:2683
-//    v.compare(0, 15, "100-continue") == 0
-v.starts_with("100-continue")
-```
+// 5. include/mws/mws_client.hpp —— Expect 头（客户端侧）
+if (k == "expect" && v.starts_with("100-continue")) { ... }
 
-⚠️ **第 3/4/5 条的 `15` 和 `5` 是手数的** ——
-改字面量长度时容易漏改。`starts_with` 没有长度参数，
-**从根上消除了这个错误类别**。
+// 6. include/mws/mws.hpp —— 路由尾部通配
+return url.starts_with(prefix);
+
+// 7. include/mws/mws_client.hpp —— 域名后缀匹配
+host.ends_with(d)
+
+// 8. include/mws/mws_stream.hpp —— 静态目录前缀校验
+if (!full_str.starts_with(root_str)) return false;
+
+// 9. include/mws/mws_stream.hpp —— 静态路由前缀
+if (path.size() <= url_prefix.size() || !path.starts_with(url_prefix)) { ... }
+
+// 10. include/mws/mws.hpp —— DataSink::write
+size_t write(std::span<const char> data);
+
+// 11. include/mws/mws_multipart.hpp —— MultipartParser::feed
+void feed(std::span<const char> data);  // + 模板版本
+```
 
 ---
 

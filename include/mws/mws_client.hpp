@@ -488,7 +488,7 @@ inline bool cookie_domain_match(const std::string& host,
     if (!d.empty() && d[0] == '.') d.erase(0, 1);
 
     if (host.size() > d.size() &&
-        host.compare(host.size() - d.size(), d.size(), d) == 0 &&
+        host.ends_with(d) &&
         host[host.size() - d.size() - 1] == '.') {
         return true;
     }
@@ -1485,7 +1485,9 @@ private:
     // 只看状态行里的状态码（不解析头）
     static int peek_status_code(const std::string& head) {
         if (head.size() < 12) return -1;
-        if (head.compare(0, 5, "HTTP/") != 0) return -1;
+        // ⭐ starts_with（C++20）而不是 compare(0, 5, "HTTP/") != 0
+        //    —— 那个 `5` 是手数的，和字面量长度重复，改字面量就可能漏改。
+        if (!head.starts_with("HTTP/")) return -1;
         size_t sp = head.find(' ');
         if (sp == std::string::npos) return -1;
         size_t sp2 = head.find(' ', sp + 1);
@@ -2679,8 +2681,10 @@ private:
         // （这是 HTTP/1.1 的标准流程，能省掉「服务器拒绝但 body 已经发了」的带宽浪费。）
         bool expect_continue = false;
         for (auto& [k, v] : hdrs) {
-            if (k == "expect" && v.size() >= 15 &&
-                v.compare(0, 15, "100-continue") == 0) {
+            // ⭐ starts_with（C++20）而不是
+            //    `v.size() >= 15 && v.compare(0, 15, "100-continue") == 0`
+            //    —— 手写的 `15` 和字面量长度重复，是典型的 bug 温床。
+            if (k == "expect" && v.starts_with("100-continue")) {
                 expect_continue = true;
                 break;
             }

@@ -588,21 +588,22 @@ private:
     }
 
     // prune_dead_threads 的无锁版本（调用方已经持有 reg_mtx_）
+    //
+    // ⭐ 用 std::erase_if（C++20）而不是手写
+    //    erase(remove_if(begin, end, pred), end) —— 同上，少一个失配空间。
     void prune_dead_threads_locked() {
         const auto now = std::chrono::steady_clock::now();
         const auto cutoff =
             now - std::chrono::milliseconds(kThreadBufIdleMs);
-        registered_.erase(
-            std::remove_if(registered_.begin(), registered_.end(),
-                           [&](const std::weak_ptr<ThreadBuf>& w) {
-                               // 弱引用已经过期 -> 缓冲没了
-                               if (w.expired()) return true;
-                               auto sp = w.lock();
-                               if (!sp) return true;
-                               // 「最后使用时间」太老 -> 当成死线程（兜底）
-                               return sp->last_used < cutoff;
-                           }),
-            registered_.end());
+        std::erase_if(registered_,
+                      [&](const std::weak_ptr<ThreadBuf>& w) {
+                          // 弱引用已经过期 -> 缓冲没了
+                          if (w.expired()) return true;
+                          auto sp = w.lock();
+                          if (!sp) return true;
+                          // 「最后使用时间」太老 -> 当成死线程（兜底）
+                          return sp->last_used < cutoff;
+                      });
     }
 
     // 取（必要时创建）当前线程的缓冲

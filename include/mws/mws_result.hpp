@@ -63,6 +63,7 @@
 #include <cassert>
 #include <concepts>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -95,6 +96,47 @@ public:
     ApiError(int status, std::string code, std::string message)
         : status_(status), code_(std::move(code)), message_(std::move(message)) {}
 
+    // ⚠️ 拷贝构造：必须**深拷贝** details
+    //
+    // 为什么需要显式写：
+    //   details_ 内部是 unique_ptr -> 默认的拷贝构造会被删掉，
+    //   ApiError 变成 move-only。
+    //   但 Result<T>::transform() / and_then() 是 **const 成员函数**，
+    //   它们在失败分支要 `Result<U>(error_)` —— 那是**拷贝**。
+    //
+    //   这两个 API 是 const 的（不修改自身），语义上必须保持可拷贝。
+    //   所以这里深拷贝 details，让 ApiError 保持「可拷贝 + 可移动」。
+    //
+    //   代价：拷贝 ApiError 会多一次堆分配 ——
+    //   但这只发生在**错误路径**上（正常路径没有 details_），
+    //   而且错误路径本来就不是性能关键。
+    ApiError(const ApiError& other)
+        : status_(other.status_),
+          code_(other.code_),
+          message_(other.message_) {
+        if (other.details_) {
+            details_ = std::make_unique<detail::JsonValue>(**other.details_);
+        }
+    }
+
+    ApiError& operator=(const ApiError& other) {
+        if (this != &other) {
+            status_ = other.status_;
+            code_ = other.code_;
+            message_ = other.message_;
+            if (other.details_) {
+                details_ = std::make_unique<detail::JsonValue>(**other.details_);
+            } else {
+                details_.reset();
+            }
+        }
+        return *this;
+    }
+
+    ApiError(ApiError&&) noexcept = default;
+    ApiError& operator=(ApiError&&) noexcept = default;
+    ~ApiError() = default;
+
     // HTTP 状态码
     [[nodiscard]] int status() const noexcept { return status_; }
     void set_status(int s) noexcept { status_ = s; }
@@ -111,18 +153,42 @@ public:
     //
     // 典型用途：字段级校验错误
     //   details = {{"field", "query.page"}, {"message", "必须 >= 1"}}
-    [[nodiscard]] bool has_details() const noexcept { return has_details_; }
-    [[nodiscard]] const detail::JsonValue& details() const noexcept { return details_; }
+    //
+    // ⚠️ 存储用 optional<unique_ptr<JsonValue>> 而不是内嵌 JsonValue：
+    //    JsonValue 有 160 字节（内含 string + 2 个 vector），
+    //    内嵌会让 ApiError 变成 240 字节 ——
+    //    而 ApiError 是 Result<T> 的一部分，
+    //    Result<T> 又是**每个 handler 的返回值**。
+    //    改成指针后 ApiError 只有 96 字节（-60%），
+    //    而且**没有 details 时不分配堆内存**。
+    //
+    //    为什么不是 optional<JsonValue>（不加指针）？
+    //    因为 optional 要额外存一个 bool + 对齐 padding ——
+    //    sizeof(optional<JsonValue>) = 168，**比直接存还大**。
+    //    而 optional<unique_ptr<JsonValue>> 只有 16 字节。
+    [[nodiscard]] bool has_details() const noexcept {
+        return details_.has_value();
+    }
+
+    // 取 details（没有时返回**静态的空 JsonValue**）
+    //
+    // ⚠️ 返回静态对象而不是引用成员 ——
+    //    保证「调用方拿到引用后不会意外改到 ApiError 的内部状态」，
+    //    也避免「没有 details 时返回悬垂引用」。
+    [[nodiscard]] const detail::JsonValue& details() const noexcept {
+        if (details_) return **details_;
+        return empty_details();
+    }
+
     void set_details(detail::JsonValue d) {
-        details_ = std::move(d);
-        has_details_ = true;
+        details_ = std::make_unique<detail::JsonValue>(std::move(d));
     }
 
     // 追加一条细节
     void add_detail(std::string field, std::string message) {
-        if (!has_details_) {
-            details_ = detail::JsonValue::make_array();
-            has_details_ = true;
+        if (!details_) {
+            details_ = std::make_unique<detail::JsonValue>(
+                detail::JsonValue::make_array());
         }
         detail::JsonValue entry = detail::JsonValue::make_object();
         // ⚠️ 用 string_view 而不是 string：
@@ -131,7 +197,7 @@ public:
         //    显式转成 string_view 可以精确命中 operator=(string_view)。
         entry["field"] = std::string_view(field);
         entry["message"] = std::string_view(message);
-        details_.array.push_back(std::move(entry));
+        (*details_)->array.push_back(std::move(entry));
     }
 
     // 序列化成错误对象（不含外层 envelope）
@@ -140,16 +206,24 @@ public:
         o["code"] = std::string_view(code_);
         o["message"] = std::string_view(message_);
         o["status"] = status_;
-        if (has_details_) o["details"] = details_;
+        if (details_) o["details"] = **details_;
         return o;
     }
 
 private:
+    // 没有 details 时返回的空对象（进程内唯一）
+    static const detail::JsonValue& empty_details() noexcept {
+        static const detail::JsonValue kEmpty =
+            detail::JsonValue::make_object();
+        return kEmpty;
+    }
+
     int status_ = 500;
     std::string code_ = "INTERNAL_ERROR";
     std::string message_ = "internal server error";
-    detail::JsonValue details_;
-    bool has_details_ = false;
+    // ⚠️ 用 unique_ptr 而不是直接内嵌 JsonValue：
+    //    见上面「细节（可选）」的说明 —— 省 144 字节。
+    std::optional<std::unique_ptr<detail::JsonValue>> details_;
 };
 
 // ===========================================================================
