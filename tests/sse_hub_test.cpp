@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // SSE Hub 测试
 //
 // 覆盖：
@@ -284,7 +284,7 @@ int main(int argc, char** argv) {
             // 再广播一条（客户端已断开，事件进缓冲区）
             {
                 auto t = g_hub->topic("resume");
-                if (t) t->broadcast("news", "second");
+                if (t) (void)t->broadcast("news", "second");
             }
 
             // 重连，带上 Last-Event-ID
@@ -357,7 +357,7 @@ int main(int argc, char** argv) {
         CHECK(t != nullptr, "topic() 返回有效对象");
         if (t) {
             for (int i = 0; i < 10; ++i) {
-                t->broadcast("e", "m" + std::to_string(i));
+                (void)t->broadcast("e", "m" + std::to_string(i));
             }
             // 缓冲区只保留 3 条
             CHECK(t->oldest_id() == "8", "最旧 id 是 8");
@@ -432,9 +432,9 @@ int main(int argc, char** argv) {
         auto t = g_hub->topic("mono");
         CHECK(t != nullptr, "topic() 返回有效对象");
         if (t) {
-            t->broadcast("e", "a");
-            t->broadcast("e", "b");
-            t->broadcast("e", "c");
+            (void)t->broadcast("e", "a");
+            (void)t->broadcast("e", "b");
+            (void)t->broadcast("e", "c");
             std::string a = t->newest_id();
             std::printf("     最新 id = %s\n", a.c_str());
             // id 应该是数字且递增
@@ -463,7 +463,7 @@ int main(int argc, char** argv) {
         // 广播线程：不停地广播
         std::thread broadcaster([&] {
             while (!stop.load()) {
-                hub->broadcast("e", "payload");
+                (void)hub->broadcast("e", "payload");
                 broadcasts.fetch_add(1);
             }
         });
@@ -498,7 +498,7 @@ int main(int argc, char** argv) {
         // 删掉 map 里的，但手里还有 shared_ptr —— 对象仍然有效
         CHECK(hub->remove_topic("keep"), "主题已从 map 移除");
         CHECK(held != nullptr, "移除后持有的 shared_ptr 仍有效");
-        held->broadcast("e", "still works");   // 不能崩
+        (void)held->broadcast("e", "still works");   // 不能崩
         CHECK(true, "移除后仍能安全使用持有的主题");
     }
 

@@ -188,7 +188,7 @@ int main(int argc, char** argv) {
             std::atomic<bool> stop{false};
             std::thread broadcaster([&] {
                 while (!stop.load()) {
-                    g_hub->broadcast("race", "x");
+                    (void)g_hub->broadcast("race", "x");
                 }
             });
 
@@ -257,7 +257,7 @@ int main(int argc, char** argv) {
 
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         for (int i = 0; i < 10; ++i) {
-            g_hub->broadcast("multi", "payload");
+            (void)g_hub->broadcast("multi", "payload");
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
         }
 

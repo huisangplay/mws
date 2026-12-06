@@ -350,7 +350,7 @@ public:
     }
 
     // 是否已经收到退出信号
-    static bool triggered() {
+        [[nodiscard]] static bool triggered() {
         return detail::g_triggered.load(std::memory_order_acquire);
     }
 

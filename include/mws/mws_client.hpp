@@ -143,7 +143,7 @@ struct ClientResponse {
         return headers.find(detail::lower_key(key)) != headers.end();
     }
 
-    std::string_view header(std::string_view key) const {
+        [[nodiscard]] std::string_view header(std::string_view key) const {
         auto it = headers.find(detail::lower_key(key));
         return it == headers.end() ? std::string_view{} : std::string_view(it->second);
     }
@@ -2180,7 +2180,7 @@ private:
     // 两种格式：
     //   Retry-After: 120              -> 120 秒后
     //   Retry-After: Wed, 21 Oct 2015 07:28:00 GMT -> 那个时刻
-    std::chrono::milliseconds retry_after_delay(const ClientResponse& res) const {
+        [[nodiscard]] std::chrono::milliseconds retry_after_delay(const ClientResponse& res) const {
         auto it = res.headers.find("retry-after");
         if (it == res.headers.end() || it->second.empty()) return {};
 
@@ -3442,6 +3442,13 @@ public:
     }
     void user_agent(std::string ua) { forward<&Client::user_agent>(std::move(ua)); }
     void timeout(std::chrono::milliseconds ms) { forward<&Client::timeout>(ms); }
+    // 连接超时（和读超时分开）
+    //
+    // ⚠️ 之前漏了 —— 池化客户端只能设读超时，
+    //    连不上的时候只能等默认的读超时。
+    void connect_timeout(std::chrono::milliseconds ms) {
+        forward<&Client::connect_timeout>(ms);
+    }
     void accept_compressed(bool on) { forward<&Client::accept_compressed>(on); }
 
     // 给当前线程的 Client 加默认头（要加在第一次请求之前）
@@ -3467,6 +3474,29 @@ public:
     }
     void cookie_jar(bool on) { forward<&Client::cookie_jar>(on); }
     void max_body_size(size_t bytes) { forward<&Client::max_body_size>(bytes); }
+
+    // ---- 补齐的转发（保持和 Client 一一对应）----
+    //
+    // ⚠️ 之前只转发了「常用」的一部分，剩下这些漏了 ——
+    //    用户在池上想配却没得配（只能绕过池直接用 Client）。
+    //
+    //   cookie()          默认 Cookie 头
+    //   set_cookie()      加进 cookie jar
+    //   clear_cookies()   清空 cookie jar
+    //   remove_header()   删默认头
+    //   retry_policy()    自定义重试判定
+    void cookie(std::string c) { forward<&Client::cookie>(std::move(c)); }
+    void set_cookie(std::string name, std::string value, std::string path = "/") {
+        forward<&Client::set_cookie>(std::move(name), std::move(value),
+                                     std::move(path));
+    }
+    void clear_cookies() { forward<&Client::clear_cookies>(); }
+    void remove_header(std::string_view key) {
+        forward<&Client::remove_header>(key);
+    }
+    void retry_policy(std::function<int(const std::string&, int, bool)> policy) {
+        forward<&Client::retry_policy>(std::move(policy));
+    }
 private:
     // 每个线程一个 Client（uSockets 的 loop 不是线程安全的）
     //

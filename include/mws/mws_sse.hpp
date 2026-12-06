@@ -208,15 +208,15 @@ public:
     // ---- 广播给本主题的所有订阅者 ----
     //
     // 返回真正收到的人数（已断开的会被跳过）。
-    size_t broadcast(const SseEvent& ev);
-    size_t broadcast(std::string_view event, std::string_view data);
+    [[nodiscard]] size_t broadcast(const SseEvent& ev);
+    [[nodiscard]] size_t broadcast(std::string_view event, std::string_view data);
 
-    // ---- 只发给某个订阅者 ----
-    //
-    // 订阅者不在本主题里时返回 false。
-    bool send_to(std::string_view subscriber_id, const SseEvent& ev);
-    bool send_to(std::string_view subscriber_id, std::string_view event,
-                 std::string_view data);
+      // ---- 只发给某个订阅者 ----
+      //
+      // 订阅者不在本主题里时返回 false。
+      [[nodiscard]] bool send_to(std::string_view subscriber_id, const SseEvent& ev);
+      [[nodiscard]] bool send_to(std::string_view subscriber_id, std::string_view event,
+                                 std::string_view data);
 
     // ---- 统计 ----
     [[nodiscard]] size_t subscriber_count() const;
@@ -228,7 +228,7 @@ public:
 
     // 补发：把 id 之后的事件依次发给 sub
     // 返回补发的条数
-    size_t replay(SseSubscription* sub, std::string_view last_event_id) const;
+      [[nodiscard]] size_t replay(SseSubscription* sub, std::string_view last_event_id) const;
 
     // 缓冲区里最早/最新的 id
     [[nodiscard]] std::string oldest_id() const;
@@ -393,7 +393,7 @@ public:
     // ---- 广播（便捷）----
     //
     // 广播到所有主题（"*" 通配 topic 也支持，见 send_to）。
-    size_t broadcast(std::string_view event, std::string_view data);
+    [[nodiscard]] size_t broadcast(std::string_view event, std::string_view data);
 
     // 用完整的 SseEvent 广播（能带 id / extra 字段）。
     //
@@ -404,19 +404,19 @@ public:
     //
     //    带 id 很重要：SSE 的断线重连靠 Last-Event-ID 定位，
     //    没有 id 的话客户端重连后拿不到补发位置。
-    size_t broadcast(const SseEvent& ev);
+      [[nodiscard]] size_t broadcast(const SseEvent& ev);
 
-    // 定向发送：只发给某个 topic 里的某个订阅者
-    bool send_to(std::string_view topic_name, std::string_view subscriber_id,
-                 std::string_view event, std::string_view data);
+      // 定向发送：只发给某个 topic 里的某个订阅者
+      [[nodiscard]] bool send_to(std::string_view topic_name, std::string_view subscriber_id,
+                                 std::string_view event, std::string_view data);
 
-    // 用完整的 SseEvent 定向发送（能带 id / extra 字段）。
-    //
-    // ⚠️ 和 broadcast(const SseEvent&) 对称 ——
-    //    SseTopic 有 send_to(id, const SseEvent&)，
-    //    Hub 层之前只有 (event, data) 版本，不对称。
-    bool send_to(std::string_view topic_name, std::string_view subscriber_id,
-                 const SseEvent& ev);
+      // 用完整的 SseEvent 定向发送（能带 id / extra 字段）。
+      //
+      // ⚠️ 和 broadcast(const SseEvent&) 对称 ——
+      //    SseTopic 有 send_to(id, const SseEvent&)，
+      //    Hub 层之前只有 (event, data) 版本，不对称。
+      [[nodiscard]] bool send_to(std::string_view topic_name, std::string_view subscriber_id,
+                                 const SseEvent& ev);
 
     // ---- 统计 ----
     [[nodiscard]] size_t total_subscribers() const;
@@ -901,7 +901,8 @@ inline std::shared_ptr<SseSubscription> SseHub::attach(
 
     // ---- 6. 断线重连补发 ----
     if (!last_event_id.empty()) {
-        t->replay(sub.get(), last_event_id);
+        // 补发条数在这里不重要（订阅者只关心「有没有补上」）
+        (void)t->replay(sub.get(), last_event_id);
     }
 
     return sub;

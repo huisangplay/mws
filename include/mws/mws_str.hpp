@@ -193,7 +193,7 @@ public:
     // 每轮调用一次：决定这一轮要不要 sleep、睡多久。
     //
     // 返回 true 表示应该 sleep（调用方执行 sleep）。
-    bool should_sleep() {
+        [[nodiscard]] bool should_sleep() {
         if (spin_ < kSpinRounds) {
             ++spin_;
             return false;   // 纯自旋
@@ -207,7 +207,7 @@ public:
     }
 
     // 这一轮应该睡多久（只在 should_sleep() 返回 true 时有意义）
-    std::chrono::microseconds delay() const {
+        [[nodiscard]] std::chrono::microseconds delay() const {
         return std::chrono::microseconds(backoff_us_);
     }
 

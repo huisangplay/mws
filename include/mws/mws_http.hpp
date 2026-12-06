@@ -378,7 +378,7 @@ struct ContentEncodings {
     // 从外到内（比如 {"gzip", "br"} 表示先 gzip 后 br）
     std::vector<std::string_view> codings;
 
-    bool empty() const { return codings.empty(); }
+    [[nodiscard]] bool empty() const { return codings.empty(); }
     [[nodiscard]] bool is_identity() const {
         return codings.empty() ||
                (codings.size() == 1 && iequals(codings[0], "identity"));

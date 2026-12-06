@@ -2894,7 +2894,7 @@ class Res {
     //
     // 注意：如果响应已经发到 socket 了（sent() == true），
     // 这里返回的是空 —— 内容已经出去了，改不了。
-    std::string_view body_view() const {
+        [[nodiscard]] std::string_view body_view() const {
         if (!deferred_.load(std::memory_order_acquire) || !deferred_sent_.load(std::memory_order_acquire)) return {};
         // ⚠️ 跨线程保护（见 set_header 的说明）：
         //    deferred_body_ 是 std::string，detach 之后可能和
