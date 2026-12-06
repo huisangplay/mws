@@ -52,6 +52,7 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <stop_token>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -88,12 +89,16 @@ inline constexpr std::string_view level_short_names[] = {"T", "D", "I", "W", "E"
 }  // namespace detail
 
 inline std::string_view to_string(level lv) noexcept {
-    auto i = static_cast<std::size_t>(lv);
+    // ⭐ std::to_underlying 给出**精确的**底层类型（level : int -> int），
+    //    再隐式转成 size_t 做下标。
+    //    原来写 static_cast<std::size_t>(lv) 把「下标类型」硬编码进转换里，
+    //    读起来像是「level 本来就是 size_t」，容易误解。
+    auto i = static_cast<std::size_t>(std::to_underlying(lv));
     return i < 7 ? detail::level_names[i] : std::string_view{"?"};
 }
 
 inline std::string_view to_short_string(level lv) noexcept {
-    auto i = static_cast<std::size_t>(lv);
+    auto i = static_cast<std::size_t>(std::to_underlying(lv));
     return i < 7 ? detail::level_short_names[i] : std::string_view{"?"};
 }
 
@@ -729,13 +734,22 @@ public:
     virtual ~sink() = default;
 
     // 该 sink 的等级过滤（低于此等级不写入）；默认全部接收
-    void set_level(level lv) noexcept { store_level_(static_cast<int>(lv)); }
+    //
+    // ⭐ 用 std::to_underlying 而不是 static_cast<int>：
+    //    to_underlying 返回**精确的** underlying type（这里是 int），
+    //    而 static_cast<int> 把目标类型硬编码成 int ——
+    //    万一以后 level 的底层类型变了（比如改成 uint8_t 省内存），
+    //    static_cast<int> 会静默截断/扩宽，to_underlying 不会。
+    void set_level(level lv) noexcept {
+        store_level_(std::to_underlying(lv));
+    }
     level get_level() const noexcept {
         return static_cast<level>(load_level_());
     }
     bool should_log(level lv) const noexcept {
         auto cur = load_level_();
-        return cur != static_cast<int>(level::off) && static_cast<int>(lv) >= cur;
+        return cur != std::to_underlying(level::off) &&
+               std::to_underlying(lv) >= cur;
     }
 
     // 写入一行（不含换行符），msg 已经过 pattern 格式化
@@ -755,7 +769,7 @@ protected:
     // （"destination object is likely at address zero"）。
     // 在构造期设好等级即可完全避开这个问题。
     explicit sink(level lv = level::trace) noexcept
-        : level_(static_cast<int>(lv)) {}
+        : level_(std::to_underlying(lv)) {}
 
     // 写锁：保护 sink 内部的可变状态（文件句柄、字节计数等）。
     //
@@ -1137,7 +1151,10 @@ public:
                           overflow_policy policy = overflow_policy::block)
         : capacity_(queue_size ? queue_size : 1024),
           policy_(policy) {
-        worker_ = std::thread([this] { run_(); });
+        // ⭐ std::jthread：析构时自动 join。
+        //   改造前用 std::thread，如果 stop_() 因为异常没跑到 join，
+        //   析构时 joinable() 为真 -> std::terminate() -> 整个进程挂掉。
+        worker_ = std::jthread([this, tok = stop_source_.get_token()] { run_(tok); });
     }
 
     ~async_writer() { stop_(); }
@@ -1160,10 +1177,18 @@ public:
                     // 等待空位，保证不丢日志。
                     // buffered_() 要把"已被消费者取走但还没写完"的消息也算进去，
                     // 否则整体 swap 之后队列看起来是空的，实际占用却远超上限。
+                    //
+                    // ⚠️ 谓词里必须同时看 stop_requested()：
+                    //    消费者可能因为「取消请求」先退出（队列非空时不会，
+                    //    但理论上存在 stop_source_ 与 stopping_ 不同步的窗口）。
+                    //    如果只看 stopping_，生产者会永远等在这里 -> 死锁。
                     cv_space_.wait(lk, [this] {
-                        return stopping_ || buffered_() < capacity_;
+                        return stopping_ || stop_source_.stop_requested() ||
+                               buffered_() < capacity_;
                     });
-                    if (stopping_) return push_result::closed;
+                    if (stopping_ || stop_source_.stop_requested()) {
+                        return push_result::closed;
+                    }
                     break;
 
                 case overflow_policy::drop:
@@ -1205,12 +1230,22 @@ public:
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (stopping_) return;
+            // ⚠️ 顺序很重要：**先**把 stopping_ 置真，**再** request_stop()。
+            //    因为消费者的退出条件是 `stopping_ || tok.stop_requested()`，
+            //    如果先 request_stop()，消费者可能先看到 token 停了、
+            //    但 stopping_ 还是 false —— 虽然现在两个都检查，功能上没问题，
+            //    但保持「状态标志先落地」的顺序更符合直觉，也更容易推理。
             stopping_ = true;
         }
+        // ⭐ 协作式取消：让消费者立刻从 cv_work_ 醒来
+        //   （不用等 notify 的调度延迟）
+        stop_source_.request_stop();
         cv_work_.notify_all();
         cv_drain_.notify_all();
         cv_space_.notify_all();
-        if (worker_.joinable()) worker_.join();
+        // ⭐ jthread 析构自动 join（std::thread 需要手写 joinable() 检查）
+        //   注意：这里用「赋值一个空 jthread」来触发旧 jthread 的析构 -> join。
+        worker_ = std::jthread{};
     }
 
     std::size_t dropped() const {
@@ -1249,7 +1284,7 @@ private:
     // 一次最多取多少条消息（批量处理，摊薄锁开销）
     static constexpr std::size_t kBatch = 64;
 
-    void run_() {
+    void run_(std::stop_token tok) {
         for (;;) {
             // 复制 handler 后再解锁调用，避免持锁做 IO。
             // 在下面持锁取消息时顺手复制，省掉一次额外的加锁。
@@ -1260,10 +1295,22 @@ private:
             {
                 std::unique_lock<std::mutex> lk(mtx_);
                 waiting_ = true;
-                cv_work_.wait(lk, [this] { return !q_.empty() || stopping_; });
+                // ⭐ cv_work_ 是 condition_variable_any，
+                //   wait(lock, token, pred) 支持被 request_stop() 打断。
+                //
+                // ⚠️ 重要：wait 返回 false 只说明「谓词为假」，可能是被
+                //    stop_token 打断的。此时**必须**检查 tok.stop_requested()
+                //    并退出 —— 否则会变成**忙等死循环**：
+                //    token 已经停了 -> wait 立刻返回 -> continue -> 再 wait
+                //    -> 立刻返回 -> ... CPU 100% 占用，死循环。
+                //
+                //    这种情况在 stop_() 里 request_stop() 先于 stopping_=true
+                //    被观察到时会发生（两个标志不是一个原子操作）。
+                cv_work_.wait(lk, tok, [this] { return !q_.empty() || stopping_; });
                 waiting_ = false;
                 if (q_.empty()) {
-                    if (stopping_) break;
+                    // ⭐ 取消请求 -> 收尾退出（队列已空，没什么可写的了）
+                    if (stopping_ || tok.stop_requested()) break;
                     continue;
                 }
 
@@ -1324,7 +1371,13 @@ private:
     }
 
     mutable std::mutex mtx_;
-    std::condition_variable cv_work_;   // 有新消息 / 停止信号
+    // ⭐ cv_work_ 是 condition_variable_any（不是 condition_variable）
+    //   —— 只有它支持 wait(lock, stop_token, pred) 重载，
+    //      能被 request_stop() 立刻打断。
+    //   cv_drain_ / cv_space_ 保持 condition_variable：
+    //   它们等的是「队列状态变化」，不需要 stop_token 打断
+    //   （stopping_ 已经在谓词里，而且 stop_() 会 notify_all）。
+    std::condition_variable_any cv_work_;   // 有新消息 / 停止信号
     std::condition_variable cv_drain_;  // 队列排空 / 停止信号
     std::condition_variable cv_space_;  // 队列有空位（block 策略用）
     std::deque<log_msg> q_;
@@ -1336,7 +1389,10 @@ private:
     bool stopping_ = false;
     bool waiting_ = false;        // 消费者是否正阻塞在 cv_work_ 上
     overflow_policy policy_ = overflow_policy::block;
-    std::thread worker_;
+    // ⭐ std::jthread：析构自动 join（std::thread 漏 join -> std::terminate）
+    std::jthread worker_;
+    // ⭐ 协作式取消源
+    std::stop_source stop_source_;
 };
 
 }  // namespace detail
@@ -1348,7 +1404,7 @@ class logger {
 public:
     explicit logger(std::string name = "default", level lv = level::info)
         : name_(std::move(name)),
-          level_(static_cast<int>(lv)),
+          level_(std::to_underlying(lv)),
           formatter_(std::make_shared<const pattern_formatter>(default_pattern)) {
         needs_time_hint_.store(formatter_->needs_time(), std::memory_order_release);
     }
@@ -1390,7 +1446,9 @@ public:
 
     const std::string& name() const noexcept { return name_; }
 
-    void set_level(level lv) noexcept { store_level_(static_cast<int>(lv)); }
+    void set_level(level lv) noexcept {
+        store_level_(std::to_underlying(lv));
+    }
     level get_level() const noexcept {
         return static_cast<level>(load_level_());
     }
@@ -1478,11 +1536,14 @@ public:
 
     bool should_log(level lv) const noexcept {
         auto cur = load_level_();
-        return cur != static_cast<int>(level::off) && static_cast<int>(lv) >= cur;
+        return cur != std::to_underlying(level::off) &&
+               std::to_underlying(lv) >= cur;
     }
 
     // 达到该等级即自动 flush（默认 error）
-    void set_flush_level(level lv) noexcept { store_flush_level_(static_cast<int>(lv)); }
+    void set_flush_level(level lv) noexcept {
+        store_flush_level_(std::to_underlying(lv));
+    }
     level flush_level() const noexcept {
         return static_cast<level>(load_flush_level_());
     }
@@ -1801,8 +1862,8 @@ private:
     }
 
     std::string name_;
-    std::atomic<int> level_{static_cast<int>(level::info)};
-    std::atomic<int> flush_level_{static_cast<int>(level::error)};
+    std::atomic<int> level_{std::to_underlying(level::info)};
+    std::atomic<int> flush_level_{std::to_underlying(level::error)};
     // "缴械"标志：~logger() 置位，后台线程看到就跳过剩余消息。
     //
     // 场景：sink 在 log() 回调里释放了最后一个 logger 引用，

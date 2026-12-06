@@ -334,6 +334,33 @@ target_include_directories(mws INTERFACE
 target_link_libraries(mws INTERFACE uSockets uWebSockets zlibstatic)
 target_compile_features(mws INTERFACE cxx_std_26)
 
+# ---------------------------------------------------------------------------
+# std::println / std::print 需要 libstdc++exp（C++23/26 实验库）
+#
+# ⚠️ 为什么需要：
+#    std::println 走 std::vprint_unicode -> std::__open_terminal /
+#    std::__write_to_terminal，这两个符号在 libstdc++exp.a 里
+#    （普通 libstdc++.a 只有 ASCII 版的 vprint）。
+#    不链接它的话，链接期报：
+#        undefined reference to `std::__open_terminal(_iobuf*)'
+#        undefined reference to `std::__write_to_terminal(void*, std::span<char, ...>)'
+#
+#    这是 **MinGW 特有**的问题 —— libstdc++ 把 C++23/26 的实验性部分
+#    拆到了独立的静态库里。GCC/Linux 上这些符号在 libstdc++.a 里，
+#    不需要额外链接。
+#
+# 检测方式：直接找库文件（find_library）。
+#   找到 -> 链接；找不到 -> 不链接（保持对旧工具链的兼容），
+#            这时用户只能用 printf / std::format。
+# ---------------------------------------------------------------------------
+find_library(MWS_STDCXXEXP_LIBRARY NAMES stdc++exp stdcpp-exp)
+if(MWS_STDCXXEXP_LIBRARY)
+  message(STATUS "std::println support: ENABLED (${MWS_STDCXXEXP_LIBRARY})")
+  target_link_libraries(mws INTERFACE "${MWS_STDCXXEXP_LIBRARY}")
+else()
+  message(STATUS "std::println support: DISABLED (libstdc++exp not found)")
+endif()
+
 # 压缩库（可选）：brotli / zstd
 if(MWS_HAS_BROTLI)
   target_link_libraries(mws INTERFACE brotlienc brotlidec brotlicommon)
@@ -588,6 +615,14 @@ mws_add_bench(sse_load_test tests/sse_load_test.cpp)
 mws_add_test(time_test tests/time_test.cpp)
 # 配置文件 / 环境变量解析测试（类型安全 / 错误收集 / .env / INI）
 mws_add_test(config_test tests/config_test.cpp)
+# ThreadPool 的 C++20 jthread / stop_token 改造测试
+#   （析构自动 join + 协作式取消）
+mws_add_test(threadpool_cancel_test tests/threadpool_cancel_test.cpp)
+# logger.hpp 异步写入器（async_writer）测试
+#   （jthread 析构自动 join + stop_token 协作式取消 + 三种 overflow_policy）
+mws_add_test(logger_async_test tests/logger_async_test.cpp)
+# logger 的 level 枚举 <-> 整数转换测试（std::to_underlying 改造）
+mws_add_test(logger_level_test tests/logger_level_test.cpp)
 
 
 # 调试构建（-O0 + 符号，用于 gdb）

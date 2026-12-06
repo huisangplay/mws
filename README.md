@@ -2986,6 +2986,165 @@ cli.trace("/x");            // TRACE —— 诊断用
 
 ---
 
+## 十·六、C++26 现代化改造
+
+这一轮把框架里能用标准库的地方都换成了标准设施。
+**没有换的**（`Result<T>` 换成 `std::expected`）也有明确理由，
+见 [十·六·四](#十六四为什么不用-stdexpected)。
+
+### 十·六·一、`std::jthread` + `std::stop_token`（C++20）
+
+**线程池**（`mws::ThreadPool`）和 **日志异步写入器**（`lg::detail::async_writer`）
+都从 `std::thread` + 手工 `bool stopping` 换成了 `std::jthread` + `std::stop_source`。
+
+#### 解决了什么问题
+
+| 问题 | 改造前 | 改造后 |
+|---|---|---|
+| 忘记 `join()` | `std::thread` 析构时若 `joinable()` → **`std::terminate()`**，整个进程挂 | `std::jthread` 析构**自动 join**，不可能漏 |
+| 正在跑的任务无法中止 | `shutdown()` 之后，长任务只能跑完 | 任务可以拿 `stop_token()` **协作式取消** |
+| 取消有延迟 | 靠 `notify_all()` 调度延迟 | `request_stop()` 直接**打断**等待，零延迟 |
+
+#### 协作式取消怎么用
+
+```cpp
+mws::ThreadPool pool(4);
+
+// 长任务：自己检查取消信号，随时收尾
+pool.submit([tok = pool.stop_token()] {
+    while (!tok.stop_requested()) {
+        do_some_work();
+    }
+    cleanup();          // 收尾逻辑
+});
+
+// 关闭：正在跑的任务会看到 stop_requested() == true
+pool.shutdown();
+```
+
+`pool.stop_requested()` 也能单独查询。
+
+#### 实现要点
+
+等待用的是 `std::condition_variable_any::wait(lock, token, pred)`
+（只有 `condition_variable_any` 有这个重载）：
+
+```cpp
+st->cv.wait(lk, tok, [&st] { return st->stopping || !st->tasks.empty(); });
+//                                        ↑ 被 request_stop() 打断时立刻返回 false
+```
+
+⚠️ **一个必须注意的坑**：`wait` 返回 `false` 可能是因为「谓词为假」，
+也可能是「被 token 打断」。**必须同时检查 `tok.stop_requested()`**，
+否则会变成忙等死循环：
+
+```cpp
+// ❌ 错误：token 停了之后 wait 立刻返回 -> continue -> 再 wait -> 死循环
+if (q_.empty()) {
+    if (stopping_) break;
+    continue;
+}
+
+// ✅ 正确
+if (q_.empty()) {
+    if (stopping_ || tok.stop_requested()) break;
+    continue;
+}
+```
+
+### 十·六·二、`std::to_underlying`（C++23）
+
+`logger.hpp` 里 `level` 枚举和整数的互转，从 `static_cast<int>(lv)`
+换成了 `std::to_underlying(lv)`。
+
+**收益不只是「现代」**：`static_cast<int>` 把目标类型**硬编码**成 `int`。
+如果以后 `level` 的底层类型变了（比如改成 `enum class level : uint8_t` 省内存），
+`static_cast<int>` 会**静默扩宽**；而 `to_underlying` 返回**精确的**底层类型。
+
+```cpp
+// 改造前
+void set_level(level lv) noexcept { store_level_(static_cast<int>(lv)); }
+
+// 改造后
+void set_level(level lv) noexcept { store_level_(std::to_underlying(lv)); }
+```
+
+⚠️ **不是所有地方都该换**：需要拿枚举当**数组下标**时，
+必须显式转成 `size_t`：
+
+```cpp
+auto i = static_cast<std::size_t>(std::to_underlying(lv));
+return i < 7 ? level_names[i] : "?";      // 下标类型明确
+```
+
+### 十·六·三、`std::println` / `std::print`（C++23）
+
+示例程序里的 `printf` 换成了 `std::println`。
+
+**收益**：
+
+```cpp
+// 改造前：格式串和参数必须一一对应，错一个就是 UB
+std::printf("[after] %.*s %.*s -> %d\n",
+            (int)req.method().size(), req.method().data(),
+            (int)req.path().size(), req.path().data(),
+            res.status_code());
+
+// 改造后：类型自己决定格式，不可能错
+std::println("[after] {} {} -> {}", req.method(), req.path(), res.status_code());
+```
+
+实际修掉了一个**潜在的变参类型不匹配** bug：
+`pool.stats()` 返回的 `created`/`reused` 是 `int`，但原代码写的是 `%lld`。
+
+⚠️ **MinGW 需要额外链接 `libstdc++exp`**：
+`std::println` 走 `std::vprint_unicode` → `std::__open_terminal`，
+这个符号在 `libstdc++exp.a` 里（普通 `libstdc++.a` 只有 ASCII 版）。
+CMake 已经自动检测并链接：
+
+```
+-- std::println support: ENABLED (C:/Tool/CPP/mingw64/lib/libstdc++exp.a)
+```
+
+GCC/Linux 上不需要额外处理。
+
+### 十·六·四、为什么不用 `std::expected`
+
+`Result<T>` **没有**换成 `std::expected<T, ApiError>`。这是刻意的选择。
+
+**先纠正一个常见误解**：`std::expected` 并不比 `Result` 更省内存，
+错误路径也**不是拷贝** `ApiError`（是移动）：
+
+```
+sizeof(Result<int>)              = 256
+sizeof(expected<int, ApiError>)  = 248     ← expected 反而更小
+```
+
+真正的理由是**语义**：
+
+| 判据 | `std::expected` | `mws::Result<T>` | 谁赢 |
+|---|---|---|---|
+| 错误类型 | 固定在类型里 | `Err::` 工厂本来就统一返回 `ApiError` | 平手（换过去零收益） |
+| `status()` / `code()` / `message()` | **一个都没有** | 有，68 处在用 | **Result** |
+| 失败时取值 | **UB**（release 下静默返回垃圾值） | `assert` 保护，开发期能抓 bug | **Result** |
+| `and_then` / `transform` | 标准库有 | 自己实现了（语义更贴合） | 平手 |
+| 内存占用 | 248 字节 | 256 字节 | 平手 |
+
+**核心原则：领域类型不该被通用类型替换。**
+
+`std::expected<T, E>` 是「T 或 E」的通用词汇；
+`Result<T>` 是「成功值或 **HTTP 错误**」的领域类型
+（HTTP 状态码 + 业务错误码 + 可读消息 + 字段级明细）。
+用 `expected` 换 `Result`，等于用「int」换「HTTP 状态码」——
+表面更标准，实际丢失领域语义。
+
+而且 Web 框架里 handler 误读 `value()` 是**类型混淆漏洞**（CWE-843），
+`assert` 至少在 debug 构建里能挡住，`expected` 只能 UB。
+
+完整分析见 [docs/cpp26_modernization_analysis.md](docs/cpp26_modernization_analysis.md)。
+
+---
+
 ## 十一、已知限制
 
 | 限制 | 说明 |
@@ -2997,6 +3156,7 @@ cli.trace("/x");            // TRACE —— 诊断用
 | 无内建 Prometheus 指标 | 需要的话可以自己在 `srv.after` 里埋点 |
 | `Res::sse()` 的 session 不能活得比 socket 久 | 客户端断开后会自动置位，务必检查 `closed()` |
 | C++26 反射**不是必需的** | 编译器不支持反射（或没加 `-freflection`）时，用 ADL 自由函数 `serialize()` / `from_json()` 即可 —— 功能完全等价，见 [八、](#八c26-反射-json)。JSON 的其他能力（DOM、解析、压缩）**不受影响** |
+| `std::println` 在 MinGW 上要额外链接 `libstdc++exp` | CMake 已自动检测并链接（见 [十·六·三](#十六三-stdprintln--stdprintc23)）。但如果你的项目**不用** CMake，需要手动加 `-lstdc++exp`。GCC/Linux 不需要。框架**内部**不使用 `std::println`（logger 用零分配的 `std::format` / 手写实现），只有示例程序用 |
 
 ---
 

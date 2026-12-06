@@ -198,7 +198,8 @@ $knownNames = New-Object 'System.Collections.Generic.HashSet[string]'
 
 # ---- 框架各类的公开方法 ----
 $classMap = @{
-    'mws.hpp'            = @('Server', 'Req', 'Res', 'RouteGroup', 'RouteBuilder', 'Ctx')
+    'mws.hpp'            = @('Server', 'Req', 'Res', 'RouteGroup', 'RouteBuilder', 'Ctx',
+                             'ThreadPool')
     'mws_result.hpp'     = @('ApiError', 'Result')
     'mws_router.hpp'     = @('RouteSupport', 'RouteMeta', 'ParamConstraint')
     'mws_client.hpp'     = @('Client', 'ClientResponse', 'ConnectionPool')
@@ -377,7 +378,9 @@ foreach ($m in $blocks) {
                       'exception', 'runtime_error', 'logic_error', 'invalid_argument',
                       'out_of_range', 'overflow_error', 'system_error',
                       # 智能指针 / 可选值
-                      'weak_ptr', 'variant', 'any', 'reference_wrapper')) {
+                      'weak_ptr', 'variant', 'any', 'reference_wrapper',
+                      # C++20 std::stop_token（协作式取消）
+                      'tok', 'stop_token', 'stop_source')) {
             continue
         }
         if (-not $knownNames.Contains($name)) {

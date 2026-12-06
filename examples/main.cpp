@@ -50,6 +50,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <map>
+#include <print>
 #include <string>
 #include <thread>
 #include <vector>
@@ -608,8 +609,7 @@ int main() {
             }
         },
         .on_close = [](mws::ws::WsServer<WsState>::Conn& c, const mws::ws::CloseInfo& info) {
-            std::printf("[ws] closed code=%d reason=%s\n", info.code,
-                        info.reason.c_str());
+            std::println("[ws] closed code={} reason={}", info.code, info.reason);
             std::fflush(stdout);
         },
     });

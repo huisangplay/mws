@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <print>
 #include <string>
 #include <thread>
 #include <vector>
@@ -125,10 +126,11 @@ static void setup_server(Server& srv) {
 
     // After：访问日志 + 响应头
     srv.after([](const Req& req, Res& res) {
-        std::printf("[after] %.*s %.*s -> %d\n",
-                    (int)req.method().size(), req.method().data(),
-                    (int)req.path().size(), req.path().data(),
-                    res.status_code());
+        // ⭐ std::println 直接吃 string_view ——
+        //    原来的 printf("%.*s") 需要手工传 (int)size + .data()，
+        //    格式串和数据两处必须同步，错一个就是越界读。
+        std::println("[after] {} {} -> {}", req.method(), req.path(),
+                     res.status_code());
     }, order::LOW);
 
     // -----------------------------------------------------------------------
@@ -204,10 +206,10 @@ static int g_pass = 0, g_fail = 0;
 static void check(bool cond, const std::string& name) {
     if (cond) {
         ++g_pass;
-        std::printf("  [PASS] %s\n", name.c_str());
+        std::println("  [PASS] {}", name);
     } else {
         ++g_fail;
-        std::printf("  [FAIL] %s\n", name.c_str());
+        std::println("  [FAIL] {}", name);
     }
     std::fflush(stdout);
 }
@@ -216,7 +218,7 @@ static int run_selftest() {
     Client cli(kBase);
     cli.timeout(std::chrono::milliseconds(5000));
 
-    std::printf("\n=== 1. 基础路由 ===\n");
+    std::println("\n=== 1. 基础路由 ===");
     {
         auto r = cli.get("/");
         check(r.has_value(), "GET / 成功");
@@ -228,7 +230,7 @@ static int run_selftest() {
         }
     }
 
-    std::printf("\n=== 2. 路由约束 ===\n");
+    std::println("\n=== 2. 路由约束 ===");
     {
         auto r = cli.get("/users/42");
         check(r.has_value() && r->status == 200, "合法 int 参数通过");
@@ -241,7 +243,7 @@ static int run_selftest() {
         check(r3.has_value() && r3->status == 200, "slug 通过");
     }
 
-    std::printf("\n=== 3. 校验 DSL ===\n");
+    std::println("\n=== 3. 校验 DSL ===");
     {
         auto r = cli.get("/search?q=test");
         check(r.has_value() && r->status == 200, "合法 query 通过");
@@ -262,7 +264,7 @@ static int run_selftest() {
         check(r5.has_value() && r5->status == 400, "缺 email -> 400");
     }
 
-    std::printf("\n=== 4. 流式响应（客户端） ===\n");
+    std::println("\n=== 4. 流式响应（客户端） ===");
     {
         std::string acc;
         int chunks = 0;
@@ -277,7 +279,7 @@ static int run_selftest() {
         check(chunks >= 1, "至少一块");
     }
 
-    std::printf("\n=== 5. SSE Hub ===\n");
+    std::println("\n=== 5. SSE Hub ===");
     {
         // 注意：got 被**两个线程**访问 ——
         //   客户端线程 push_back，主线程读。
@@ -338,19 +340,22 @@ static int run_selftest() {
         if (th.joinable()) th.join();
     }
 
-    std::printf("\n=== 6. 连接池 ===\n");
+    std::println("\n=== 6. 连接池 ===");
     {
         ConnectionPool pool(kBase, 4);
         auto r1 = pool.get("/");
         check(r1.has_value(), "池请求 1 成功");
         auto r2 = pool.get("/");
         check(r2.has_value(), "池请求 2 成功");
-        auto st = pool.stats();
-        check(st.reused >= 1, "连接被复用");
-        std::printf("     created=%lld reused=%lld\n", st.created, st.reused);
+            auto st = pool.stats();
+            check(st.reused >= 1, "连接被复用");
+            // ⭐ 原来写的是 %lld，但 st.created/reused 是 int ——
+            //    变参类型和格式串不匹配（UB，某些 ABI 上会读错寄存器）。
+            //    std::println 按实际类型格式化，不可能再错。
+            std::println("     created={} reused={}", st.created, st.reused);
     }
 
-    std::printf("\n=== 7. WebSocket 客户端 ===\n");
+    std::println("\n=== 7. WebSocket 客户端 ===");
     {
         ws::WsClient wsc("ws://127.0.0.1:18099/ws");
         std::vector<std::string> msgs;
@@ -367,21 +372,21 @@ static int run_selftest() {
             }
             check(!msgs.empty(), "收到 WS 消息");
             if (!msgs.empty()) {
-                std::printf("     首条: %s\n", msgs[0].c_str());
+                    std::println("     首条: {}", msgs[0]);
                 check(msgs[0].find("welcome") != std::string::npos, "收到欢迎消息");
             }
             wsc.close();
         }
     }
 
-    std::printf("\n=== 8. 404 走 fallback + after ===\n");
+    std::println("\n=== 8. 404 走 fallback + after ===");
     {
         auto r = cli.get("/__not_exist__");
         check(r.has_value() && r->status == 404, "404 状态码");
         if (r) check(r->body.find("not found") != std::string::npos, "fallback body");
     }
 
-    std::printf("\n===== 自检: %d 通过, %d 失败 =====\n", g_pass, g_fail);
+        std::println("\n===== 自检: {} 通过, {} 失败 =====", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
 
@@ -406,8 +411,8 @@ int main(int argc, char** argv) {
     if (selftest) {
         rc = run_selftest();
     } else {
-        std::printf("\nmws demo server 正在运行: http://127.0.0.1:%d\n", port);
-        std::printf("按 Ctrl+C 退出\n\n");
+            std::println("\nmws demo server 正在运行: http://127.0.0.1:{}", port);
+        std::println("按 Ctrl+C 退出\n");
         server.join();
     }
 

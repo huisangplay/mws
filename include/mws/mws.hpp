@@ -29,6 +29,7 @@
 #include <charconv>
 #include <concepts>
 #include <condition_variable>
+#include <stop_token>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -4885,6 +4886,23 @@ struct AfterEntry {
 //   队列 / 互斥量放在 **shared_ptr<State>** 里，工作线程捕获 State 而不是 this。
 //   这样 ThreadPool 被移动后，worker 依然指向正确的共享状态。
 //   （早期版本 worker 捕获 this，移动池之后 worker 还在看被销毁的旧对象，导致死锁。）
+//
+// C++20 现代写法（jthread + stop_token）：
+//   * workers_ 用 std::jthread 而不是 std::thread
+//     —— jthread 析构时**自动 join**，消除「忘记 join ->
+//        std::terminate() 直接干掉整个进程」这个雷。
+//        （std::thread 析构时如果还 joinable()，行为是 std::terminate。）
+//   * stop_source_ 提供协作式取消
+//     —— shutdown() 之后，**正在执行**的任务可以通过
+//        stop_token() 感知到「该收尾了」，提前退出。
+//        这是 std::thread 方案做不到的。
+//   * 等待用 condition_variable_any::wait(lock, token, pred)
+//     —— 被 request_stop() 打断时**立刻醒**，不用轮询、无延迟。
+//
+// ⚠️ 关于 condition_variable_any：
+//   它比 condition_variable 慢一点（每次唤醒要查一次 stop_token），
+//   但线程池的等待是「任务来了才醒」，不是每请求一次，
+//   这个开销可以忽略。换来的是「取消零延迟」。
 // ===========================================================================
 class ThreadPool {
 public:
@@ -4894,7 +4912,10 @@ public:
         workers_.reserve(threads);
         for (size_t i = 0; i < threads; ++i) {
             auto st = state_;
-            workers_.emplace_back([st] { worker_loop(st); });
+            // 捕获 stop_token（而不是 stop_source）——
+            // worker 只能「感知取消」，不能「发起取消」。
+            auto tok = stop_source_.get_token();
+            workers_.emplace_back([st, tok] { worker_loop(st, tok); });
         }
     }
 
@@ -4911,6 +4932,8 @@ public:
             shutdown();
             state_ = std::move(other.state_);
             workers_ = std::move(other.workers_);
+            // stop_source 也一起接管
+            stop_source_ = std::move(other.stop_source_);
         }
         return *this;
     }
@@ -4930,7 +4953,7 @@ public:
         auto st = state_;
         {
             std::lock_guard<std::mutex> lk(st->mtx);
-            if (st->stopping) {
+            if (st->stopping || stop_source_.stop_requested()) {
                 throw std::runtime_error("ThreadPool: 已关闭，无法提交任务");
             }
             st->tasks.emplace([task] { (*task)(); });
@@ -4939,6 +4962,14 @@ public:
         return fut;
     }
 
+    // 关闭线程池：请求取消 -> 唤醒所有 worker -> join
+    //
+    // C++20 jthread 版：
+    //   * request_stop() 让所有 worker 的 stop_token 变成「已请求停止」
+    //   * condition_variable_any::wait(lock, token, pred) 会被立刻唤醒
+    //     （不用等轮询，也不用等新任务到来）
+    //   * workers_.clear() 触发 jthread 析构 -> 自动 join
+    //     （就算这里抛异常，jthread 也不会 std::terminate）
     void shutdown() {
         if (!state_) return;
         auto st = state_;
@@ -4946,11 +4977,30 @@ public:
             std::lock_guard<std::mutex> lk(st->mtx);
             st->stopping = true;
         }
+        // ⭐ 协作式取消：正在跑的任务可以感知到「该收尾了」
+        stop_source_.request_stop();
         st->cv.notify_all();
-        for (auto& t : workers_) {
-            if (t.joinable()) t.join();
-        }
+        // 清空 vector -> jthread 析构自动 join
         workers_.clear();
+    }
+
+    // 取消令牌 —— 提交的任务可以拿它做协作式取消：
+    //
+    //   pool.submit([tok = pool.stop_token()]{
+    //       while (!tok.stop_requested()) {
+    //           do_something();
+    //       }
+    //   });
+    //
+    // shutdown() 之后 token 变成「已请求停止」，
+    // 正在跑的任务就能提前收尾，不用等整个 shutdown 完成。
+    [[nodiscard]] std::stop_token stop_token() const noexcept {
+        return stop_source_.get_token();
+    }
+
+    // 是否已请求停止
+    [[nodiscard]] bool stop_requested() const noexcept {
+        return stop_source_.stop_requested();
     }
 
     // 只执行、不要返回值的任务（fire-and-forget）
@@ -4961,7 +5011,7 @@ public:
         auto st = state_;
         {
             std::lock_guard<std::mutex> lk(st->mtx);
-            if (st->stopping) {
+            if (st->stopping || stop_source_.stop_requested()) {
                 std::fprintf(stderr, "[mws] ThreadPool 已关闭，任务被丢弃\n");
                 return;
             }
@@ -4989,18 +5039,26 @@ public:
 private:
     struct State {
         mutable std::mutex mtx;
-        std::condition_variable cv;
+        // ⭐ condition_variable_any（不是 condition_variable）
+        //    —— 只有它支持 wait(lock, stop_token, pred) 重载，
+        //       被 request_stop() 打断时立刻返回 false。
+        std::condition_variable_any cv;
         // 用 MoveOnlyFn：任务可以捕获 unique_ptr（move-only）对象
         std::queue<MoveOnlyFn<void()>> tasks;
         bool stopping = false;
     };
 
-    static void worker_loop(const std::shared_ptr<State>& st) {
+    static void worker_loop(const std::shared_ptr<State>& st, std::stop_token tok) {
         while (true) {
             MoveOnlyFn<void()> task;
             {
                 std::unique_lock<std::mutex> lk(st->mtx);
-                st->cv.wait(lk, [&st] { return st->stopping || !st->tasks.empty(); });
+                // ⭐ wait(lock, stop_token, pred)：
+                //    - pred 为 true        -> 返回 true，继续干活
+                //    - 被 request_stop()   -> 返回 false，立刻醒
+                //    - 被 notify_one()     -> 重新检查 pred
+                //   三个条件任一满足就返回，不需要轮询。
+                st->cv.wait(lk, tok, [&st] { return st->stopping || !st->tasks.empty(); });
                 if (st->stopping && st->tasks.empty()) return;
                 task = std::move(st->tasks.front());
                 st->tasks.pop();
@@ -5010,7 +5068,10 @@ private:
     }
 
     std::shared_ptr<State> state_;
-    std::vector<std::thread> workers_;
+    // ⭐ std::jthread：析构自动 join（std::thread 忘记 join -> std::terminate）
+    std::vector<std::jthread> workers_;
+    // ⭐ 协作式取消源
+    std::stop_source stop_source_;
 };
 
 // ===========================================================================
