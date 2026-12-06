@@ -71,16 +71,21 @@ if (-not [System.IO.Path]::IsPathRooted($Readme)) {
 # ---------------------------------------------------------------------------
 # include 路径
 #
-# 优先用**发布版单头文件**（build/release/include/mws.hpp）——
-# 那才是用户真正拿到的东西，编译它才能反映真实体验。
-# 没有发布产物时退回源码树（include/mws/）。
+# ⚠️ 必须用**源码树**（include/mws/），不能用发布版的单头文件 ——
+#
+#    发布产物只有 build/release/include/mws.hpp 一个文件，
+#    单独的头文件（mws_signal.hpp / mws_config.hpp / mws_time.hpp ...）
+#    **不存在**于发布包里。
+#
+#    而 README 里明确教用户分开 include：
+#        #include "mws.hpp"
+#        #include "mws_signal.hpp"
+#    这是**源码树**的用法，不是发布包的用法（发布包只有一个 mws.hpp）。
+#
+#    所以这里用源码树 —— 和用户 git clone 之后的体验一致。
 # ---------------------------------------------------------------------------
 $incs = @()
-if (Test-Path 'build/release/include/mws.hpp') {
-    $incs += '-Ibuild/release/include'
-} else {
-    $incs += '-Iinclude/mws'
-}
+$incs += '-Iinclude/mws'
 $incs += '-Iinclude'
 if (Test-Path 'vendor/include') { $incs += '-Ivendor/include' }
 foreach ($sub in @('zlib', 'uWebSockets', 'uSockets', 'brotli', 'zstd')) {
@@ -124,62 +129,67 @@ function Get-PublicMethods {
     param([string]$HeaderPath, [string]$ClassName)
 
     $lines = Get-Content $HeaderPath
-    $inClass = $false
-    $depth = 0          # 类体嵌套深度（1 = 刚进类体）
-    $access = 'private'
     $methods = @()
 
-    foreach ($ln in $lines) {
-        if (-not $inClass) {
-            # ⚠️ 跳过**前置声明**（`class Res;`）
-            if ($ln -match "^\s*(class|struct)\s+$ClassName\b") {
-                if ($ln -match '\{') {
-                    $inClass = $true
-                    $depth = 0
-                    foreach ($ch in $ln.ToCharArray()) {
-                        if ($ch -eq '{') { $depth++ }
-                        elseif ($ch -eq '}') { $depth-- }
+    # ⚠️ 可能匹配到**多个**同名类 —— 比如 `detail::JsonParser`（私有成员）
+    #    和公开的别名 `json::JsonParser`。
+    #    这里扫**所有**匹配的类，把 public 方法合并起来。
+    #    （漏掉私有类没关系 —— 合并只会让名单更全，不会更严。）
+    for ($start = 0; $start -lt $lines.Count; $start++) {
+        $ln0 = $lines[$start]
+        # 跳过前置声明（`class Res;`）
+        if ($ln0 -notmatch "^\s*(class|struct)\s+$ClassName\b") { continue }
+        if ($ln0 -notmatch '\{') { continue }
+
+        $depth = 0
+        foreach ($ch in $ln0.ToCharArray()) {
+            if ($ch -eq '{') { $depth++ }
+            elseif ($ch -eq '}') { $depth-- }
+        }
+        $access = 'private'
+
+        for ($i = $start; $i -lt $lines.Count; $i++) {
+            $ln = $lines[$i]
+
+            # ---- 成员函数 ----
+            #
+            # 只在**类体顶层**取成员 —— 嵌套类/lambda 里的不算。
+            #
+            # ⚠️ 深度要用**本行处理前**的值：
+            #    `Server& max_body_size(size_t bytes) {` 这一行既声明了方法
+            #    又打开了函数体 —— 如果先更新深度，这行的深度就成了 2，
+            #    方法会被当成「嵌套在函数体里」而漏掉。
+            #
+            # ⚠️ 两种写法都要覆盖：
+            #   1. `Res& fail(...)`        —— 返回类型和名字在同一行
+            #   2. `const std::vector<X>&` 换行后 `multipart_parts() const {`
+            #      —— 返回类型在**上一行**，名字自己起头
+            if ($depth -eq 1) {
+                if ($ln -match '^\s*(public|protected|private)\s*:') {
+                    $access = $matches[1]
+                } elseif ($access -eq 'public') {
+                    if ($ln -match '^\s*(?:\[\[nodiscard\]\]\s*)?(?:static\s+|virtual\s+|inline\s+|constexpr\s+|explicit\s+|friend\s+)*[A-Za-z_][\w:<>,\s\*&]*?\s([a-z_]\w*)\s*\(') {
+                        $methods += $matches[1]
+                    }
+                    elseif ($ln -match '^\s*([a-z_]\w*)\s*\([^)]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:->[^\{]+)?\{?\s*$') {
+                        $methods += $matches[1]
                     }
                 }
             }
-            continue
-        }
 
-        # ---- 花括号深度（先算这一行结束后的深度）----
-        $lineDepth = $depth
-        foreach ($ch in $ln.ToCharArray()) {
-            if ($ch -eq '{') { $lineDepth++ }
-            elseif ($ch -eq '}') { $lineDepth-- }
-        }
-
-        # ---- 访问级别 ----
-        if ($ln -match '^\s*(public|protected|private)\s*:') {
-            $access = $matches[1]
-            $depth = $lineDepth
-            continue
-        }
-
-        # ---- 成员函数 ----
-        #
-        # 只在**类体顶层**（depth == 1）取成员 —— 嵌套类/lambda 里的不算。
-        #
-        # ⚠️ 两种写法都要覆盖：
-        #   1. `Res& fail(...)`      —— 返回类型和名字在同一行
-        #   2. `const std::vector<X>&` 换行后 `multipart_parts() const {`
-        #      —— 返回类型在**上一行**，名字自己起头（这在 uWS 风格代码里很常见）
-        if ($depth -eq 1 -and $access -eq 'public') {
-            if ($ln -match '^\s*(?:\[\[nodiscard\]\]\s*)?(?:static\s+|virtual\s+|inline\s+|constexpr\s+|explicit\s+|friend\s+)*[A-Za-z_][\w:<>,\s\*&]*?\s([a-z_]\w*)\s*\(') {
-                $methods += $matches[1]
+            # ---- 深度更新（放在方法检查**之后**）----
+            if ($i -gt $start) {
+                $lineDepth = $depth
+                foreach ($ch in $ln.ToCharArray()) {
+                    if ($ch -eq '{') { $lineDepth++ }
+                    elseif ($ch -eq '}') { $lineDepth-- }
+                }
+                $depth = $lineDepth
             }
-            elseif ($ln -match '^\s*([a-z_]\w*)\s*\([^)]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:->[^\{]+)?\{?\s*$') {
-                # 名字自己起头，且整行就是个函数定义的开头
-                $methods += $matches[1]
-            }
-        }
 
-        $depth = $lineDepth
-        # 类体结束（深度回到 0）
-        if ($depth -le 0) { break }
+            # 类体结束
+            if ($depth -le 0) { break }
+        }
     }
     return $methods
 }
@@ -194,10 +204,14 @@ $classMap = @{
     'mws_client.hpp'     = @('Client', 'ClientResponse', 'ConnectionPool')
     'mws_validate.hpp'   = @('Validator', 'ValidationError')
     'mws_config.hpp'     = @('Config', 'Source')
-    'mws_json.hpp'       = @('JsonValue')
-    'mws_multipart.hpp'  = @('MultipartParser')
-    'mws_ws.hpp'         = @('WsServer')
-    'mws_ws_client.hpp'  = @('WsClient')
+    'mws_json.hpp'       = @('JsonValue', 'JsonParser')
+    'mws_multipart.hpp'  = @('MultipartParser', 'MultipartPart')
+    'mws_ws.hpp'         = @('WsServer', 'SimpleWs', 'Conn', 'Behavior')
+    'mws_ws_client.hpp'  = @('WsClient', 'WsMessage')
+    'mws_signal.hpp'     = @('ShutdownGuard')
+    'mws_stream.hpp'     = @('StaticFiles')
+    'mws_http.hpp'       = @('ByteRange')
+    'mws_middleware.hpp' = @('HealthState', 'AccessLogRecord')
 }
 foreach ($file in $classMap.Keys) {
     $path = Join-Path 'include/mws' $file
@@ -213,13 +227,15 @@ foreach ($file in $classMap.Keys) {
     }
 }
 
-# ---- 命名空间里的自由函数（Err:: / mw:: / time:: ...）----
+# ---- 命名空间里的自由函数（Err:: / mw:: / time:: ... ...）----
 foreach ($h in @('include/mws/mws_result.hpp', 'include/mws/mws_middleware.hpp',
                  'include/mws/mws_time.hpp', 'include/mws/mws_http.hpp',
                  'include/mws/mws_url.hpp', 'include/mws/mws_str.hpp',
                  'include/mws/mws_compress.hpp', 'include/mws/mws_decompress.hpp',
                  'include/mws/mws_sse.hpp', 'include/mws/mws_signal.hpp',
-                 'include/mws/mws_stream.hpp', 'include/mws/mws_multipart.hpp')) {
+                 'include/mws/mws_stream.hpp', 'include/mws/mws_multipart.hpp',
+                 # logger.hpp 在 include/ 根下（和 mws/ 平级），不是 mws 的一部分
+                 'include/logger.hpp')) {
     if (-not (Test-Path $h)) { continue }
     $txt = Get-Content $h -Raw
     # namespace 作用域里的函数定义：`inline ret name(` / `ret name(`
@@ -228,9 +244,29 @@ foreach ($h in @('include/mws/mws_result.hpp', 'include/mws/mws_middleware.hpp',
     }
 }
 
+# ---- logger.hpp 的 lg:: 自由函数 + 类方法 ----
+if (Test-Path 'include/logger.hpp') {
+    $lgPath = Join-Path $RepoRoot 'include/logger.hpp'
+    foreach ($cn in @('logger', 'cfg', 'config')) {
+        foreach ($mn in (Get-PublicMethods -HeaderPath $lgPath -ClassName $cn)) {
+            [void]$knownNames.Add($mn)
+        }
+    }
+    # lg 命名空间里的自由函数（init / create / set_level / flush ...）
+    $lgTxt = Get-Content $lgPath -Raw
+    foreach ($mm in [regex]::Matches($lgTxt, '(?m)^inline\s+[A-Za-z_][\w:<>,\s\*&]*?\s([a-z_]\w*)\s*\(')) {
+        [void]$knownNames.Add($mm.Groups[1].Value)
+    }
+    # LOG_* / LOG_TO / LOG_RAW_* 宏
+    foreach ($mm in [regex]::Matches($lgTxt, '#define\s+(LOG_\w+)')) {
+        [void]$knownNames.Add($mm.Groups[1].Value)
+    }
+}
+
 # ---- 类型名 ----
 $apiSrc = ''
 Get-ChildItem 'include/mws/*.hpp' | ForEach-Object { $apiSrc += (Get-Content $_.FullName -Raw) }
+if (Test-Path 'include/logger.hpp') { $apiSrc += (Get-Content 'include/logger.hpp' -Raw) }
 foreach ($mm in [regex]::Matches($apiSrc, '(?<![\w])(class|struct|enum|namespace|using)\s+([A-Za-z_]\w+)')) {
     [void]$knownNames.Add($mm.Groups[2].Value)
 }
@@ -246,7 +282,27 @@ foreach ($n in @('main', 'printf', 'puts', 'cout', 'endl', 'cin', 'string', 'str
                  'init_list', 'tuple', 'pair', 'any', 'variant', 'optional',
                  'sort', 'find', 'begin', 'end', 'size', 'empty', 'data', 'c_str',
                  'str', 'substr', 'append', 'push_back', 'emplace', 'clear', 'count',
-                 'value', 'has_value', 'reset', 'swap', 'operator', 'at', 'front', 'back')) {
+                 'value', 'has_value', 'reset', 'swap', 'operator', 'at', 'front', 'back',
+                 # 异常对象的方法（catch (const std::exception& e) { e.what(); }）
+                 'what', 'code', 'category', 'message',
+                 # std::string_view 的方法（C++20）
+                 'starts_with', 'ends_with', 'contains', 'substr', 'find', 'rfind',
+                 'npos', 'remove_prefix', 'remove_suffix', 'subview',
+                 # 标准库容器的常用方法（对象名检查放宽后会碰到这些）
+                 'insert', 'erase', 'remove', 'contains', 'find', 'rfind', 'replace',
+                 'resize', 'reserve', 'shrink_to_fit', 'assign', 'join', 'split',
+                 'get', 'put', 'first', 'second', 'lock', 'unlock', 'wait', 'notify',
+                 'joinable', 'detach', 'sleep_for', 'sleep_until', 'now', 'count',
+                 'to_string', 'from_chars', 'stoi', 'stod', 'stol', 'stoll',
+                 'getline', 'close', 'open', 'is_open', 'read', 'write', 'seek',
+                 'tell', 'eof', 'good', 'fail', 'flush', 'put', 'rdbuf',
+                 'path', 'filename', 'extension', 'stem', 'parent_path',
+                 'exists', 'is_directory', 'is_regular_file', 'file_size',
+                 'create_directories', 'remove_all', 'remove', 'rename', 'copy',
+                 'current_path', 'temp_directory_path', 'absolute', 'canonical',
+                 'lexically_normal', 'has_parent_path', 'replace_extension',
+                 'year', 'month', 'day', 'hour', 'minute', 'second', 'millisecond',
+                 'count', 'duration', 'time_since_epoch')) {
     [void]$knownNames.Add($n)
 }
 
@@ -287,14 +343,45 @@ foreach ($m in $blocks) {
 
     # ---- 静态 API 名字检查（对片段也有效）----
     #
-    # 找出 `对象.方法(` 形式的调用，检查方法名在框架里是否真的存在。
     # 这是片段唯一能查出「写了不存在的方法」的办法。
+    #
+    # ⚠️ 不能只查固定的几个对象名（srv/res/req/...）——
+    #    之前就漏过 `part.collect_field()`：
+    #    对象名 `part` 不在名单里，所以根本没查。
+    #
+    # 正确做法：**任何** `标识符.方法(` 都查。
+    # 误报（用户自己定义的类型的方法）由「名字在框架公开 API 里出现过」
+    # 这个条件兜住 —— 自定义方法名几乎不可能和框架重名。
+    #
+    # ⚠️ 还要**剥掉注释** —— README 里会用注释写伪代码（比如
+    #    `//   body = JSON.parse(res.body)` 这种 JS 示例），
+    #    那些不是 C++ 代码，不能拿来查 API。
+    $bNoComment = ($b -split "`n" | ForEach-Object {
+        $t = $_
+        # 去掉行尾注释（注意别碰字符串里的 //）
+        $t = [regex]::Replace($t, '(?<!:)//.*$', '')
+        # 去掉 /* ... */ 单行形式
+        $t = [regex]::Replace($t, '/\*.*?\*/', '')
+        $t
+    }) -join "`n"
+
     $unknown = @()
-    foreach ($cm in [regex]::Matches($b, '(?<![\w])(?:srv|server|res|req|client|pool|cfg|v|e|doc)\s*\.\s*([A-Za-z_]\w*)\s*\(')) {
-        $name = $cm.Groups[1].Value
+    foreach ($cm in [regex]::Matches($bNoComment, '(?<![\w])([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(')) {
+        $obj  = $cm.Groups[1].Value
+        $name = $cm.Groups[2].Value
+        # 跳过标准库 / 常见类型的方法（std::string 的 substr 等）
+        if ($obj -in @('std', 'string', 'vector', 'map', 'unordered_map', 'shared_ptr',
+                      'unique_ptr', 'optional', 'filesystem', 'chrono', 'thread', 'mutex',
+                      'cout', 'cin', 'cerr', 'endl', 'this_thread', 'filesystem_path',
+                      # 异常对象：catch (const std::exception& e) { e.what(); }
+                      'exception', 'runtime_error', 'logic_error', 'invalid_argument',
+                      'out_of_range', 'overflow_error', 'system_error',
+                      # 智能指针 / 可选值
+                      'weak_ptr', 'variant', 'any', 'reference_wrapper')) {
+            continue
+        }
         if (-not $knownNames.Contains($name)) {
-            # 排除明显是自定义变量/字段的（不在任何头文件里出现）
-            $unknown += $name
+            $unknown += "$obj.$name"
         }
     }
     if ($unknown.Count -gt 0) {

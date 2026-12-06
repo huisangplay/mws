@@ -164,6 +164,86 @@ auto admin = api.group("/admin");
 admin.get("/stats", ...);
 ```
 
+### 3.1·一、Expect: 100-continue
+
+大文件上传时，客户端可以先问「我要发 1GB 了，你收得下吗」，
+服务端回 `100 Continue` 才开始传 —— 避免白传 1GB 才发现 413。
+
+```cpp
+// 收到 Expect: 100-continue 时的决策
+// 返回 true = 继续（回 100 Continue），false = 拒绝（响应已由你发出）
+srv.expect_handler([](const mws::Req& req, mws::Res& res) {
+    if (req.header_int("content-length", 0) > 100'000'000) {
+        res.fail(413, "TOO_LARGE", "body exceeds limit");
+        return false;      // 拒绝，不收 body
+    }
+    return true;           // 继续
+});
+
+// 自动处理（默认行为）：小请求直接 100，大请求先查上限
+srv.auto_expect_continue(true);
+```
+
+### 3.1·二、连接准入控制
+
+```cpp
+// 按 IP 限流 / 黑白名单 —— 在**建连阶段**就拒绝，连 HTTP 都不用回
+srv.accept_filter([](std::string_view ip) {
+    return ip != "192.168.1.100";    // 返回 false = 拒绝
+});
+
+// 用 X-Forwarded-For 里的真实 IP（反代后面要用）
+srv.accept_filter([](std::string_view ip, std::string_view xff) {
+    std::string_view real = xff.empty() ? ip : xff;
+    return real.starts_with("10.");   // 只放行内网
+}, /*use_xff=*/true);
+
+// 拒绝时返回的状态码（默认 403）
+srv.reject_status(429);
+```
+
+> ⚠️ 拦截器在**每个请求**上都会跑，是热路径上的代码 ——
+> 别在里面做慢操作（比如查数据库）。
+
+### 3.1·三、延迟执行（defer）
+
+有些清理工作必须**等响应发完之后**才能做（比如关闭文件句柄、
+归还连接池资源）。`defer` 就是干这个的：
+
+```cpp
+srv.get("/x", [](const Req& req, Res& res) {
+    srv.defer([&]{
+        // 响应发送完成后才跑
+    });
+    res.text("ok");
+});
+```
+
+队列**有上限** —— 生产者比消费者快时（死循环广播、事件循环卡住），
+会丢**最旧的、可丢弃的**任务，防止内存被撑爆。
+
+关键任务（不能丢）走单独的队列，永远优先执行：
+
+```cpp
+srv.defer_critical([&]{
+    // 一定不会被丢掉
+});
+```
+
+### 3.1·四、路由元数据批量应用
+
+```cpp
+// 给一批路由打上同样的 tag / summary
+srv.apply_meta(mws::RouteBuilder("GET", "/api/*").tag("api"));
+```
+
+### 3.1·五、路由分组后统一加元数据
+
+```cpp
+auto api = srv.group("/api/v1");
+api.get("/ping", handler, mws::RouteBuilder("GET", "/api/v1/ping").tag("api"));
+```
+
 ### 3.2 路由约束
 
 ```cpp
@@ -566,7 +646,8 @@ srv.stream_post("/upload", [](const Req& req, Res& res) {
             //（"../../etc/passwd" 那种）。
             part.stream_to_file("uploads/" + part.safe_filename());
         } else {
-            std::string value = part.collect_field();
+            // 普通字段：内容在 content() 里
+            std::string value = part.content();
         }
         return true;   // 返回 false 中止上传
     });
@@ -630,6 +711,94 @@ srv.post("/upload", [](const Req& req, Res& res) {
 `content()` / `is_file()` / `spilled()` / `temp_path()` /
 `bytes_received()` / `safe_filename()` /
 `write_to(os)` / `stream_to_file(path)`
+
+### 直接驱动 `MultipartParser`（底层 API）
+
+上面 `req.multipart()` 是框架的封装。如果你要自己控制解析流程
+（比如从别的地方拿到的字节流、或者要边解析边做别的校验），
+直接用 `mws::multipart::MultipartParser`：
+
+```cpp
+#include "mws_multipart.hpp"
+
+mws::multipart::MultipartParser parser(boundary);   // boundary 从 Content-Type 里取
+
+// 普通字段
+parser.on_field([](mws::multipart::MultipartPart& part) {
+    std::cout << part.name() << " = " << part.content() << "\n";
+});
+
+// 文件 part
+parser.on_part([](mws::multipart::MultipartPart& part) {
+    if (part.is_file()) {
+        part.stream_to_file("uploads/" + part.safe_filename());
+    }
+});
+
+// 逐块喂进去 —— 这是「流式」的核心
+parser.feed(chunk.data(), chunk.size());   // 或者 feed(std::string_view)
+...
+parser.finish();                          // 喂完了，触发收尾解析
+
+if (!parser.ok()) {
+    std::cerr << "parse error: " << parser.error() << "\n";
+}
+std::cout << "parts: " << parser.part_count()
+          << ", bytes: " << parser.bytes_received() << "\n";
+```
+
+`MultipartParser` 的接口：
+
+| 接口 | 作用 |
+|---|---|
+| `MultipartParser(boundary)` | 构造，boundary 不含 `boundary=` 前缀 |
+| `.on_part(cb)` | 注册文件/字段 part 回调 |
+| `.on_field(cb)` | 注册**普通字段**回调（比 `on_part` 更窄） |
+| `.feed(data, len)` / `.feed(sv)` | 喂一段字节，**可以喂任意次** |
+| `.finish()` | 告诉解析器「没有更多了」，触发收尾 |
+| `.ok()` | 解析是否成功 |
+| `.error()` | 失败原因 |
+| `.part_count()` | 解析出多少个 part |
+| `.bytes_received()` | 总共喂进去多少字节 |
+
+> **`feed()` 可以喂任意多次** —— 这正是它能流式的原因。
+> 一个 HTTP 请求体可能被 TCP 切成任意多块，解析器内部有状态机，
+> 跨块边界的内容（比如 boundary 正好被切开）不会丢。
+
+### 拿 boundary
+
+`boundary` 在 `Content-Type` 头里，格式是 `multipart/form-data; boundary=XYZ`：
+
+```cpp
+#include "mws_http.hpp"    // mws::detail::content_type_boundary
+
+auto boundary = mws::detail::content_type_boundary(req.content_type());
+if (!boundary.empty()) {
+    mws::multipart::MultipartParser parser(boundary);
+    // ...
+}
+```
+
+> 用 `req.multipart()` 时框架已经自动处理了 boundary，不用手动取。
+> 只有自己驱动 `MultipartParser` 时才需要这一步。
+
+> ⚠️ `MultipartParser` 收到**没有 boundary** 的 body 会报错。
+> `multipart/form-data` 必须带 `boundary=` 参数 —— 这是规范要求，不是可选的。
+
+### 安全：`safe_filename()`
+
+客户端给的 `filename` 是**不可信输入**。直接拼进路径就是路径穿越漏洞：
+
+```cpp
+// ❌ 客户端传 filename="../../etc/passwd" 就能写到任意地方
+part.stream_to_file("uploads/" + part.filename());
+
+// ✅ safe_filename() 剥掉路径成分，只留文件名
+part.stream_to_file("uploads/" + part.safe_filename());
+```
+
+`safe_filename()` 还处理了 Windows 的保留名（`CON` / `PRN` / `NUL` / `COM1`…）
+和尾部的点 / 空格。
 
 ---
 
@@ -714,6 +883,38 @@ v.error_json();     // [{"field":"query.page","message":"不能小于 1"}]（裸
 v.error_text();     // query.page: 不能小于 1
 v.errors();         // std::vector<ValidationError>
 ```
+
+**定位第一个错**（做「只报一条」的用户提示时很方便）：
+
+```cpp
+v.first_field();    // "query.page"  —— 出错的那个字段名
+v.first_error();    // "不能小于 1"   —— 对应的错误信息
+```
+
+**其它**：
+
+```cpp
+v.ran();            // 有没有真的跑过校验
+v.error_count();    // 错了几个字段
+v.get_ll("body.age");      // std::optional<long long>（64 位整数）
+```
+
+**直接用 `Validator`（不走 `validate()` 链式）**：
+
+```cpp
+// for_request 会从 req 里自动取 param / query / header / body
+auto v = mws::valid::Validator::for_request(req, body);
+v.param("id", req_i().min(1));
+v.query("page", req_i().min(1).max(100));
+v.body("name", req_s().required().len(1, 32));
+v.run();
+
+if (!v.ok()) { /* ... */ }
+```
+
+> `validate(req, body)` 就是 `Validator::for_request(req, body)` 的语法糖
+> （`validate()` 在 `mws::valid` 命名空间里）。
+> 两种写法完全等价。
 
 > ⚠️ **别再把 `error_json()` 塞进 `res.fail()`** ——
 > 那会把 JSON 数组**转义成字符串**（双重编码），客户端拿到的是
@@ -843,6 +1044,312 @@ srv.use(files);                   // 挂到服务器上
 
 ---
 
+## 六·八、优雅退出（`mws_signal.hpp`）
+
+Ctrl+C / `kill` 之后要能**干净地**停下来 —— 关闭监听、停线程池、
+把在途请求处理完。直接靠默认信号处理会被打死，连接和线程留在半截状态。
+
+```cpp
+#include "mws.hpp"
+#include "mws_signal.hpp"
+
+int main() {
+    mws::Server srv;
+    srv.get("/", [](const mws::Req&, mws::Res& res) { res.text("hi"); });
+
+    // Ctrl+C / SIGTERM 时跑这个
+    mws::signal::on_shutdown([&]{
+        srv.stop();          // 关监听 + 停线程池
+        std::puts("bye");
+    });
+
+    srv.run("0.0.0.0", 8080);   // 阻塞直到 stop()
+}
+```
+
+支持：
+
+| 平台 | 信号 |
+|---|---|
+| Windows | Ctrl+C（SIGINT）/ Ctrl+Break（SIGTERM）/ 关闭窗口 |
+| Linux / macOS | SIGINT / SIGTERM / SIGHUP |
+
+### 回调在哪个线程跑
+
+**主线程**，不在信号处理函数里。
+
+信号处理函数只能调**异步信号安全**的操作（`write` / `malloc` 之类），
+在里面调 `srv.stop()` 是不行的 —— `stop()` 要加锁、要 `join` 线程，
+死锁或崩溃的概率很高。
+
+所以这里的做法是：信号处理函数只往自管道 / 自唤醒 socket 写一个字节，
+让事件循环醒过来，真正的清理逻辑在主线程里跑。**这是唯一安全的做法。**
+
+### 返回值的坑（重要）
+
+`on_shutdown()` 返回一个 `ShutdownGuard`，**丢弃返回值和保存返回值行为不同**：
+
+```cpp
+// ✅ 丢弃返回值 —— 回调依然有效，Ctrl+C 时会跑
+mws::signal::on_shutdown([]{ /* ... */ });
+
+// ✅ 保存返回值 —— 需要显式 guard.reset() 才注销
+auto guard = mws::signal::on_shutdown([]{ /* ... */ });
+// ...
+guard.reset();     // 主动注销（比如只想在某个作用域内有效）
+```
+
+> **曾经有个 bug**：丢弃返回值时临时 guard 立刻析构 → 析构里注销了回调
+> → **Ctrl+C 时回调根本不跑**，而且没有任何编译错误。
+> 现在这个坑已经堵上了（`on_shutdown()` 走的是独立注册路径，
+> 返回的 guard 不持有所有权，析构时不会误注销）。
+> 有回归用例守着（`signal_test.cpp`）。
+
+> **注意**：返回值标了 `[[nodiscard]]` —— 如果你既不想保存 guard、
+> 又不想看到编译警告，写 `mws::signal::on_shutdown(fn);` 即可
+> （`[[nodiscard]]` 只在完全丢弃表达式结果时报错，函数调用作为语句是允许的）。
+
+---
+
+## 六·九、日志库（`logger.hpp`）
+
+自研的日志库（spdlog 风格），**框架不依赖它** —— 属于可选胶水。
+99 KB / 2300 行，功能完整：多等级、滚动日志、异步写入、多 logger、自定义格式。
+
+> `mws_middleware.hpp` **不 include** 任何日志库 —— 接 spdlog / zlog /
+> 自己写的都行，只要给一个回调。`mws_logging.hpp` 是「mws + logger.hpp」
+> 这一组合的现成适配器。
+
+### 快速开始
+
+```cpp
+#include "logger.hpp"
+
+lg::init("app.log");             // 建 logger，写文件 + 控制台
+LOG_INFO("server started on {}", 8080);
+LOG_WARN("disk usage {:.1f}%", 87.5);
+```
+
+输出格式（默认）：
+
+```
+[2026-12-06 13:41:22.123] [I    ] [default] server started on 8080
+```
+
+### 6 个等级 + 宏
+
+| 宏 | 等级 | 什么时候用 |
+|---|---|---|
+| `LOG_TRACE(...)` | trace | 极细粒度追踪（默认关） |
+| `LOG_DEBUG(...)` | debug | 调试细节 |
+| `LOG_INFO(...)` | info | 正常业务事件（默认门槛） |
+| `LOG_WARN(...)` | warn | 异常但能继续 |
+| `LOG_ERROR(...)` | error | 出错了 |
+| `LOG_CRITICAL(...)` | critical | 致命错误 |
+
+参数走 `std::format`：**`{}` 占位 + 运行时类型检查**。
+
+```cpp
+LOG_INFO("user {} logged in from {}", user_id, ip);
+LOG_INFO("took {}ms", 12);                    // int 也行
+LOG_INFO("raw: {}", 42);                      // 自动转字符串
+```
+
+不想让格式化开销发生在业务线程上，就用 `LOG_RAW_*`（不格式化，直接拼字符串）：
+
+```cpp
+LOG_RAW_INFO("already a string");
+```
+
+### 完整配置：`lg::cfg()`
+
+`lg::init("app.log")` 是最简形式。链式配置器 `lg::cfg()` 能控制全部行为：
+
+```cpp
+lg::init(lg::cfg()
+    .file("logs/app.log")           // 日志文件；不写 = 只输出控制台
+    .level(lg::level::debug)        // 全局等级门槛
+    .console_level(lg::level::info) // 控制台单独放行（控制台安静、文件详细）
+    .file_level(lg::level::trace)   // 文件单独放行
+    .flush_level(lg::level::warn)   // 到 warn 自动 flush
+    .max_size(10ull << 20)          // 单文件上限 10 MB
+    .max_files(5)                   // 保留 5 个（含当前）
+    .policy(lg::rotate_policy::daily)  // 按天滚动
+    .async(true)                    // 后台线程写盘
+    .queue_size(4096)               // 异步队列容量
+    .color(true)                    // 控制台彩色
+    .pattern("[%T] [%^%-5l%$] %v"));
+```
+
+> `lg::cfg()` 的 setter **顺序无关**，可以随便写。
+> 用指定初始化器（`config{...}`）的话就必须按声明顺序，容易踩坑。
+
+#### 全部 setter
+
+| setter | 作用 | 默认值 |
+|---|---|---|
+| `.file(path)` | 日志文件路径 | 空（只控制台） |
+| `.pattern(p)` | 输出格式 | `[%Y-%m-%d %H:%M:%S.%e] [%^%-5l%$] [%n] %v` |
+| `.level(lv)` | 全局等级门槛 | `info` |
+| `.flush_level(lv)` | 到该等级自动 flush | `error` |
+| `.console(bool)` | 是否输出到 stdout | `true` |
+| `.use_stderr(bool)` | 是否额外输出到 stderr | `false` |
+| `.color(bool)` | 控制台彩色（非 tty 自动关） | `true` |
+| `.console_level(lv)` | 控制台等级过滤 | `trace` |
+| `.file_level(lv)` | 文件等级过滤 | `trace` |
+| `.max_size(bytes)` | 单文件上限 | 5 MB |
+| `.max_files(n)` | 保留文件数（含当前） | 3 |
+| `.policy(p)` | 轮转策略 | `size` |
+| `.async(bool)` | 异步写入（后台线程） | `false` |
+| `.queue_size(n)` | 异步队列容量 | 8192 |
+| `.overflow(p)` | 队列满时策略 | `block` |
+
+#### 轮转策略
+
+```cpp
+lg::rotate_policy::size      // 按大小：a.log / a.log.1 / a.log.2
+lg::rotate_policy::daily     // 按天：  a.log / a.log.2026-12-06
+lg::rotate_policy::hourly    // 按小时：a.log / a.log.2026-12-06.13
+```
+
+#### 异步写入
+
+`.async(true)` 之后日志走后台线程，业务线程只做入队：
+
+```cpp
+lg::init(lg::cfg().file("app.log").async(true));
+
+LOG_INFO("this returns immediately");   // 只是入队，不等磁盘
+```
+
+队列满时的策略：
+
+| 策略 | 行为 |
+|---|---|
+| `block` | 阻塞等空位（**保证不丢日志**，默认） |
+| `drop` | 丢弃新消息并计数（不阻塞业务线程，可能丢日志） |
+| `drop_oldest` | 丢最旧的，保留最新的 |
+
+想知道自己丢了多少条：
+
+```cpp
+auto lgr = lg::default_logger();
+LOG_INFO("dropped: {}", lgr->dropped_count());   // 异步模式下累计丢弃数
+LOG_INFO("pending: {}", lgr->pending_count());   // 队列里还没写的条数
+```
+
+### 自定义输出格式
+
+pattern 是一串占位符：
+
+| 占位 | 含义 | 占位 | 含义 |
+|---|---|---|---|
+| `%Y` | 年（4 位） | `%M` | 分 |
+| `%m` | 月 | `%S` | 秒 |
+| `%d` | 日 | `%e` | 毫秒 |
+| `%H` | 时 | `%T` | 完整时间 `HH:MM:SS.mmm` |
+| `%l` | 等级名（`info`） | `%L` | 等级缩写（`I`） |
+| `%n` | logger 名 | `%v` | 消息正文 |
+| `%s` | 源文件 | `%!` | 行号 |
+| `%f` | 函数名 | `%t` | 线程号 |
+| `%^` | 颜色开始 | `%$` | 颜色结束 |
+| `%%` | 字面量 `%` | | |
+
+```cpp
+lg::set_pattern("[%H:%M:%S] %v");           // 改成只显示时分秒
+lg::set_pattern("%s:%! %v");                 // 文件:行号 + 消息
+lg::set_pattern("[%^%-5l%$] %v");            // 彩色等级（%-5s = 左对齐补 5 格）
+```
+
+### 多个 logger
+
+默认 logger 是 `"default"`。业务上通常要按模块分开：
+
+```cpp
+auto db   = lg::create("db",   lg::level::debug);
+auto http = lg::create("http", lg::level::info);
+
+LOG_TO(db.get(),   lg::level::info, "query took {}ms", 12);
+LOG_TO(http.get(), lg::level::info, "GET {} -> {}", "/api/x", 200);
+
+// 按名字取回来
+auto lgr = lg::get("db");
+LOG_INFO("default logger 依然独立工作");
+```
+
+管理：
+
+```cpp
+lg::get("db");            // 取（不存在返回 nullptr）
+lg::drop("db");           // 删一个
+lg::drop_all();           // 全删
+lg::shutdown();           // 停掉所有 logger（程序退出前调）
+lg::is_shutdown();        // 查状态
+```
+
+`lg::create()` 返回 `shared_ptr` —— 拿在手里就是所有者，
+不拿的话由 logger 注册表用 `weak_ptr` 弱引用，不会延长生命周期。
+
+### 运行期改配置
+
+```cpp
+lg::set_level(lg::level::debug);        // 改默认 logger 的等级
+lg::set_pattern("[%T] %v");
+lg::set_flush_level(lg::level::info);
+lg::set_async(true);
+lg::flush();                            // 手动 flush
+std::puts(lg::describe());              // 打印当前配置摘要
+```
+
+### 等级字符串互转
+
+配置里写等级名（比如从 `.env` 读）：
+
+```cpp
+auto lv = lg::try_level_from_string("DEBUG");   // optional<level>
+auto lv2 = lg::level_from_string("debug", lg::level::info);  // 认不出就用 fallback
+std::string_view s = lg::to_string(lg::level::warn);          // "warn"
+std::string_view t = lg::to_short_string(lg::level::warn);   // "W"
+```
+
+### 接进 mws 的访问日志
+
+现成适配器在 `mws_logging.hpp`：
+
+```cpp
+#include "mws_middleware.hpp"
+#include "mws_logging.hpp"
+#include "logger.hpp"
+
+lg::init("app.log");
+mws::mw::access_log_to_logger(srv);
+```
+
+默认是**批量 flush**（每 100 条或每 1 秒 flush 一次）：
+
+```cpp
+// 每条都 flush —— 调试 / 小流量时用
+mws::mw::access_log_to_logger(srv, /*flush_each=*/true);
+
+// 自己定节奏
+mws::mw::access_log_to_logger(srv, false, /*flush_every=*/50, /*flush_interval_ms=*/500);
+```
+
+> **为什么默认不每条 flush**：每次 flush 都是一次 `write` 系统调用，
+> 高频场景下吞吐会从 **4 万 req/s 掉到 130 req/s**。
+> 批量 flush 既保证 `tail -f` 能实时看到日志，吞吐又基本不受影响。
+
+要接到别的日志系统（spdlog / zlog / 自己写的），走回调：
+
+```cpp
+mws::mw::access_log_to(srv, [](const mws::mw::AccessLogRecord& r) {
+    spdlog::info("{} {} {} {}us {}", r.method, r.path, r.status,
+                 r.duration_us, r.ip);
+});
+```
+
+---
+
 ## 七、客户端 API
 
 ### 7.1 基本请求
@@ -890,6 +1397,71 @@ cli.default_header("Authorization", "Bearer " + tok);   // 大小写随意
 cli.headers({{"X-Api-Key", key}});
 cli.remove_header("X-Debug");
 ```
+
+### 7.1·一、认证 / 压缩 / 超时
+
+```cpp
+// ---- 认证 ----
+// 两种写法：
+cli.basic_auth("user", "pass");      // 设置默认头（每次请求都带）
+cli.bearer_token("token");            // Authorization: Bearer ...
+
+// 或者用 AuthInfo 显式传给某次请求
+auto auth = mws::Client::basic("user", "pass");
+auto auth2 = mws::Client::bearer("token");
+cli.get("/x", mws::Client::H("Authorization", "Bearer " + tok));
+
+// ---- 压缩 ----
+cli.accept_compressed(true);            // 声明支持 gzip/br/zstd（默认开）
+
+// ---- 超时 / 连接 ----
+cli.timeout(std::chrono::seconds(30));       // 单个请求的总超时
+cli.connect_timeout(std::chrono::seconds(5)); // 建连超时（可以比总超时短）
+
+// ---- 其它 ----
+cli.user_agent("my-app/1.0");
+cli.max_body_size(10ull << 20);          // 响应 body 上限 10 MB
+cli.follow_redirects(5);                 // 最多跟随 5 次 3xx（0 = 不跟随）
+```
+
+> `timeout()` / `connect_timeout()` 收的是 `std::chrono::milliseconds` ——
+> 传 `std::chrono::seconds(30)` 会隐式转换成毫秒，正好是你想要的。
+
+### 7.1·二、GET 的几个变体
+
+```cpp
+// GET + 自动解析 JSON（失败返回 nullopt）
+auto user = cli.get_json<User>("/users/1");
+
+// 表单提交
+auto r = cli.post_form("/login", {
+    {"username", "alice"},
+    {"password", "secret"},
+});
+
+// multipart 表单上传
+auto r = cli.post_multipart("/upload", {
+    {"field", "value"},
+}, {"/path/to/file.txt"});
+```
+
+### 7.1·三、Cookie jar
+
+```cpp
+mws::Client cli("http://api.example.com");
+cli.cookie_jar(true);              // 开启（默认开）
+cli.set_cookie("session", "abc");   // 手动塞一个
+cli.clear_cookies();                // 清空
+
+// jar 里的 cookie 会被自动带上（按 domain/path 匹配）
+auto r = cli.get("/me");
+
+// 也可以手动取 jar 里存了什么
+auto c = cli.jar_cookie("session");
+```
+
+> `origin()` 和 `host()` 是**读取**当前值的方法，不是设置器。
+> 要设 `Origin` 头用 `cli.default_header("Origin", "https://example.com")`。
 
 ### 7.2 连接池 + Keep-Alive 复用
 
@@ -996,8 +1568,26 @@ cli.retry(3, std::chrono::milliseconds(100));   // 3 次，100ms 起指数退避
 精细控制用 `retry_policy`：
 
 ```cpp
-cli.retry_policy([](const std::string& method, int status) {
-    return (method == "GET" || status == 503) ? 2 : 0;   // 返回重试次数
+// 返回值 = 最多还重试几次（0 = 不重试）
+//
+// 参数：method（HTTP 方法）、status（状态码，传输失败时是 0）、
+//       transport_error（是不是传输层失败：连不上 / 超时）
+cli.retry_policy([](const std::string& method, int status, bool transport_error) {
+    if (transport_error) return 2;                        // 网络问题，重试 2 次
+    if (status == 429 || status == 503) return 3;         // 服务端过载/限流
+    return 0;                                             // 其它不重试
+});
+```
+
+> ⚠️ 设置了 `retry_policy()` 之后，`retry()` 里的次数设置会被**完全忽略** ——
+> 判定逻辑整个换成了你给的这个函数。
+
+常见组合：只对 GET 重试，POST 一律不重试：
+
+```cpp
+cli.retry(3);
+cli.retry_policy([](const std::string& method, int, bool) {
+    return method == "GET" ? 2 : 0;
 });
 ```
 
@@ -1193,6 +1783,26 @@ if (ws.deflate_active()) {
     // send_text / send_binary 会自动压缩
 }
 ws.send_text_uncompressed("raw");   // 单独这条不压缩
+ws.send_binary_uncompressed(bdata); // 同上
+```
+
+**控制帧（ping / pong / close）**：
+
+```cpp
+ws.send_ping();              // 空 payload 的 ping
+ws.send_ping("keepalive");   // 带 payload
+
+ws.send_close(1000, "bye");  // 主动关闭（1000 = normal closure）
+
+// 握手结果（HTTP 状态码）—— 握手失败时看这个
+int status = ws.handshake_status();   // 101 = 成功
+```
+
+**缓冲区限制**：
+
+```cpp
+ws.max_message_size(4 << 20);   // 单条消息上限 4 MB
+ws.max_buffer_size(8 << 20);    // 接收缓冲区上限 8 MB
 ```
 
 **服务端对应的配置**：
@@ -1251,6 +1861,128 @@ ws.route("/ws", {
 
 两个可以**同时设**，都会被调用（`on_message` 先）。
 新代码建议用 `on_message_typed` —— 两端词汇统一，不用记「bool 是 true 还是 false」。
+
+### 7.8·一、服务端 WebSocket 完整 API
+
+#### 广播给所有连接
+
+```cpp
+mws::ws::SimpleWs ws(srv);
+ws.route("/ws", { .on_open = [](auto& c) { c.send_text("welcome"); } });
+
+// 在 ws 回调里广播
+ws.broadcast_text("所有人听得到");
+ws.broadcast_binary(binary_data);
+ws.broadcast("混合类型", mws::ws::MsgType::text);
+
+// 多少人在线
+size_t n = ws.connection_count();
+
+// 全部踢下线（比如服务器要重启）
+ws.close_all(1001, "server shutdown");
+```
+
+> ⚠️ **线程模型**（重要）：
+> `broadcast()` / `close_all()` / `Conn::send()` 底层直接操作 socket 写队列，
+> **不是线程安全的** —— 只能在 uWS 的事件循环线程上调用，
+> 也就是**只能在 ws 回调里调**。
+> 从别的线程调用 = 数据竞争 = 可能写坏帧或崩溃。
+
+#### 主题发布 / 订阅（跨线程安全）
+
+要「从任意线程给某类连接发消息」，用**主题**：
+
+```cpp
+// 客户端连接时订阅一个主题
+ws.route("/ws", {
+    .on_open = [](auto& c) {
+        c.subscribe("room:42");     // 订阅
+    },
+    .on_close = [](auto& c, const auto&) {
+        // 断开时 uWS 会自动退订
+    },
+});
+
+// 从**任意线程**发布（线程安全）
+size_t sent = ws.publish_topic("room:42", "有人说话了");
+size_t sent2 = ws.publish_topic("room:42", binary, mws::ws::MsgType::binary);
+
+// 有多少人订阅了
+size_t n = ws.topic_subscriber_count("room:42");
+```
+
+`publish_topic()` 走 uWS 的 `TopicTree`，消息进队列后由 uWS 在自己的线程里投递 ——
+**所以它是唯一能跨线程用的发送方式**。
+
+> 跨线程要「广播给所有连接」时，正确做法是：
+> 让每个客户端订阅一个内部主题（比如 `"__broadcast__"`），
+> 然后用 `publish_topic("__broadcast__", msg)`。
+> 不要直接调 `broadcast()`。
+
+#### 连接级配置
+
+```cpp
+mws::ws::SimpleWs ws(srv);
+ws.max_payload(4 << 20);            // 单条消息上限 4 MB
+ws.idle_timeout(60);                // 空闲多久断开（秒）
+ws.max_backpressure(1 << 20);       // 单连接积压上限 1 MB
+ws.close_on_backpressure(true);     // 积压超限就断开（默认 false）
+ws.send_pings(true);                // 自动发 ping 保活（默认 true）
+ws.max_lifetime(30);                // 连接最长存活 30 分钟（0 = 不限）
+ws.compression(uWS::CompressOptions::DEDICATED_COMPRESSOR);
+```
+
+> ⚠️ 这些都**必须在 `ws.route(...)` 之前**调用 ——
+> `route()` 会把当时的配置固化进行为对象里。
+
+#### 发送结果
+
+```cpp
+auto r = c.send_text("hi");
+if (r == mws::ws::SendResult::ok) { /* 成功 */ }
+else if (r == mws::ws::SendResult::backpressure) { /* 对方太慢 */ }
+```
+
+`SendResult` 有 `ok` / `backpressure` / `dropped` / `closed` 四个值。
+
+#### 连接对象（`Conn`）能读到什么
+
+```cpp
+c.subprotocol();          // 协商结果（选中的那个）
+c.offered_protocols();    // 客户端原始候选列表
+c.user_data();            // 你的自定义数据（State 版）
+```
+
+#### 有状态版（每连接存数据）
+
+`SimpleWs` 是无状态版（`WsServer<EmptyState>` 的别名）。
+需要「每连接存点东西」（比如登录用户）就用有状态版：
+
+```cpp
+struct MyState {
+    int user_id = 0;
+    std::string nickname;
+};
+
+mws::ws::WsServer<MyState> ws(srv);
+ws.route("/ws", {
+    .on_open = [](mws::ws::WsServer<MyState>::Conn& c) {
+        c.user_data()->user_id = 42;      // 存进去（返回的是指针）
+    },
+    .on_message = [](auto& c, std::string_view msg, bool) {
+        int id = c.user_data()->user_id;  // 取出来
+        c.send_text("your id is " + std::to_string(id));
+    },
+});
+```
+
+> `user_data()` 返回的是**指针**（`MyState*`），不是引用 ——
+> 底层存的是打包类型 `WsUserData<MyState>`，这个方法返回内层你那份。
+> 连接断开后指针就失效了，别跨回调保存它。
+
+> `Behavior` 有 9 个回调成员，所以**必须用具名初始化**
+> （`.on_message = fn`），不能用 `Behavior{fn1, fn2}` 那种位置写法 ——
+> 顺序写错了编译器只会给个警告，不会报错。
 
 ---
 
@@ -1405,6 +2137,105 @@ const JsonValue* name = dom.at_path("user.profile.name");   // nullptr = 找不�
 
 > `at_path` 用点号分隔路径；中间任一段不是对象就返回 `nullptr`（不抛异常）。
 
+### 8.1·一、JSON 序列化（DOM → 字符串）
+
+```cpp
+// 紧凑（无空格）
+std::string s = dom.dump();
+
+// 缩进美化（indent = 空格数）
+std::string pretty = dom.dump(2);
+
+// 直接写进已有 buffer（避免额外分配）
+std::string buf;
+dom.dump_to(buf);
+dom.dump_to(buf, 2);        // 缩进版
+```
+
+> `dump()` 的 `indent` 默认是 `-1`，表示**紧凑输出**（无换行无空格）。
+> `dump(2)` / `dump(4)` 会换行并缩进。
+
+### 8.1·二、构建 JSON（不用解析）
+
+```cpp
+using namespace mws::json;
+
+// 空对象 / 空数组
+auto obj = JsonValue::make_object();
+auto arr = JsonValue::make_array();
+
+// 往对象里塞字段
+obj.set("name", "alice");
+obj.set("age", 30);
+
+// 往数组里塞元素
+arr.push_back(42);
+arr.push_back(JsonValue::make_object());
+arr.emplace_back(JsonValue("hello"));    // push_back 的移动版
+
+std::string s = obj.dump();
+```
+
+> 对象用 `set(key, value)`，数组用 `push_back(value)` / `emplace_back(value)` ——
+> 语义由当前类型决定。
+
+### 8.1·三、其它常用操作
+
+```cpp
+// 判断空
+bool e = dom.empty();
+
+// 取数组 / 对象的迭代器（range-for 用）
+for (const auto& [key, val] : dom.as_object()) {
+    std::cout << key << " = " << val.dump() << "\n";
+}
+for (const auto& item : dom.as_array()) {
+    // ...
+}
+
+// 用路径直接取值（带 fallback）
+auto v = dom.value_at_path("user.profile.name", "unknown");
+
+// 对象里有没有这个 key
+bool has = dom.contains("user");
+
+// 清空 / 重置
+dom.reset_to(JsonValue::Type::Object);   // 重置成空对象
+dom.reset_to(JsonValue::Type::Array);    // 重置成空数组
+
+// 嵌套的数组 / 对象访问器
+auto& a = dom.as_array();
+auto& o = dom.as_object();
+```
+
+### 8.1·四、解析器的其它用法
+
+```cpp
+// 简单的解析入口
+auto dom = mws::json::parse(body);       // 解析失败抛 std::runtime_error
+
+// JsonParser 可以限制嵌套深度（防栈溢出）
+mws::detail::JsonParser parser(body);
+parser.max_depth(32);      // 超过就报错
+auto dom = parser.parse();
+```
+
+> ⚠️ **JSON 解析失败是抛异常，不是返回 nullopt** ——
+> `json::parse()` / `from_json<T>()` 失败都抛 `std::runtime_error`。
+> 要「不抛异常」的版本，用 `ClientResponse::json<T>()`（客户端），
+> 它失败返回 `std::nullopt`。
+>
+> 服务端如果要处理客户端发来的坏 JSON，记得 catch：
+>
+> ```cpp
+> try {
+>     auto dom = mws::json::parse(req.body());
+>     // ...
+> } catch (const std::exception& e) {
+>     res.fail(400, "BAD_JSON", e.what());
+> }
+> ```
+
 ---
 
 ## 八·五、日期时间工具（`mws_time.hpp`）
@@ -1466,9 +2297,61 @@ std::string s2 = time::format_duration(d2);  // "500ms"
 
 ```cpp
 int64_t ts = time::unix_seconds(now);       // Unix 时间戳
+int64_t ms = time::unix_millis(now);        // 毫秒时间戳
 auto t = time::from_unix_seconds(1764956160);
+auto t2 = time::from_unix_seconds(1764956160000ull / 1000);
 std::string_view wd = time::weekday_name(now);   // "Saturday"
 int doy = time::day_of_year(now);                // 一年中的第几天（1..366）
+```
+
+### 时间加减
+
+```cpp
+using namespace mws::time;
+
+auto now = time::now();
+
+// 加一个时长
+auto later = time::add(now, std::chrono::minutes(30));
+
+// 「现在 + 30 分钟」
+auto in30 = time::now_plus(std::chrono::minutes(30));
+```
+
+> `add()` 是纯函数（给一个时间点加时长），`now_plus()` 是「取当前时间再加」。
+
+### 时间戳 <-> 日历时间
+
+```cpp
+using namespace mws::time;
+
+// 日历时间 -> 时间点
+auto t = time::from_civil(2026, 12, 5, 20, 36, 0);
+
+// 时间点 -> 日历时间
+auto c = time::to_civil(t);
+int year = c.year;                 // int
+unsigned month = c.month;           // 1..12
+unsigned day = c.day;               // 1..31
+unsigned hour = c.hour, minute = c.minute, second = c.second;
+```
+
+> `Civil` 里除了「年」都是 `unsigned` —— 月份是 **1..12**，
+> 日是 **1..31**（和人类习惯一致，不是 C 的 0-based）。
+
+### 间隔常量
+
+```cpp
+using namespace mws::time;
+
+// 常用间隔（是常量，不是函数）
+std::chrono::seconds  s  = time::interval::sec;
+std::chrono::minutes  m  = time::interval::min;
+std::chrono::hours    h  = time::interval::hour;
+std::chrono::hours    d  = time::interval::day;    // 24 小时
+std::chrono::hours    w  = time::interval::week;   // 168 小时
+
+auto later = time::now() + time::interval::day;
 ```
 
 > **只处理 UTC**。HTTP 头里的日期一律是 GMT，零依赖做不到本地时区。
@@ -1513,6 +2396,98 @@ if (!cfg.ok()) {
 > 这样「查 20 项，最后统一看 `ok()`」能一次报全所有问题，
 > 而不是改一个错一次。
 > 只想「试探性读一下」就用 `try_int()` / `try_str()` 等（不记录错误）。
+
+### 三种读取方式：`try_*` / `get_*` / `require_*`
+
+同一个键，三种读法，语义完全不同。**这是最容易用错的地方**：
+
+| 方式 | 缺失 | 类型不对 | 记错误 |
+|---|---|---|---|
+| `try_*()` | 返回 `std::nullopt` | 返回 `std::nullopt` | ❌ 不记 |
+| `get_*(key, fallback)` | 返回 fallback | 返回 fallback | ✅ 记 |
+| `require_*(key)` | 返回零值 | 返回零值 | ✅ 记 |
+
+```cpp
+using namespace mws::config;
+
+auto cfg = config::from_env();
+
+// ---- try_*：不确定在不在，用 optional 判断 ----
+if (auto p = cfg.try_int("PORT")) {
+    std::printf("PORT = %d\n", *p);
+}
+
+// ---- get_*：有 fallback，缺失/非法都用它 ----
+int port = cfg.get_int("PORT", 8080);
+
+// ---- require_*：必填项，缺失或非法都记错误 ----
+std::string secret = cfg.require_str("SECRET");
+int64_t ts = cfg.require_int64("TIMESTAMP");
+
+// bool / double 同理
+bool        dbg    = cfg.get_bool("DEBUG", false);
+double      ratio  = cfg.get_double("RATIO", 1.0);
+bool        must   = cfg.require_bool("ENABLED");
+double      mustd  = cfg.require_double("THRESHOLD");
+
+// 列表
+std::vector<std::string> hosts = cfg.get_list("ALLOW_HOSTS");
+```
+
+> **`try_*` 和 `get_*` 的区别就是「记不记错」**：
+> `try_*` 用来「探一下有没有」，不会污染 `cfg.ok()`；
+> `get_*` / `require_*` 用来「这值必须对」，错了要报出来。
+
+### 别名：同一个配置项多个名字
+
+现实里同一个配置项经常有几种叫法 —— 环境变量 `PORT`、
+INI 里的 `server.port`、老配置里的 `server_port`。
+
+```cpp
+auto cfg = config::from_all(".env", "config.ini");
+
+// 主名 -> 别名列表
+cfg.alias("PORT", "server.port");
+cfg.alias("PORT", {"server_port", "http.port"});   // 一次多个
+
+// 读的时候只用主名：先查 PORT，查不到再依次查别名
+int port = cfg.get_int("PORT", 8080);
+```
+
+查找顺序：**主名优先**，主名不存在才依次查别名。
+
+> `from_ini()` 已经自动建立了 `"server.port"` ↔ `"server_port"` 的别名，
+> 所以 INI 段落里的键两种写法都能读到，不用手动 `alias()`。
+
+### 查看和导出
+
+```cpp
+cfg.has("PORT");              // 有没有
+cfg.keys();                  // 所有键名
+cfg.size();                  // 有多少个
+cfg.source();                // 底层 Source（只读）
+
+std::printf("%s\n", cfg.dump().c_str());     // 全部键值（调试用）
+std::printf("%s\n", cfg.error_text().c_str()); // 所有错误，一行一个
+std::printf("%s\n", cfg.error_json().c_str()); // 所有错误，JSON 数组
+cfg.error_count();            // 错误条数
+cfg.errors();                 // std::vector<ConfigError>
+```
+
+### 手动设置
+
+```cpp
+Config cfg;
+cfg.set("PORT", "8080");     // 直接塞一个值
+```
+
+### 手动加错误 / 清错误
+
+```cpp
+cfg.add_error("PORT", "必须在 1024 以下");   // 业务逻辑的校验错误也往里塞
+if (!cfg.ok()) { /* ... */ }
+cfg.clear_errors();                        // 清空重来
+```
 
 ### `.env` 文件
 

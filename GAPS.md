@@ -47,7 +47,7 @@ srv.stream_post("/upload", [](const Req& req, Res& res) {
         if (!part.filename().empty()) {
             part.stream_to_file("uploads/" + std::string(part.filename()));
         } else {
-            std::string v = part.collect_field();
+            std::string v = part.content();
         }
         return true;   // 返回 false 中止
     });
