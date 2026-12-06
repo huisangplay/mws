@@ -120,7 +120,14 @@ Write-Host "=========================================================="
 
 $target = "$instrInc/mws/mws_middleware.hpp"
 $orig = Get-Content $target -Raw -Encoding UTF8
+$injected = $false
 
+# ⚠️ 注入+运行必须包在 try/finally 里 ——
+#    万一中间抛异常 / 被 Ctrl+C 打断，
+#    插桩后的头文件必须**恢复原样** ——
+#    否则下一次跑的时候，头文件里还留着注入的死锁，
+#    「正常版本 0 倒置」这个结论就变成假的了（而且会死锁）。
+try {
 # 注入反向锁序：在 register_live() 里**先**拿 reg_mtx_，**再**拿 live_registry_mtx_。
 #
 # 原来的 remove_buf_if_writer_alive() 是
@@ -142,15 +149,20 @@ if ($patched -eq $orig) {
     exit 1
 }
 [System.IO.File]::WriteAllText($target, $patched, (New-Object System.Text.UTF8Encoding($false)))
+$injected = $true
 Write-Host "已注入反向锁序：register_live() 变成 reg_mtx_ -> live_registry_mtx()"
 $r2 = Build-And-Run "build/verify_inverted.exe"
 $inv2 = if ($r2.ContainsKey('inversions')) { $r2['inversions'] } else { -1 }
 $rep2 = $r2['reported']
 $to2 = $r2['timed_out']
 Write-Host "注入版本：倒置计数=$inv2  stderr 报告次数=$rep2  死锁超时=$to2"
-
-# 恢复原文件
-[System.IO.File]::WriteAllText($target, $orig, (New-Object System.Text.UTF8Encoding($false)))
+}
+finally {
+    # 恢复原文件（无论成功、失败还是被中断）
+    if ($injected) {
+        [System.IO.File]::WriteAllText($target, $orig, (New-Object System.Text.UTF8Encoding($false)))
+    }
+}
 
 Write-Host ""
 Write-Host "=========================================================="
