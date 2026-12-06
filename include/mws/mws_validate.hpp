@@ -178,23 +178,39 @@ public:
     // min / max 用 double 存 —— 这样 req_d() 才能表达小数边界
     // （比如 .min(0.5).max(1.0)）。
     // 整数规则传整数进来，内部转成 double，语义完全一样。
-    Rule& min(double v) {
+    //
+    // ⚠️ 用**模板**而不是三个重载（double / long long / int）——
+    //
+    //   重载版本有个真实的编译错误：
+    //
+    //       Rule& min(double);
+    //       Rule& min(long long);
+    //       Rule& min(int);
+    //
+    //       r.min(10L);      // <- 歧义！编译不过
+    //
+    //   原因：long -> long long 是**整型提升**（standard conversion），
+    //   long -> double 是**浮点转换**（floating-integral conversion），
+    //   两者的转换序列**同级**，重载决议无法区分 -> 歧义。
+    //
+    //   （r.min(5) 没问题，因为 int -> int 是精确匹配。）
+    //
+    // 模板版本对任何算术类型都唯一确定，不会有歧义。
+    template <typename T>
+        requires std::is_arithmetic_v<T>
+    Rule& min(T v) {
         has_min_ = true;
-        min_ = v;
+        min_ = static_cast<double>(v);
         return *this;
     }
 
-    Rule& min(long long v) { return min(static_cast<double>(v)); }
-    Rule& min(int v) { return min(static_cast<double>(v)); }
-
-    Rule& max(double v) {
+    template <typename T>
+        requires std::is_arithmetic_v<T>
+    Rule& max(T v) {
         has_max_ = true;
-        max_ = v;
+        max_ = static_cast<double>(v);
         return *this;
     }
-
-    Rule& max(long long v) { return max(static_cast<double>(v)); }
-    Rule& max(int v) { return max(static_cast<double>(v)); }
 
     // ---- 字符串约束 ----
 
