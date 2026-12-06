@@ -811,7 +811,12 @@ public:
     // 注意：uWS 的 MultipartParser 直接吃完整的 Content-Type，
     // 所以一般用 parse_multipart(body, content_type) 就行，
     // 这个函数只在需要单独拿 boundary 时用。
-    static std::string_view extract_boundary(std::string_view content_type) {
+    //
+    // ⚠️ 返回 std::string（不是 string_view）——
+    //    detail::content_type_boundary() 现在返回 std::string
+    //    （因为「去转义」那条路径需要分配），
+    //    这里如果还返回 string_view 就会**指向临时对象** -> 悬垂。
+    static std::string extract_boundary(std::string_view content_type) {
         return detail::content_type_boundary(content_type);
     }
 

@@ -8,7 +8,26 @@
 #ifndef ZCONF_H
 #define ZCONF_H
 /* #undef Z_PREFIX */
-#define Z_HAVE_UNISTD_H
+
+/*
+ * Z_HAVE_UNISTD_H —— 只有 POSIX 系统才有 <unistd.h>。
+ *
+ * 原来这里是**无条件** #define Z_HAVE_UNISTD_H，
+ * 于是 Windows/MSVC 目标下编译会炸：
+ *     fatal error: 'unistd.h' file not found
+ * （zconf.h 第 486 行会 #include <unistd.h>）
+ *
+ * 改成条件判断：
+ *   * MinGW / POSIX  -> 定义（有 unistd.h）
+ *   * MSVC           -> 不定义（没有 unistd.h，Windows 有等价的 io.h）
+ *
+ * 这样同一份 vendor 头文件在两种 target 下都能编译 ——
+ * 之前为了跑 ASan 只能用 MSVC target，被这个卡住了。
+ */
+#if defined(__MINGW32__) || defined(__unix__) || defined(__APPLE__) || \
+    defined(_POSIX_VERSION) || defined(__CYGWIN__)
+#  define Z_HAVE_UNISTD_H
+#endif
 
 /*
  * If you *really* need a unique prefix for all types and library functions,

@@ -282,8 +282,23 @@ struct ByteRange {
 //                                                              ->  "a;b"
 //
 // 参数名**大小写不敏感**（RFC 9110 §8.3.1）。
-// 找不到返回空 string_view。
-[[nodiscard]] inline std::string_view content_type_param(std::string_view ct,
+// 找不到返回空字符串。
+//
+// ⚠️ **返回类型是 std::string，不是 std::string_view** ——
+//
+//   原因是「quoted-string 去转义」这条路径需要**分配**：
+//     boundary="a\"b"  ->  a"b   （反斜杠要去掉）
+//
+//   如果返回 string_view，就只能返回指向**局部 std::string** 的 view ——
+//   函数返回后那个 string 立刻析构，view 悬垂（UB）。
+//
+//   这不是理论问题：GCC 优化下可能「看起来正常」，
+//   但换编译器/分配器（Clang + ASan）就会读到垃圾数据。
+//   tests/dangling_view_test.cpp 就是专门锁这个的。
+//
+//   不含转义符时（「绝大多数情况」）std::string 是 SSO 的，
+//   没有堆分配 —— 性能影响可以忽略。
+[[nodiscard]] inline std::string content_type_param(std::string_view ct,
                                            std::string_view name) {
     // 跳过 media type 和它后面的 ';'（如果第一个 ';' 之前就是 name，不匹配）
     size_t i = ct.find(';');
@@ -348,7 +363,7 @@ struct ByteRange {
             //
             // 只有含反斜杠时才需要额外分配（绝大多数情况不用）。
             if (value.find('\\') == std::string_view::npos) {
-                return value;
+                return std::string(value);
             }
             std::string unescaped;
             unescaped.reserve(value.size());
@@ -373,15 +388,23 @@ struct ByteRange {
 //
 //   content_type_boundary("multipart/form-data; boundary=XYZ")  ->  "XYZ"
 //
-// 找不到 / 没给 boundary 时返回空 string_view。
-[[nodiscard]] inline std::string_view content_type_boundary(std::string_view ct) {
+// 找不到 / 没给 boundary 时返回空字符串。
+//
+// ⚠️ 返回 std::string（不是 string_view）——
+//    原因见 content_type_param() 的说明：
+//    「去转义」那条路径需要分配，返回 view 会悬垂。
+[[nodiscard]] inline std::string content_type_boundary(std::string_view ct) {
     return content_type_param(ct, "boundary");
 }
 
 // 取 Content-Type 的 charset（大小写不敏感）。
 //
 //   content_type_charset("text/plain; charset=UTF-8")  ->  "UTF-8"
-[[nodiscard]] inline std::string_view content_type_charset(std::string_view ct) {
+//
+// ⚠️ 返回 std::string（不是 string_view）——
+//    原因见 content_type_param() 的说明：
+//    「去转义」那条路径需要分配，返回 view 会悬垂。
+[[nodiscard]] inline std::string content_type_charset(std::string_view ct) {
     return content_type_param(ct, "charset");
 }
 

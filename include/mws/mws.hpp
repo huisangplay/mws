@@ -1037,10 +1037,10 @@ public:
         return nullptr;
     }
 
-    // 从 Content-Type 里抽 boundary
-    static std::string extract_boundary(std::string_view ct) {
-        return std::string(detail::content_type_boundary(ct));
-    }
+      // 从 Content-Type 里抽 boundary
+      static std::string extract_boundary(std::string_view ct) {
+          return detail::content_type_boundary(ct);
+      }
 
     // ---- Cookie ----
     //

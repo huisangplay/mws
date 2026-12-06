@@ -598,6 +598,15 @@ mws_add_test(json_dom_test tests/json_dom_test.cpp)
 mws_add_test(json_variant_test tests/json_variant_test.cpp)
 # JSON nlohmann 兼容性测试（迁移现有项目时用得上哪些 API）
 mws_add_test(json_compat_test tests/json_compat_test.cpp)
+# ADL 钩子参数顺序兼容性测试
+#   库的文档写 to_json(out, v)，实现原本只认 to_json(v, out) ——
+#   这个测试锁住「两种形式都能用」，防止以后改回去。
+mws_add_test(adl_form_test tests/adl_form_test.cpp)
+# 悬垂 string_view 回归测试
+#   content_type_param() 原本返回 string_view，但「去转义」那条路径
+#   返回的是局部 std::string 的 view —— 函数返回后立刻析构 -> 悬垂。
+#   GCC 下「看起来正常」，Clang+ASan 下会读到垃圾。
+mws_add_test(dangling_view_test tests/dangling_view_test.cpp)
 # C++26 原生反射序列化测试（反射不可用时自动跳过）
 mws_add_test(json_reflect_test tests/json_reflect_test.cpp)
 # 优化回归测试：解压炸弹 / JSON 数值溢出 / 类型切换 / Accept-Encoding / 压缩上下文复用

@@ -361,7 +361,23 @@ inline void json_write(std::string& out, const std::pair<A, B>& v) {
     out += ']';
 }
 
-// ---- ADL 回退：用户提供 serialize(buf, obj) / to_json(obj, buf) ----
+// ---- ADL 回退：用户提供 serialize(buf, obj) / to_json(buf, obj) / to_json(obj, buf) ----
+//
+// ⚠️ **两种 to_json 参数顺序都支持** ——
+//
+//   形式 A：to_json(std::string& out, const T& v)   —— 填充输出缓冲
+//   形式 B：to_json(const T& v, std::string& out)   —— 同上，参数顺序相反
+//
+// 为什么两种都要支持：
+//   * 库自己的文档（文件头注释）写的是**形式 A**
+//   * 但实现里原本只检测**形式 B**
+//   -> 文档和实现不一致 —— 用户照文档写，在没有 C++26 反射的编译器上
+//      （比如 MSVC / Clang）会直接编译失败：
+//         "mws: 该类型无法序列化为 JSON"
+//
+//   两种都检测，就不会再踩这个坑。
+//   注意要先试形式 A 再试形式 B：如果用户同时提供了两个重载，
+//   形式 A 优先（和文档一致）。
 //
 // 约束：排除所有上面已经特化的类型，否则和具体重载产生歧义。
 // 另外排除「支持反射」的类型 —— 那些走下面的反射版本，避免两个候选打架。
@@ -371,6 +387,8 @@ template <typename T>
 inline void json_write(std::string& out, const T& v) {
     if constexpr (requires { serialize(out, v); }) {
         serialize(out, v);
+    } else if constexpr (requires { to_json(out, v); }) {
+        to_json(out, v);
     } else if constexpr (requires { to_json(v, out); }) {
         to_json(v, out);
     } else {
@@ -378,6 +396,7 @@ inline void json_write(std::string& out, const T& v) {
             "mws: 该类型无法序列化为 JSON。\n"
             "  方案 1（推荐，任何编译器都可用）：为该类型提供自由函数（ADL 可找到）：\n"
             "      inline void serialize(std::string& out, const YourType& v) { ... }\n"
+            "    或：inline void to_json(std::string& out, const YourType& v) { ... }\n"
             "    或：inline void to_json(const YourType& v, std::string& out) { ... }\n"
             "    ⚠️ 该函数必须放在 YourType 所在的命名空间里（ADL 规则）。\n"
             "  方案 2：改用 mws::json::JsonValue 手工构造。\n"
