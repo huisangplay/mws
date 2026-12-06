@@ -67,7 +67,7 @@ inline void serialize(std::string& out, const Custom& c) {
 }
 
 inline void from_json(const JsonValue& j, Custom& c) {
-    if (j.type == JsonValue::Type::Object) {
+    if (j.type() == JsonValue::Type::Object) {
         if (const JsonValue* v = j.find("v")) {
             c.v = static_cast<int>(v->number);
         }
@@ -182,7 +182,7 @@ int main() {
         JsonValue v;
         CHECK(!parse_throws("{\"name\":\"alice\",\"age\":30,\"tags\":[\"a\",\"b\"]}",
                             &v), "正常对象解析");
-        CHECK(v.type == JsonValue::Type::Object, "类型是 Object");
+        CHECK(v.type() == JsonValue::Type::Object, "类型是 Object");
         CHECK(v.find("name") && v.find("name")->str == "alice", "字段 name");
         CHECK(v.find("age") && v.find("age")->number == 30, "字段 age");
         CHECK(v.find("tags") && v.find("tags")->array.size() == 2, "数组字段");
@@ -285,11 +285,11 @@ int main() {
         JsonValue v;
         CHECK(!parse_throws("[1,\"two\",null,true,{\"k\":1}]", &v), "混合数组");
         CHECK(v.array.size() == 5, "5 个元素");
-        CHECK(v.array[0].type == JsonValue::Type::Number, "元素 0 是数字");
-        CHECK(v.array[1].type == JsonValue::Type::String, "元素 1 是字符串");
+        CHECK(v.array[0].type() == JsonValue::Type::Number, "元素 0 是数字");
+        CHECK(v.array[1].type() == JsonValue::Type::String, "元素 1 是字符串");
         CHECK(v.array[2].is_null(), "元素 2 是 null");
         CHECK(v.array[3].boolean, "元素 3 是 true");
-        CHECK(v.array[4].type == JsonValue::Type::Object, "元素 4 是对象");
+        CHECK(v.array[4].type() == JsonValue::Type::Object, "元素 4 是对象");
     }
 
     // =====================================================================

@@ -594,6 +594,8 @@ mws_add_test(decompress_test tests/decompress_test.cpp)
 mws_add_test(json_robust_test tests/json_robust_test.cpp)
 # JSON DOM 写侧测试（operator[] / set / push_back / dump / value）
 mws_add_test(json_dom_test tests/json_dom_test.cpp)
+# JSON variant 化专项测试（类型不变量 / 拷贝移动 / 惰性索引 / 尺寸回归）
+mws_add_test(json_variant_test tests/json_variant_test.cpp)
 # JSON nlohmann 兼容性测试（迁移现有项目时用得上哪些 API）
 mws_add_test(json_compat_test tests/json_compat_test.cpp)
 # C++26 原生反射序列化测试（反射不可用时自动跳过）

@@ -974,14 +974,14 @@ private:
                 body_dom_ = p.parse();
             }
         }
-        if (body_dom_.type != detail::JsonValue::Type::Object) return nullptr;
+        if (body_dom_.type() != detail::JsonValue::Type::Object) return nullptr;
         return body_dom_.find(name);
     }
 
     static std::string json_to_string(const detail::JsonValue& j) {
-        switch (j.type) {
+        switch (j.type()) {
             case detail::JsonValue::Type::String:
-                return j.str;
+                return static_cast<const std::string&>(j.str);
             case detail::JsonValue::Type::Number: {
                 // 整数就输出整数（避免 1.0）
                 //
@@ -994,33 +994,36 @@ private:
                 //   万一有人调整条件顺序，就直接 UB 了。
                 //
                 // 用 double_to_ll：范围检查在转换**之前**，无死角。
+                const double d = static_cast<double>(j.number);
                 long long n = 0;
-                if (detail::double_to_ll(j.number, n) &&
-                    static_cast<double>(n) == j.number) {
+                if (detail::double_to_ll(d, n) && static_cast<double>(n) == d) {
                     return std::to_string(n);
                 }
-                return std::to_string(j.number);
+                return std::to_string(d);
             }
             case detail::JsonValue::Type::Bool:
-                return j.boolean ? "true" : "false";
+                return static_cast<bool>(j.boolean) ? "true" : "false";
             case detail::JsonValue::Type::Null:
                 return "";
             case detail::JsonValue::Type::Array: {
+                const auto& arr = static_cast<const detail::JsonValue::Array&>(j.array);
                 std::string out = "[";
-                for (size_t i = 0; i < j.array.size(); ++i) {
+                for (size_t i = 0; i < arr.size(); ++i) {
                     if (i) out += ",";
-                    out += json_to_string(j.array[i]);
+                    out += json_to_string(arr[i]);
                 }
                 out += "]";
                 return out;
             }
             case detail::JsonValue::Type::Object: {
+                const auto& obj =
+                    static_cast<const detail::JsonValue::Object&>(j.object);
                 std::string out = "{";
-                for (size_t i = 0; i < j.object.size(); ++i) {
+                for (size_t i = 0; i < obj.size(); ++i) {
                     if (i) out += ",";
-                    detail::json_escape(out, j.object[i].first);
+                    detail::json_escape(out, obj[i].first);
                     out += ":";
-                    out += json_to_string(j.object[i].second);
+                    out += json_to_string(obj[i].second);
                 }
                 out += "}";
                 return out;

@@ -14,11 +14,11 @@
 | `starts_with` / `ends_with`（**7 处**） | ✅ **已做** | 消掉 7 个「手数字符串长度」的 bug 温床 |
 | `ApiError::details_` → `optional<unique_ptr<JsonValue>>` | ✅ **已做** | **`ApiError` 240 → 88 字节（-63%）**，`Result<int>` 256 → **104** |
 | `std::span` 扩展（`DataSink::write` / `MultipartParser::feed`） | ✅ **已做** | 消除「指针对、长度错」的越界风险 |
-| `JsonValue` variant 化 | ⏸ 未做 | 见 §2.3，工程量大，需单独一轮 |
+| **`JsonValue` variant 化** | ✅ **已做** | **`JsonValue` 160 → 88 字节（-45%）**，解析快 12% |
 | `std::generator` 新 API | ⏸ 未做 | 见 §2.4 |
 | `std::inplace_vector` | ⏸ 待测量 | 见 §3.6 |
 
-**回归**：`ctest` **49/49 通过**（24.3s），构建零警告零错误。
+**回归**：`ctest` **50/50 通过**（24.1s），构建零警告零错误。
 
 ---
 
@@ -267,11 +267,11 @@ static const detail::JsonValue& empty_details() noexcept {
 **建议**：这个改动**先做**，因为它小、收益大、风险低。
 做完之后 `Result<T>` 从 256 → 112 字节。
 
-### 2.3 `JsonValue` 整体改成 `std::variant` 🟡 **值得做，但工程量大**
+### 2.3 `JsonValue` 整体改成 `std::variant` ✅ **已做**
 
 **这是本轮扫描发现的最大的一处内存浪费。**
 
-#### 现状
+#### 现状（改造前）
 
 ```cpp
 class JsonValue {
@@ -291,114 +291,100 @@ public:
 这是「**标签 + 全量字段**」设计 —— 每个 `JsonValue` 都背着
 **所有**可能的负载。
 
-#### 实测尺寸
+#### 实测结果
 
 ```
-sizeof(json::JsonValue)                 = 160 字节
-std::variant<...> 同构类型理论下限       =  40 字节
-sizeof(std::string)                     =  32 字节
-sizeof(std::vector<JsonValue>)          =  24 字节
+                              改造前    改造后    变化
+sizeof(JsonValue)              160  →    88    -45%
+sizeof(pair<string,JsonValue>) 192  →   120    -37%
+解析速度（12 字段 JSON）      1.7μs →  1.5μs   快 12%
 ```
 
-**160 → 40，4 倍差距。**
+⚠️ **没有降到理论下限的 40 字节** —— 因为还要装：
+- **5 个代理对象**（40 字节）：用来保持 `v.number` / `v.str` 的原有写法
+- **惰性索引的 unique_ptr**（8 字节）：索引本体 56 字节，
+  但它**只有大对象（>= 16 字段）才用得上**，小对象永远走线性扫描
 
-为什么这么大？`std::string`（32）+ `std::vector`×2（48）+ `double`（8）
-+ `bool` + tag + padding ≈ 160。
+#### 三个关键设计决策（都有实测依据）
 
-#### 影响面
+**① 索引：内嵌 `unordered_map` vs `unique_ptr` 惰性分配**
 
-| 位置 | 影响 |
-|---|---|
-| `std::vector<JsonValue> array` | 解析大 JSON 时，**每个元素 160 字节**。一个 1000 元素的数组 = 160 KB vs 40 KB |
-| `ApiError::details_` | `ApiError` 现在 **240 字节**，其中 160 是 `JsonValue` |
-| `Result<T>` | `sizeof(Result<int>) = 256`，**大部分是 `ApiError`** |
+| 方案 | 尺寸 | 100 字段查找 |
+|---|---|---|
+| 内嵌 `unordered_map`（56 字节） | 144 | 5.0x vs 线性 |
+| **索引改成 `unique_ptr`** | **88** | 5.0x vs 线性 |
+| 排序 vector + 二分（省 32 字节） | 64 | 只快 1.3x ❌ |
 
-**JSON 解析是 Web 服务器的核心热路径** —— 这个 4 倍差距值得认真对待。
+**结论**：索引改用 `unique_ptr` 惰性分配 —— 不建索引时只占 8 字节，
+建了才分配那 56 字节。查找性能**完全不变**（索引本体还是 `unordered_map`）。
 
-#### 改造可行性：**很高**
+排序 vector 的方案虽然能再省 24 字节，但只换来 1.3 倍加速（vs 哈希的 5 倍），
+**不划算** —— 不做。
 
-检查了所有字段访问点 —— **全部在 `mws_json.hpp` 内部**
-（`mws_validate.hpp` / `mws_result.hpp` 各有 1-2 处，也都是内部代码）。
-**公开 API 完全干净**：
+**② 保持 `v.number` 的写法：用「代理对象」而不是改成方法**
+
+如果把字段改成方法（`v.number()`），**100+ 处调用点全要改**，
+而且 `v.number` 和 `v.number()` 长得几乎一样但语义不同 —— 极容易看错。
+
+所以用**代理对象**：
 
 ```cpp
-is_null() / is_bool() / is_number() / is_string() / is_array() / is_object()
-as_bool() / as_number() / as_string() / as_array() / as_object()
-as_bool(fb) / as_number(fb) / as_string(fb)
-try_array() / try_object()
-```
-
-**没有一个公开 API 暴露内部字段** —— 意味着改造是**纯内部重构**，
-对外零影响。
-
-#### ⚠️ 与 2.2 的关系
-
-**2.2（`ApiError` 瘦身）是 2.3 的子集** —— 如果先做了 2.2，
-`ApiError` 里就只剩一个 `unique_ptr`（8 字节），
-那么 `JsonValue` 本身是 160 还是 40，对 `ApiError` 的影响就只剩
-「堆上分配多少字节」。
-
-所以**两者的取舍是**：
-
-| 路线 | `ApiError` | `Result<int>` | JSON 解析内存 | 工程量 |
-|---|---|---|---|---|
-| 现状 | 240 | 256 | 160/元素 | — |
-| 只做 2.2 | **96** | **112** | 160/元素 | 小 |
-| 只做 2.3 | 240 | 256 | **40/元素** | **大** |
-| 2.2 + 2.3 | **96** | **112** | **40/元素** | 大 |
-
-**建议：两个都做，2.2 先做。**
-
-#### 改造方案
-
-```cpp
-class JsonValue {
+class NumberProxy {
+    JsonValue* owner_;
 public:
-    enum class Type { Null, Bool, Number, String, Array, Object };
-
-private:
-    // C++26 用「基类 + 派生类」的多态 variant（不分配、可放 optional）
-    // 或者简单点：C++17 的 std::variant
-    using Storage = std::variant<
-        std::monostate,          // Null
-        bool,                    // Bool
-        double,                  // Number
-        std::string,             // String
-        std::vector<JsonValue>,  // Array
-        std::vector<std::pair<std::string, JsonValue>>  // Object
-    >;
-    Storage v_;
-    Type type_ = Type::Null;     // 保留 tag（type() 查询会频繁用）
-public:
-    Type type() const noexcept { return type_; }
-    ...
+    operator double() const noexcept { ... }   // 读
+    NumberProxy& operator=(double v) { ... }   // 写
 };
 ```
 
-⚠️ **保留 `type_` 标签**的理由：`type()` 查询非常频繁，
-`std::variant::index()` 要映射到 `Type` 枚举，多一次跳转。
+对外的字段名**完全不变**（`v.number`），只有 `v.type` 变成了 `v.type()`。
 
-⚠️ **注意 `object_index_`（惰性索引）**：
-它是 `unordered_map<string_view, size_t>`，**自身就 56 字节**。
-如果放进 variant 会让 variant 变大 —— 需要考虑把它也 `unique_ptr` 出去，
-或者放进一个单独的「对象节点」里。
+**③ 代理让 `JsonValue` 不能自动拷贝 —— 必须显式定义**
 
-#### 代价与风险
+代理持有 `this` 指针，编译器生成的拷贝构造会把代理的 `owner_` 一起拷贝，
+结果新对象的代理还指向**旧对象**（悬垂 + 写错地方）。
 
-| 项 | 评估 |
-|---|---|
-| 工程量 | **大** —— `mws_json.hpp` 2200 行，字段访问点约 25 处 |
-| 风险 | **中** —— 解析器逻辑要重测；但有 `json_*_test.cpp` 4 个测试兜底 |
-| 收益 | **大** —— JSON 解析内存降 4 倍；`ApiError` 从 240 → ~120 字节 |
-| 性能 | **可能更好** —— 少几个字段的初始化/拷贝；variant 的 `valueless_by_exception` 需要处理 |
+所以显式定义了拷贝/移动，并在之后 `rebind_proxies()` 重新指向自己。
 
-#### 建议
+⚠️ **索引不能拷贝/移动** —— 索引的 key 是 `string_view`，
+指向 `object[i].first`。数据搬到新地址后，搬过来的索引就指向了**旧内存**。
+所以拷贝/移动时**不搬索引**，按需重建。
 
-**分两步走**：
-1. 先只做 `ApiError::details_`（用 `std::unique_ptr<JsonValue>` 或
-   `std::optional<JsonValue>` 存），把 `ApiError` 从 240 降到 ~80
-   —— 改动小、收益直接（`Result<T>` 是每个 handler 的返回值）
-2. 之后再评估整体 variant 化
+#### ⚠️ 行为差异（而且是修 bug）
+
+原来 `v.number = 1` 只改字段、**不改 `type`** —— 那其实是 bug
+（`type` 还是 `Array` 但 `number` 被改了，直接读 `v.number` 会拿到
+和 `type` 不匹配的值）。
+
+改成 variant 之后，写操作是「切换 variant 替代品」，
+**旧类型的数据自动消失**（不是 clear，是整个换掉）。
+
+这个 bug 以前是**真实存在**的 —— 现在的实现从根上不可能发生：
+**一个节点在任意时刻只有一种类型**。
+
+#### 附带收益：序列化改用 `std::visit`
+
+```cpp
+std::visit([&](auto&& val) {
+    using V = std::remove_cvref_t<decltype(val)>;
+    if constexpr (std::is_same_v<V, std::string>) { json_escape(out, val); }
+    else if constexpr (std::is_same_v<V, Array>) { ... }
+    ...
+}, storage_);
+```
+
+比「switch type + 分支里再取字段」快：**只做一次** variant 的 index 分派，
+编译器能直接把每个分支优化成「直接读那个替代品」。
+
+#### 测试
+
+新增 `tests/json_variant_test.cpp`（5 组）：
+1. **类型不变量** —— 写 number 后旧字符串消失、类型切换正确
+2. **拷贝 / 移动** —— 改副本不影响原对象、代理正确重绑、自赋值安全
+3. **惰性索引** —— 超阈值建索引、修改后重建、拷贝后不悬垂
+4. **序列化往返** —— 解析 -> dump -> 再解析，内容一致
+5. **尺寸回归** —— 断言 `sizeof(JsonValue) <= 96`
+   （防止以后有人不小心加回并列字段）
 
 ### 2.2 `std::span` 用于更多参数 🟡 **小改动**
 
@@ -522,7 +508,7 @@ ADL `from_json` 路径），**保持不变**。
 | 🔴 高 | `starts_with`/`ends_with`（**7 处**） | 极小 | 中（**消掉手数字符串长度的 bug 温床**） | 零 | ✅ **已做** |
 | 🔴 高 | `ApiError::details_` → `optional<unique_ptr<JsonValue>>` | 小 | **大**（`ApiError` 240 → **88**，`Result<int>` 256 → **104**） | 低 | ✅ **已做** |
 | 🟢 低 | `std::span` 扩展（2 个公开 API） | 小 | 中（消除越界风险） | 低 | ✅ **已做** |
-| 🟡 中 | `JsonValue` 整体 variant 化 | **大** | **大**（JSON 解析内存 160 → **40** 字节/元素，4 倍） | 中 | ⏸ 未做 |
+| 🟡 中 | `JsonValue` 整体 variant 化 | **大** | **大**（`JsonValue` 160 → **88** 字节，解析快 12%） | 中 | ✅ **已做** |
 | 🟢 低 | `std::generator` 新 API | 中 | 中 | 低 | ⏸ 未做 |
 | ⏸ 待测量 | `std::inplace_vector` | 小 | ？ | **高**（容量设错会炸生产） | ⏸ 待测量 |
 

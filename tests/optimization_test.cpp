@@ -169,7 +169,7 @@ static void test_json_number_overflow() {
     // 正常的整数 / 浮点数还是要能解析
     {
         auto v = json::parse("42");
-        CHECK(v.type == json::JsonValue::Type::Number, "42 应该是数字");
+        CHECK(v.type() == json::JsonValue::Type::Number, "42 应该是数字");
         CHECK(v.number == 42.0, "42 的值应该正确");
 
         auto v2 = json::parse("3.5");
@@ -182,7 +182,7 @@ static void test_json_number_overflow() {
     // dump 遇到非有限值应该写成 null（JSON 里没有 NaN / inf）
     {
         json::JsonValue v;
-        v.type = json::JsonValue::Type::Number;
+        v.set_type(json::JsonValue::Type::Number);
         v.number = 1e300;   // 在 double 范围内，但转 long long 是 UB
         std::string s = v.dump();
         CHECK(s.find("null") != std::string::npos ||
@@ -209,16 +209,16 @@ static void test_json_type_switch() {
 
     {
         json::JsonValue j("hello");     // String
-        CHECK(j.type == json::JsonValue::Type::String, "初始应该是 String");
+        CHECK(j.type() == json::JsonValue::Type::String, "初始应该是 String");
         j["x"] = 1;                     // 切成 Object
-        CHECK(j.type == json::JsonValue::Type::Object, "应该变成 Object");
+        CHECK(j.type() == json::JsonValue::Type::Object, "应该变成 Object");
         CHECK(j.str.empty(), "切类型后 str 应该被清掉");
     }
 
     {
         json::JsonValue j(3.14);        // Number
         j[0] = 1;                       // 切成 Array
-        CHECK(j.type == json::JsonValue::Type::Array, "应该变成 Array");
+        CHECK(j.type() == json::JsonValue::Type::Array, "应该变成 Array");
         CHECK(j.number == 0, "切类型后 number 应该被清掉");
         CHECK(j.str.empty(), "切类型后 str 应该被清掉");
     }
@@ -226,7 +226,7 @@ static void test_json_type_switch() {
     {
         json::JsonValue j(true);
         j.push_back(1);
-        CHECK(j.type == json::JsonValue::Type::Array, "应该变成 Array");
+        CHECK(j.type() == json::JsonValue::Type::Array, "应该变成 Array");
         CHECK(!j.boolean, "切类型后 boolean 应该被清掉");
     }
 }
