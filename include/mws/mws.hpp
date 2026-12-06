@@ -3595,7 +3595,10 @@ class Res {
     //   * Range 不可满足 -> 416 Range Not Satisfiable
     //   * If-None-Match 命中 -> 304 Not Modified
     //   * 分块读取，不会把整个文件读进内存
-    bool file(const std::filesystem::path& path,
+    //
+    // ⚠️ 返回 false 表示「没发出去」（文件不存在 / 客户端已断开 / 已被发送过）。
+    //    忽略返回值的话，调用方会以为文件已经发出去了。
+    [[nodiscard]] bool file(const std::filesystem::path& path,
               std::optional<size_t> offset = std::nullopt,
               std::optional<size_t> length = std::nullopt) {
         if (!r_) return false;

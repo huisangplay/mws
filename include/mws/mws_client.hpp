@@ -881,7 +881,13 @@ public:
     }
 
     // ---- 请求 ----
-    std::optional<ClientResponse> get(std::string path = "/",
+    //
+    // ⚠️ 这些方法都标了 [[nodiscard]] ——
+    //    返回的是 std::optional<ClientResponse>，
+    //    忽略它等于**默默丢掉整个响应**（连失败都不知道）。
+    //    比如 `client.get("/x");` 看起来像「发了请求」，
+    //    实际上响应直接被丢掉了 —— 这几乎肯定不是用户想要的。
+    [[nodiscard]] std::optional<ClientResponse> get(std::string path = "/",
                                       std::map<std::string, std::string> headers = {},
                                       AuthInfo auth = AuthInfo{}) {
         return request_impl("GET", std::move(path), {}, std::move(headers), auth, "");
@@ -922,7 +928,7 @@ public:
     using OpenCallback =
         std::function<void(int, const std::map<std::string, std::string>&)>;
 
-    std::optional<ClientResponse> stream(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> stream(std::string path,
                                           ChunkCallback cb,
                                           std::map<std::string, std::string> headers = {},
                                           AuthInfo auth = AuthInfo{},
@@ -931,7 +937,7 @@ public:
                                std::move(headers), auth, std::move(on_open));
     }
 
-    std::optional<ClientResponse> stream_request(
+    [[nodiscard]] std::optional<ClientResponse> stream_request(
         std::string method, std::string path, ChunkCallback cb,
         std::map<std::string, std::string> headers = {},
         AuthInfo auth = AuthInfo{},
@@ -966,7 +972,7 @@ public:
     //       [&](int, const std::map<std::string, std::string>&) {
     //           ready = true;
     //       });
-    std::optional<ClientResponse> stream_sse(
+    [[nodiscard]] std::optional<ClientResponse> stream_sse(
         std::string path,
         std::function<bool(std::string_view, std::string_view)> cb,
         std::map<std::string, std::string> headers = {},
@@ -1042,7 +1048,7 @@ public:
                                 std::move(chunk_cb), std::move(on_open));
     }
 
-    std::optional<ClientResponse> post(std::string path, std::string body = "",
+    [[nodiscard]] std::optional<ClientResponse> post(std::string path, std::string body = "",
                                        std::string content_type = "",
                                        std::map<std::string, std::string> headers = {},
                                        AuthInfo auth = AuthInfo{}) {
@@ -1050,7 +1056,7 @@ public:
                             auth, std::move(content_type));
     }
 
-    std::optional<ClientResponse> put(std::string path, std::string body = "",
+    [[nodiscard]] std::optional<ClientResponse> put(std::string path, std::string body = "",
                                       std::string content_type = "",
                                       std::map<std::string, std::string> headers = {},
                                       AuthInfo auth = AuthInfo{}) {
@@ -1058,7 +1064,7 @@ public:
                             auth, std::move(content_type));
     }
 
-    std::optional<ClientResponse> patch(std::string path, std::string body = "",
+    [[nodiscard]] std::optional<ClientResponse> patch(std::string path, std::string body = "",
                                         std::string content_type = "",
                                         std::map<std::string, std::string> headers = {},
                                         AuthInfo auth = AuthInfo{}) {
@@ -1066,19 +1072,19 @@ public:
                             auth, std::move(content_type));
     }
 
-    std::optional<ClientResponse> del(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> del(std::string path,
                                       std::map<std::string, std::string> headers = {},
                                       AuthInfo auth = AuthInfo{}) {
         return request_impl("DELETE", std::move(path), {}, std::move(headers), auth, "");
     }
 
-    std::optional<ClientResponse> head(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> head(std::string path,
                                        std::map<std::string, std::string> headers = {},
                                        AuthInfo auth = AuthInfo{}) {
         return request_impl("HEAD", std::move(path), {}, std::move(headers), auth, "");
     }
 
-    std::optional<ClientResponse> options(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> options(std::string path,
                                           std::map<std::string, std::string> headers = {},
                                           AuthInfo auth = AuthInfo{}) {
         return request_impl("OPTIONS", std::move(path), {}, std::move(headers), auth, "");
@@ -1088,7 +1094,7 @@ public:
     //
     // 注意：CONNECT 的响应没有 body，
     // 隧道建立后连接会被复用（这里只负责拿到 200 响应）。
-    std::optional<ClientResponse> connect(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> connect(std::string path,
                                           std::map<std::string, std::string> headers = {},
                                           AuthInfo auth = AuthInfo{}) {
         return request_impl("CONNECT", std::move(path), {}, std::move(headers), auth, "");
@@ -1098,7 +1104,7 @@ public:
     //
     // 很多服务器默认禁用 TRACE（安全考虑），所以这个方法主要在
     // 自建服务器 / 调试代理时用得上。
-    std::optional<ClientResponse> trace(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> trace(std::string path,
                                         std::map<std::string, std::string> headers = {},
                                         AuthInfo auth = AuthInfo{}) {
         return request_impl("TRACE", std::move(path), {}, std::move(headers), auth, "");
@@ -1118,7 +1124,7 @@ public:
     //  request("GET", "/x", "", {}, "application/json")
     //  会把 content_type 隐式转成 AuthInfo，编译通过但语义错。
     //  现在内部那个改名成 request_impl，只有一个 request()，不可能搞混。）
-    std::optional<ClientResponse> request(
+    [[nodiscard]] std::optional<ClientResponse> request(
         std::string method, std::string path, std::string body = "",
         std::map<std::string, std::string> headers = {},
         std::string content_type = "",
@@ -1128,7 +1134,7 @@ public:
     }
 
     // ---- 便捷方法 ----
-    std::optional<ClientResponse> post_form(
+    [[nodiscard]] std::optional<ClientResponse> post_form(
         std::string path,
         const std::vector<std::pair<std::string, std::string>>& params,
         std::map<std::string, std::string> headers = {},
@@ -1144,7 +1150,7 @@ public:
                     "application/x-www-form-urlencoded", std::move(headers), auth);
     }
 
-    std::optional<ClientResponse> post_multipart(
+    [[nodiscard]] std::optional<ClientResponse> post_multipart(
         std::string path, const FormData& form,
         std::map<std::string, std::string> headers = {},
         AuthInfo auth = AuthInfo{}) {
@@ -3308,14 +3314,14 @@ public:
     }
 
     // ---- 请求方法 ----
-    std::optional<ClientResponse> get(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> get(std::string path,
                                       std::map<std::string, std::string> headers = {},
                                       AuthInfo auth = AuthInfo{}) {
         return forward<&Client::get>(std::move(path), std::move(headers),
                                      std::move(auth));
     }
 
-    std::optional<ClientResponse> post(std::string path, std::string body = "",
+    [[nodiscard]] std::optional<ClientResponse> post(std::string path, std::string body = "",
                                        std::string content_type = "",
                                        std::map<std::string, std::string> headers = {},
                                        AuthInfo auth = AuthInfo{}) {
@@ -3324,7 +3330,7 @@ public:
                                       std::move(auth));
     }
 
-    std::optional<ClientResponse> put(std::string path, std::string body = "",
+    [[nodiscard]] std::optional<ClientResponse> put(std::string path, std::string body = "",
                                       std::string content_type = "",
                                       std::map<std::string, std::string> headers = {},
                                       AuthInfo auth = AuthInfo{}) {
@@ -3333,7 +3339,7 @@ public:
                                      std::move(auth));
     }
 
-    std::optional<ClientResponse> patch(std::string path, std::string body = "",
+    [[nodiscard]] std::optional<ClientResponse> patch(std::string path, std::string body = "",
                                         std::string content_type = "",
                                         std::map<std::string, std::string> headers = {},
                                         AuthInfo auth = AuthInfo{}) {
@@ -3342,42 +3348,42 @@ public:
                                        std::move(auth));
     }
 
-    std::optional<ClientResponse> del(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> del(std::string path,
                                       std::map<std::string, std::string> headers = {},
                                       AuthInfo auth = AuthInfo{}) {
         return forward<&Client::del>(std::move(path), std::move(headers),
                                      std::move(auth));
     }
 
-    std::optional<ClientResponse> head(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> head(std::string path,
                                        std::map<std::string, std::string> headers = {},
                                        AuthInfo auth = AuthInfo{}) {
         return forward<&Client::head>(std::move(path), std::move(headers),
                                       std::move(auth));
     }
 
-    std::optional<ClientResponse> options(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> options(std::string path,
                                           std::map<std::string, std::string> headers = {},
                                           AuthInfo auth = AuthInfo{}) {
         return forward<&Client::options>(std::move(path), std::move(headers),
                                          std::move(auth));
     }
 
-    std::optional<ClientResponse> connect(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> connect(std::string path,
                                           std::map<std::string, std::string> headers = {},
                                           AuthInfo auth = AuthInfo{}) {
         return forward<&Client::connect>(std::move(path), std::move(headers),
                                          std::move(auth));
     }
 
-    std::optional<ClientResponse> trace(std::string path,
+    [[nodiscard]] std::optional<ClientResponse> trace(std::string path,
                                         std::map<std::string, std::string> headers = {},
                                         AuthInfo auth = AuthInfo{}) {
         return forward<&Client::trace>(std::move(path), std::move(headers),
                                        std::move(auth));
     }
 
-    std::optional<ClientResponse> request(
+    [[nodiscard]] std::optional<ClientResponse> request(
         std::string method, std::string path, std::string body = "",
         std::map<std::string, std::string> headers = {},
         std::string content_type = "",
@@ -3388,7 +3394,7 @@ public:
     }
 
     // ---- 表单 / multipart ----
-    std::optional<ClientResponse> post_form(
+    [[nodiscard]] std::optional<ClientResponse> post_form(
         std::string path,
         const std::vector<std::pair<std::string, std::string>>& params,
         std::map<std::string, std::string> headers = {},
@@ -3397,7 +3403,7 @@ public:
                                            std::move(headers), std::move(auth));
     }
 
-    std::optional<ClientResponse> post_multipart(
+    [[nodiscard]] std::optional<ClientResponse> post_multipart(
         std::string path, const FormData& form,
         std::map<std::string, std::string> headers = {},
         AuthInfo auth = AuthInfo{}) {
@@ -3408,7 +3414,7 @@ public:
     // ---- 流式请求 ----
     //
     // 注意：流式请求会占用连接直到流结束。
-    std::optional<ClientResponse> stream(
+    [[nodiscard]] std::optional<ClientResponse> stream(
         std::string path, Client::ChunkCallback cb,
         std::map<std::string, std::string> headers = {},
         AuthInfo auth = AuthInfo{},
@@ -3418,7 +3424,7 @@ public:
                                         std::move(on_open));
     }
 
-    std::optional<ClientResponse> stream_request(
+    [[nodiscard]] std::optional<ClientResponse> stream_request(
         std::string method, std::string path, Client::ChunkCallback cb,
         std::map<std::string, std::string> headers = {},
         AuthInfo auth = AuthInfo{},
@@ -3428,7 +3434,7 @@ public:
                                                 std::move(auth), std::move(on_open));
     }
 
-    std::optional<ClientResponse> stream_sse(
+    [[nodiscard]] std::optional<ClientResponse> stream_sse(
         std::string path,
         std::function<bool(std::string_view, std::string_view)> cb,
         std::map<std::string, std::string> headers = {},
