@@ -501,7 +501,7 @@ int main() {
         const size_t total = 64 * 1024;  // 64KB
         const std::string chunk = "0123456789abcdefghijklmnopqrstuvwxyz";
 
-        res.content_provider(
+        (void)res.content_provider(
             total,
             [chunk](size_t offset, size_t len, auto& sink) {
                 // 契约：给我 [offset, offset+len) 这一段，你把能给的都写进 sink

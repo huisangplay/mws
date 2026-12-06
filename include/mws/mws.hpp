@@ -849,7 +849,7 @@ public:
     }
 
     // 内部：取出（并清空）收尾回调
-    MoveOnlyFn<void(const Req&, Res&)> take_stream_end() const {
+    [[nodiscard]] MoveOnlyFn<void(const Req&, Res&)> take_stream_end() const {
         auto cb = std::move(stream_end_cb_);
         stream_end_cb_ = nullptr;
         return cb;
@@ -2467,7 +2467,7 @@ class Res {
     }
 
     // 判断 Vary 值里是否已经列了某个字段（大小写不敏感）
-    static bool has_vary_token(std::string_view vary_value,
+    [[nodiscard]] static bool has_vary_token(std::string_view vary_value,
                                std::string_view field) {
         size_t pos = 0;
         while (pos <= vary_value.size()) {
@@ -3497,7 +3497,7 @@ class Res {
     //
     // 返回值：是否成功发送（false 表示响应已发出，跳过）
     template <typename Provider>
-    bool content_provider(size_t total_size, Provider&& provider,
+    [[nodiscard]] bool content_provider(size_t total_size, Provider&& provider,
                           std::string_view content_type = mime::OCTET) {
         if (!r_) return false;
         if (aborted()) { sent_.store(true, std::memory_order_release); return false; }
@@ -5670,7 +5670,7 @@ public:
     //   api.get("/users", handler);
     //
     // 注意：定义在 Server 之后（返回类型 RouteGroup 必须完整）。
-    RouteGroup group(std::string prefix);
+    [[nodiscard]] RouteGroup group(std::string prefix);
 
     // ---- 切面：挂到单个路由上 ----
     //
@@ -7928,7 +7928,7 @@ private:
     //   "/api/*"        匹配 "/api/..." 的所有路径
     //   "/user/:id"     匹配 "/user/123"（:id 匹配一段）
     //   "/exact"        只匹配完全相同的
-    static bool match_pattern(std::string_view pattern, std::string_view url) {
+    [[nodiscard]] static bool match_pattern(std::string_view pattern, std::string_view url) {
         // url 可能带 query，先剥掉
         if (auto q = url.find('?'); q != std::string_view::npos) {
             url = url.substr(0, q);
@@ -7978,7 +7978,7 @@ public:
     //   "/api" + "/v1"  -> "/api/v1"
     //   "/api" + ""     -> "/api"
     //   "/api" + "/"    -> "/api"
-    static std::string join(std::string_view base, std::string_view sub) {
+    [[nodiscard]] static std::string join(std::string_view base, std::string_view sub) {
         if (sub.empty() || sub == "/") return std::string(base);
         std::string out(base);
         if (out.empty()) {
@@ -7993,11 +7993,11 @@ public:
     }
 
     // ---- 嵌套分组 ----
-    RouteGroup group(std::string sub) {
+    [[nodiscard]] RouteGroup group(std::string sub) {
         return RouteGroup(srv_, join(prefix_, sub));
     }
 
-    std::string prefix() const { return prefix_; }
+    [[nodiscard]] std::string prefix() const { return prefix_; }
 
     // ---- 注册路由（自动加前缀）----
     //

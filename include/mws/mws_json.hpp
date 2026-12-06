@@ -1985,7 +1985,7 @@ inline void json_read(const JsonValue& j, T& out) {
             "  方案 1（推荐，任何编译器都可用）：为该类型提供自由函数（ADL 可找到）：\n"
             "      inline void from_json(const mws::json::JsonValue& j, YourType& v) { ... }\n"
             "    ⚠️ 该函数必须放在 YourType 所在的命名空间里（ADL 规则）。\n"
-            "  方案 2：改用 mws::json::JsonValue 手工读取（.find() / .as_int() 等）。\n"
+              "  方案 2：改用 mws::json::JsonValue 手工读取（.find() / .as_number() 等）。\n"
             "  方案 3：使用 C++26 原生反射 —— 要求编译器支持且开启反射\n"
             "    （GCC 16+ 需加 -freflection；当前构建 MWS_HAS_CPP26_REFLECTION = "
 #if MWS_HAS_CPP26_REFLECTION

@@ -140,11 +140,11 @@ public:
     // ---- 构造 ----
     explicit Rule(Kind k) : kind_(k) {}
 
-    static Rule any() { return Rule(Kind::Any); }
-    static Rule integer() { return Rule(Kind::Int); }
-    static Rule number() { return Rule(Kind::Double); }
-    static Rule boolean() { return Rule(Kind::Bool); }
-    static Rule text() { return Rule(Kind::String); }
+    [[nodiscard]] static Rule any() { return Rule(Kind::Any); }
+    [[nodiscard]] static Rule integer() { return Rule(Kind::Int); }
+    [[nodiscard]] static Rule number() { return Rule(Kind::Double); }
+    [[nodiscard]] static Rule boolean() { return Rule(Kind::Bool); }
+    [[nodiscard]] static Rule text() { return Rule(Kind::String); }
 
     // ---- 通用约束 ----
 
@@ -630,11 +630,11 @@ private:
 // ===========================================================================
 // 规则构造的便捷函数
 // ===========================================================================
-inline Rule req_any() { return Rule::any(); }
-inline Rule req_i() { return Rule::integer(); }
-inline Rule req_d() { return Rule::number(); }
-inline Rule req_b() { return Rule::boolean(); }
-inline Rule req_s() { return Rule::text(); }
+[[nodiscard]] inline Rule req_any() { return Rule::any(); }
+[[nodiscard]] inline Rule req_i() { return Rule::integer(); }
+[[nodiscard]] inline Rule req_d() { return Rule::number(); }
+[[nodiscard]] inline Rule req_b() { return Rule::boolean(); }
+[[nodiscard]] inline Rule req_s() { return Rule::text(); }
 
 // ===========================================================================
 // Validator —— 校验结果

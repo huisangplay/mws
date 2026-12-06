@@ -229,7 +229,7 @@ struct ClientResponse {
 
     // 反序列化 JSON（失败抛异常）
     template <typename T>
-    T parse_json() const { return detail::from_json<T>(body); }
+    [[nodiscard]] T parse_json() const { return detail::from_json<T>(body); }
 
     // 反序列化 JSON（失败返回 nullopt，不抛异常）
     //
@@ -648,10 +648,10 @@ class Client {
 public:
     using Auth = AuthInfo;
 
-    static AuthInfo basic(std::string u, std::string p) {
+    [[nodiscard]] static AuthInfo basic(std::string u, std::string p) {
         return {AuthType::basic, std::move(u), std::move(p), {}};
     }
-    static AuthInfo bearer(std::string t) {
+    [[nodiscard]] static AuthInfo bearer(std::string t) {
         return {AuthType::bearer, {}, {}, std::move(t)};
     }
 
@@ -832,7 +832,7 @@ public:
 
     const std::string& base_url() const { return base_url_; }
     const std::string& host() const { return host_; }
-    int port() const { return port_; }
+    [[nodiscard]] int port() const { return port_; }
 
     // 当前 origin（"host:port"）—— 判断「是不是同一个服务」用
     [[nodiscard]] std::string origin() const {
@@ -1230,7 +1230,7 @@ public:
         return *this;
     }
 
-    bool keep_alive() const { return pool_mode_; }
+    [[nodiscard]] bool keep_alive() const { return pool_mode_; }
 
     // 池模式下的连接统计（调试 / 监控用）
     struct PoolStats {
@@ -1239,7 +1239,7 @@ public:
         int reused = 0;      // 累计复用连接数
         int closed = 0;      // 累计关闭连接数
     };
-    PoolStats pool_stats() const {
+    [[nodiscard]] PoolStats pool_stats() const {
         std::lock_guard<std::mutex> lk(pool_mtx_);
         return {(int)free_socks_.size(), created_, reused_, closed_};
     }

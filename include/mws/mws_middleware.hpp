@@ -74,7 +74,7 @@ struct CorsOptions {
 };
 
 // 把字符串列表拼成 "a, b, c"
-inline std::string join_headers(const std::vector<std::string>& v) {
+[[nodiscard]] inline std::string join_headers(const std::vector<std::string>& v) {
     std::string out;
     for (size_t i = 0; i < v.size(); ++i) {
         if (i) out += ", ";
@@ -108,7 +108,7 @@ inline void cors_preflight_headers(Res& res, const CorsOptions& o,
 // 注意：allow_origins 里有 "*" 时**不**允许带凭据
 // （浏览器规范：Access-Control-Allow-Origin: * 和 Allow-Credentials: true
 //   不能同时出现）。
-inline bool cors_origin_allowed(const CorsOptions& o, std::string_view origin) {
+[[nodiscard]] inline bool cors_origin_allowed(const CorsOptions& o, std::string_view origin) {
     if (o.allow_origins.empty()) return false;
     if (origin.empty()) return false;
 

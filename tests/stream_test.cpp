@@ -50,7 +50,7 @@ int main() {
     // ---- Content Provider ----
     srv.get("/provider", [](const Req&, Res& res) {
         // 假装是个 10000 字节的虚拟文件
-        res.content_provider(10000, [](size_t offset, size_t len, auto& sink) {
+        (void)res.content_provider(10000, [](size_t offset, size_t len, auto& sink) {
             size_t n = len < 1000 ? len : 1000;
             std::string data(n, 'X');
             sink.write(data.data(), data.size());
