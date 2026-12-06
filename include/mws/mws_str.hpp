@@ -657,6 +657,54 @@ inline void cookie_encode_into(std::string& out, std::string_view s) {
     }
 }
 
+// ===========================================================================
+// Cookie 查找
+// ===========================================================================
+//
+// 在 Cookie 请求头里找某个 cookie 的值。
+//
+//   Cookie: session=abc; theme=dark
+//   find_cookie(header, "session", val)  ->  true, val == "abc"
+//
+// ⚠️ 必须按「name=value」的**整段**匹配，不能用简单的 find(name) ——
+//    否则 find_cookie(header, "sess") 会匹配到 "session=abc"。
+//
+// ⚠️ 为什么单独抽成函数？
+//
+//    Req::cookie() 和 Req::has_cookie() 需要**完全相同**的匹配规则
+//    —— 否则两个方法的答案会不一致（比如 cookie() 找不到，
+//    has_cookie() 却说找到了）。
+//
+//    以前这两处各写了一遍解析循环 —— 改一处忘了另一处就会分叉。
+//
+// 返回 true = 找到了（val 被填上）；false = 没找到（val 不动）。
+// ===========================================================================
+inline bool find_cookie(std::string_view cookie_header,
+                        std::string_view name,
+                        std::string_view& out_value) {
+    size_t pos = 0;
+    while (pos < cookie_header.size()) {
+        // 找到下一个 ';' 的位置
+        size_t semi = cookie_header.find(';', pos);
+        if (semi == std::string_view::npos) semi = cookie_header.size();
+
+        // 这一段是 "name=value"
+        std::string_view pair = cookie_header.substr(pos, semi - pos);
+
+        size_t eq = pair.find('=');
+        if (eq != std::string_view::npos) {
+            std::string_view key = trim(pair.substr(0, eq));
+            if (key == name) {
+                out_value = trim(pair.substr(eq + 1));
+                return true;
+            }
+        }
+
+        pos = semi + 1;
+    }
+    return false;
+}
+
 // 注意：这里**没有** cookie_encode / cookie_encode_name ——
 // 那两个只是 cookie_encode_into 的包装（一个多一层字符串拷贝，
 // 一个更是纯粹的别名），但全仓库没有任何地方调用它们。

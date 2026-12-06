@@ -1010,6 +1010,50 @@ inline void add_empty_key_error(std::vector<ConfigError>* errors_out,
     });
 }
 
+// 解析一行 "key=value"
+//
+// ⚠️ 为什么单独抽出来？
+//
+//   .env 解析器和 INI 解析器都要做同一件事：
+//     1. 找 '='
+//     2. 没有 '=' -> 记错误，跳过
+//     3. 切分并 trim
+//     4. 键名为空 -> 记错误，跳过
+//     5. 处理值（去引号 / 去行尾注释）
+//
+//   以前两边各写一遍 —— 改一处忘了另一处，
+//   两个格式的「同一行」就会解析出不同的结果。
+//
+// 返回 true = 解析成功（key / value 被填上）。
+// 返回 false = 这一行无效（错误已记录到 errors_out）。
+//
+// strip_comment：要不要去掉行尾的 '#' 注释。
+//   .env  -> true  （"KEY=value # 注释" -> "value"）
+//   INI   -> false （INI 的值可能含 '#'）
+inline bool parse_config_kv(std::string_view line, int line_no,
+                             bool strip_comment,
+                             std::vector<ConfigError>* errors_out,
+                             std::string_view& out_key,
+                             std::string_view& out_value) {
+    size_t eq = line.find('=');
+    if (eq == std::string_view::npos) {
+        add_missing_eq_error(errors_out, line_no, line, "缺少 '='");
+        return false;
+    }
+
+    std::string_view key = mws::detail::trim(line.substr(0, eq));
+    std::string_view val = mws::detail::trim(line.substr(eq + 1));
+
+    if (key.empty()) {
+        add_empty_key_error(errors_out, line_no);
+        return false;
+    }
+
+    out_key = key;
+    out_value = normalize_config_value(val, strip_comment);
+    return true;
+}
+
 }  // namespace detail
 
 // 从环境变量构造。
@@ -1067,29 +1111,19 @@ inline void add_empty_key_error(std::vector<ConfigError>* errors_out,
             line = mws::detail::trim(line.substr(7));
         }
 
-        size_t eq = line.find('=');
-        if (eq == std::string_view::npos) {
-            detail::add_missing_eq_error(errors_out, line_no, line, "缺少 '='");
-            return true;
-        }
-
-        std::string_view key = mws::detail::trim(line.substr(0, eq));
-        std::string_view val = mws::detail::trim(line.substr(eq + 1));
-
-        if (key.empty()) {
-            detail::add_empty_key_error(errors_out, line_no);
-            return true;
-        }
-
         // .env 特有：行尾 # 注释（引号外）
-        val = detail::normalize_config_value(val, /*strip_comment=*/true);
+        // strip_comment=true
+        std::string_view key, val;
+        if (!detail::parse_config_kv(line, line_no, /*strip_comment=*/true,
+                                     errors_out, key, val)) {
+            return true;
+        }
         src.emplace(std::string(key), std::string(val));
         return true;
     });
 
     return src;
 }
-
 // 从 .env 文件读取
 //
 // ⚠️ 文件不存在不算错误（返回空 Source）——
@@ -1141,23 +1175,13 @@ inline void add_empty_key_error(std::vector<ConfigError>* errors_out,
             return true;
         }
 
-        size_t eq = line.find('=');
-        if (eq == std::string_view::npos) {
-            detail::add_missing_eq_error(errors_out, line_no, line, "缺少 '='");
-            return true;
-        }
-
-        std::string_view key = mws::detail::trim(line.substr(0, eq));
-        std::string_view val = mws::detail::trim(line.substr(eq + 1));
-
-        if (key.empty()) {
-            detail::add_empty_key_error(errors_out, line_no);
-            return true;
-        }
-
         // INI 不做行尾 # 注释（strip_comment=false）——
         // 和 .env 的差异是**有意**的：INI 的值可能含 '#'。
-        val = detail::normalize_config_value(val, /*strip_comment=*/false);
+        std::string_view key, val;
+        if (!detail::parse_config_kv(line, line_no, /*strip_comment=*/false,
+                                     errors_out, key, val)) {
+            return true;
+        }
 
         std::string k(key);
         std::string v(val);

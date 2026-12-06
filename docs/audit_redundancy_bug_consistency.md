@@ -207,6 +207,27 @@ keep-alive 超时」。
 
 **修复**：抽成 `detail::write_range_not_satisfiable(res, total_size)`。
 
+### 5. `Req::cookie()` / `Req::has_cookie()` 解析逻辑重复
+
+两个方法各写了一遍完整的 Cookie 解析循环。
+
+> ⚠️ 风险：两个方法必须用**完全相同**的匹配规则 ——
+> 否则 `cookie("sess")` 找不到，但 `has_cookie("sess")` 说找到了。
+
+**修复**：抽成 `detail::find_cookie(header, name, out_value)`
+（放在 `mws_str.hpp`，和 `cookie_encode_into` 作伴）。
+
+### 6. `.env` / INI 解析器的 key=value 解析重复
+
+两个解析器都要做同一套事：找 `'='` -> 切分 -> trim -> 检查空键 -> 处理值。
+只有「要不要去行尾 `#` 注释」不同。
+
+> ⚠️ 风险：改一处忘了另一处 ->
+> 同一个 `KEY=value` 在 .env 和 INI 里解析出不同结果。
+
+**修复**：抽成 `detail::parse_config_kv(line, line_no, strip_comment, ...)`，
+差异用 `strip_comment` 参数表达。
+
 ---
 
 ## 三、不一致（已修正）

@@ -1056,47 +1056,19 @@ public:
         std::string_view header = r_->getHeader("cookie");
         if (header.empty()) return {};
 
-        size_t pos = 0;
-        while (pos < header.size()) {
-            // 找到下一个 ';' 的位置
-            size_t semi = header.find(';', pos);
-            if (semi == std::string_view::npos) semi = header.size();
-
-            // 这一段是 "name=value"
-            std::string_view pair = header.substr(pos, semi - pos);
-
-            size_t eq = pair.find('=');
-            if (eq != std::string_view::npos) {
-                std::string_view key = detail::trim(pair.substr(0, eq));
-                std::string_view val = detail::trim(pair.substr(eq + 1));
-                if (key == name) return val;
-            }
-
-            pos = semi + 1;
-        }
-        return {};
+        // ⚠️ 解析规则见 detail::find_cookie() —— cookie() 和 has_cookie()
+        //    必须用**同一套**规则（否则两个方法的答案会不一致）。
+        std::string_view val;
+        if (!detail::find_cookie(header, name, val)) return {};
+        return val;
     }
 
     [[nodiscard]] bool has_cookie(std::string_view name) const {
         std::string_view header = r_->getHeader("cookie");
         if (header.empty()) return false;
 
-        // 必须按「name=value」的整段匹配，不能用简单的 find(name) ——
-        // 否则 has_cookie("sess") 会匹配到 "session=abc"。
-        size_t pos = 0;
-        while (pos < header.size()) {
-            size_t semi = header.find(';', pos);
-            if (semi == std::string_view::npos) semi = header.size();
-
-            std::string_view pair = header.substr(pos, semi - pos);
-            size_t eq = pair.find('=');
-            if (eq != std::string_view::npos) {
-                if (detail::trim(pair.substr(0, eq)) == name) return true;
-            }
-
-            pos = semi + 1;
-        }
-        return false;
+        std::string_view val;
+        return detail::find_cookie(header, name, val);
     }
 
     // =========================================================================
