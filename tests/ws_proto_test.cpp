@@ -212,7 +212,7 @@ int main() {
         cli.timeout(std::chrono::milliseconds(3000));
         cli.deflate(true);
         check(cli.connect(), "deflate2: connect ok", cli.last_error());
-        cli.recv(std::chrono::milliseconds(2000));   // ready
+        (void)cli.recv(std::chrono::milliseconds(2000));   // ready
 
         bool all_ok = true;
         for (int i = 0; i < 10; ++i) {
@@ -233,7 +233,7 @@ int main() {
         check(cli.connect(), "nocompress: connect ok", cli.last_error());
         check(!cli.deflate_active(), "nocompress: 未启用压缩");
 
-        cli.recv(std::chrono::milliseconds(2000));
+        (void)cli.recv(std::chrono::milliseconds(2000));
         check(cli.send_text("plain"), "nocompress: send ok");
         auto r = cli.recv(std::chrono::milliseconds(2000));
         check(r && r->payload == "echo:plain", "nocompress: 内容正确",

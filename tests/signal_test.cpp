@@ -151,6 +151,48 @@ int main() {
         CHECK(runs.load() == 0, "reset() 之后回调不再执行");
     }
 
+    // =====================================================================
+    SECTION("7. on_shutdown() 的返回值被丢弃时，回调仍然有效");
+    //
+    // ⚠️ 回归用例 —— 这里曾经有一个**静默失效**的 bug：
+    //
+    //   on_shutdown(fn) 内部是：
+    //       return ShutdownGuard(std::move(fn));
+    //
+    //   如果调用方**丢弃返回值**（很常见）：
+    //       on_shutdown([&]{ srv.stop(); });
+    //
+    //   临时 ShutdownGuard 在语句结束时就析构了 ->
+    //   析构函数调 reset() -> 取消注册信号处理器 ->
+    //   **Ctrl+C 的时候回调根本不会跑**。
+    //
+    //   而且编译器只会给个 unused-result 警告（如果加了 nodiscard），
+    //   不加的话连警告都没有 —— 静默失效，最难查的那种。
+    //
+    // 现在的语义：
+    //   * 丢弃返回值 -> 回调**依然有效**（析构不会注销）
+    //   * 保存返回值 -> 需要显式 guard.reset() 才注销
+    {
+        std::atomic<int> runs{0};
+
+        // 故意丢弃返回值 —— 模拟「用户忘了保存」
+        (void)signal::on_shutdown([&] { ++runs; });
+        signal::ShutdownGuard::trigger();
+        CHECK(runs.load() == 1,
+              "丢弃 on_shutdown() 返回值时，回调依然会执行（不能被临时对象注销）");
+
+        // 显式保存返回值 —— 正常用法
+        std::atomic<int> runs2{0};
+        auto guard = signal::on_shutdown([&] { ++runs2; });
+        signal::ShutdownGuard::trigger();
+        CHECK(runs2.load() == 1, "保存返回值时，回调正常执行");
+
+        // 显式 reset() 后回调应该被注销
+        guard.reset();
+        signal::ShutdownGuard::trigger();
+        CHECK(runs2.load() == 1, "显式 reset() 之后回调不再执行");
+    }
+
     std::printf("\n通过 %d, 失败 %d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

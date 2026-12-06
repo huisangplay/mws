@@ -303,7 +303,7 @@ inline ApiError expectation_failed(std::string message) {
 }
 
 // ⚠️ 名字和 Res::unprocessable_entity 对齐（HTTP 规范里的正式叫法）。
-//    旧名 Err::unprocessable 保留为别名 —— 见下方。
+//    旧名 Err::unprocessable 保留为别名 —— 见下方（已废弃）。
 inline ApiError unprocessable_entity(std::string code, std::string message) {
     return make(422, std::move(code), std::move(message));
 }
@@ -348,7 +348,7 @@ inline ApiError header_fields_too_large(std::string message) {
 }
 
 // ⚠️ 名字和 Res::internal_error 对齐。
-//    旧名 Err::internal 保留为别名。
+//    旧名 Err::internal 保留为别名 —— 见下方（已废弃）。
 inline ApiError internal_error(std::string code, std::string message) {
     return make(500, std::move(code), std::move(message));
 }

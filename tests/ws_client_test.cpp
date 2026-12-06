@@ -97,7 +97,7 @@ int main() {
         ws::WsClient cli("ws://127.0.0.1:" + std::to_string(PORT) + "/ws");
         cli.timeout(std::chrono::milliseconds(3000));
         check(cli.connect(), "bin: connect ok", cli.last_error());
-        cli.recv(std::chrono::milliseconds(1000));   // welcome
+        (void)cli.recv(std::chrono::milliseconds(1000));   // welcome
 
         check(cli.send_text("binary"), "bin: trigger send");
         auto m = cli.recv(std::chrono::milliseconds(2000));
@@ -116,7 +116,7 @@ int main() {
         ws::WsClient cli("ws://127.0.0.1:" + std::to_string(PORT) + "/ws");
         cli.timeout(std::chrono::milliseconds(3000));
         check(cli.connect(), "big: connect ok", cli.last_error());
-        cli.recv(std::chrono::milliseconds(1000));
+        (void)cli.recv(std::chrono::milliseconds(1000));
 
         std::string big(70000, 'x');   // > 65535，走 64 位长度
         check(cli.send_text(big), "big: send ok");
@@ -154,7 +154,7 @@ int main() {
         ws::WsClient cli("ws://127.0.0.1:" + std::to_string(PORT) + "/ws");
         cli.timeout(std::chrono::milliseconds(3000));
         check(cli.connect(), "ping: connect ok", cli.last_error());
-        cli.recv(std::chrono::milliseconds(1000));
+        (void)cli.recv(std::chrono::milliseconds(1000));
 
         // 发 ping（服务端应该自动回 pong）
         check(cli.send_ping("hi"), "ping: send ok");
@@ -174,7 +174,7 @@ int main() {
         ws::WsClient cli("ws://127.0.0.1:" + std::to_string(PORT) + "/ws");
         cli.timeout(std::chrono::milliseconds(3000));
         check(cli.connect(), "close: connect ok", cli.last_error());
-        cli.recv(std::chrono::milliseconds(1000));
+        (void)cli.recv(std::chrono::milliseconds(1000));
 
         cli.close(1000, "bye");
         check(cli.closed(), "close: client marked closed");
@@ -209,7 +209,7 @@ int main() {
                 ws::WsClient cli("ws://127.0.0.1:" + std::to_string(PORT) + "/ws");
                 cli.timeout(std::chrono::milliseconds(3000));
                 if (!cli.connect()) return;
-                cli.recv(std::chrono::milliseconds(1000));
+                (void)cli.recv(std::chrono::milliseconds(1000));
                 if (!cli.send_text("concurrent")) return;
                 auto m = cli.recv(std::chrono::milliseconds(2000));
                 if (m && m->payload == "echo: concurrent") ok.fetch_add(1);

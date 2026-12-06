@@ -10,13 +10,23 @@
 //       mws::Server srv;
 //       srv.get("/", [](const mws::Req&, mws::Res& res) { res.text("hi"); });
 //
-//       mws::signal::on_shutdown([&]{
+//       auto guard = mws::signal::on_shutdown([&]{
 //           srv.stop();          // 关闭监听 + 停线程池
 //           std::puts("bye");
 //       });
 //
 //       srv.run("0.0.0.0", 8080);
 //   }
+//
+// ⚠️ 关于返回值：
+//   返回的 ShutdownGuard 是一个「可以显式注销回调」的句柄。
+//   * 丢弃返回值（写成 on_shutdown(fn);）-> 回调**依然有效**
+//   * 保存返回值 -> 需要显式 guard.reset() 才注销
+//
+//   ⚠️ 曾经有个 bug：丢弃返回值时临时 guard 立刻析构 ->
+//     析构里注销了回调 -> **Ctrl+C 时回调根本不跑**，
+//     而且没有任何编译错误。现在这个坑已经堵上了
+//     （见 on_shutdown() 的详细注释和回归用例 7）。
 //
 // 支持：
 //   * Windows  : Ctrl+C (SIGINT) / Ctrl+Break (SIGTERM) / 关闭窗口
@@ -95,6 +105,14 @@ inline std::atomic<unsigned> g_generation{0};
 inline std::atomic<bool> g_running{false};
 // 这一代是否已经跑过（只关心 g_generation 的那一位）
 inline std::atomic<bool> g_ran{false};
+
+// ---- 注册序号 ----
+//
+// 每次 set() / on_shutdown() 都会拿到一个新的序号。
+// ShutdownGuard 记住自己注册时的序号，析构时只有
+// 「当前序号 == 我的序号」才真的注销回调 ——
+// 这样「A 之后又被 B 覆盖了」时，A 的析构不会误伤 B。
+inline std::atomic<uint64_t> g_reg_seq{0};
 
 #if defined(_WIN32)
 inline HANDLE g_event = nullptr;
@@ -179,6 +197,31 @@ inline void run_callback() {
     (void)gen;
 }
 
+// Windows 控制台控制处理器。
+//
+// ⚠️ 放在 detail 里（而不是 ShutdownGuard 的私有静态）——
+//    on_shutdown() 也需要注册它，而 on_shutdown 是自由函数，
+//    访问不了 ShutdownGuard 的私有成员。
+#if defined(_WIN32)
+inline BOOL WINAPI ctrl_handler(DWORD type) {
+    switch (type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_triggered.store(true, std::memory_order_release);
+            // 直接在控制台线程执行清理：
+            // Windows 给控制台处理函数的时间很短（约 5 秒），
+            // 这里只做「标记 + 执行回调」，复杂的清理交给回调自己。
+            run_callback();
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#endif
+
 inline void ensure_platform_init() {
 #if defined(_WIN32)
     static std::once_flag once;
@@ -209,7 +252,7 @@ public:
     ShutdownGuard(const ShutdownGuard&) = delete;
     ShutdownGuard& operator=(const ShutdownGuard&) = delete;
 
-    ~ShutdownGuard() { reset(); }
+    ~ShutdownGuard() { reset_internal(false); }
 
     void set(std::function<void()> fn) {
         detail::ensure_platform_init();
@@ -217,6 +260,9 @@ public:
             std::lock_guard<std::mutex> lk(detail::g_mtx);
             detail::g_callback = std::move(fn);
         }
+        // 记住「我注册的是哪一次」—— 析构时据此判断该不该注销
+        my_seq_ = detail::g_reg_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+
         // 递增代次 -> 允许新注册的回调再执行一次
         // （否则第一次触发之后，后续的 set() 注册的回调永远不会跑）
         //
@@ -241,7 +287,7 @@ public:
 #if defined(_WIN32)
         // Windows 的 SetConsoleCtrlHandler 是唯一能优雅处理 Ctrl+C 的方式。
         // std::signal 在 Windows 上对 SIGINT 的支持很不靠谱（进程可能直接被杀）。
-        ::SetConsoleCtrlHandler(&ctrl_handler, TRUE);
+        ::SetConsoleCtrlHandler(&detail::ctrl_handler, TRUE);
 #else
         struct sigaction sa;
         sa.sa_handler = &detail::handler;
@@ -253,18 +299,45 @@ public:
 #endif
     }
 
+    // 显式注销回调
+    //
+    // ⚠️ 析构和显式调用的语义**不同**：
+    //
+    //   析构   -> reset_internal(false) -> 只在「回调还是我注册的」时才注销
+    //   显式   -> reset_internal(true)  -> 无条件注销当前回调
+    //
+    //   为什么？
+    //   on_shutdown() 返回的 guard **不持有注册所有权**（my_seq_ == 0），
+    //   因为「丢弃返回值」和「保存返回值」在语法上无法区分 ——
+    //   靠析构隐式注销的话，丢弃返回值就等于「注册完立刻注销」，
+    //   这正是原来的 bug（回归用例 7）。
     void reset() {
-#if defined(_WIN32)
-        ::SetConsoleCtrlHandler(&ctrl_handler, FALSE);
-#else
-        struct sigaction sa;
-        sa.sa_handler = SIG_DFL;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = 0;
-        ::sigaction(SIGINT, &sa, nullptr);
-        ::sigaction(SIGTERM, &sa, nullptr);
-        ::sigaction(SIGHUP, &sa, nullptr);
-#endif
+        reset_internal(true);
+    }
+
+    void reset_internal(bool explicit_call) {
+        if (!explicit_call) {
+            // my_seq_ == 0 -> 这个 guard 不拥有注册权
+            //（默认构造，或 on_shutdown() 返回的那种）
+            if (my_seq_ == 0) return;
+            // 当前回调已经不是「我注册的那个」了 —— 别人覆盖过了，我不管。
+            if (detail::g_reg_seq.load(std::memory_order_acquire) != my_seq_) {
+                my_seq_ = 0;
+                return;
+            }
+            my_seq_ = 0;
+        }
+
+        // ⚠️ 这里**只清回调**，不撤信号处理器。
+        //
+        // 原因（回归用例 7）：
+        //   如果 reset() 连信号处理器一起撤了，
+        //   那「回调还在、但 Ctrl+C 已经不管用了」——
+        //   回调永远不会被触发，静默失效，最难查。
+        //
+        //   现在只清 g_callback：
+        //     * 丢弃返回值 -> 回调保持有效（析构时 my_seq_ == 0，什么都不做）
+        //     * 保存返回值   -> 显式 guard.reset() 才注销
         {
             std::lock_guard<std::mutex> lk(detail::g_mtx);
             detail::g_callback = nullptr;
@@ -288,30 +361,74 @@ public:
     }
 
 private:
-#if defined(_WIN32)
-    static BOOL WINAPI ctrl_handler(DWORD type) {
-        switch (type) {
-            case CTRL_C_EVENT:
-            case CTRL_BREAK_EVENT:
-            case CTRL_CLOSE_EVENT:
-            case CTRL_LOGOFF_EVENT:
-            case CTRL_SHUTDOWN_EVENT:
-                detail::g_triggered.store(true, std::memory_order_release);
-                // 直接在控制台线程执行清理：
-                // Windows 给控制台处理函数的时间很短（约 5 秒），
-                // 这里只做「标记 + 执行回调」，复杂的清理交给回调自己。
-                detail::run_callback();
-                return TRUE;
-            default:
-                return FALSE;
-        }
-    }
-#endif
+
+    // 我注册时的序号（0 = 没注册过）
+    //
+    // ⚠️ on_shutdown() 返回的 guard **故意不设这个值** ——
+    //   这样「丢弃返回值」时临时 guard 析构不会注销回调。
+    //   （这正是原来的 bug —— 见 on_shutdown() 的注释。）
+    uint64_t my_seq_ = 0;
 };
 
 // 便捷函数：注册退出回调
-inline ShutdownGuard on_shutdown(std::function<void()> fn) {
-    return ShutdownGuard(std::move(fn));
+//
+// 用法：
+//   auto guard = on_shutdown([&]{ srv.stop(); });
+//
+// ⚠️ **返回值要保存** ——
+//
+// 曾经的 bug（回归用例 7）：
+//   丢掉返回值时，临时 ShutdownGuard 立刻析构 ->
+//   回调被注销 -> **Ctrl+C 时回调根本不跑**，
+//   而且没有任何编译错误，只是「优雅退级」悄悄没了。
+//
+// 现在怎么保证不会踩坑：
+//   1. 返回值标了 [[nodiscard]] -> 编译器会警告
+//   2. 丢弃返回值**不会**让回调失效
+//      （返回的 guard 不持有「注册所有权」-> 析构时什么都不做）
+//   3. 想注销回调时显式调 guard.reset()
+//
+// 设计取舍：
+//   回调存在静态存储里（进程级），guard 只是「一个可以注销回调的句柄」。
+//   这样「注册」和「存活」解耦 ——
+//   用户不保存 guard 也能正常工作（回调一直有效，直到进程退出）。
+//
+//   为什么不让 guard 析构时自动注销？
+//   因为「丢弃返回值」和「保存返回值」在语法上无法区分
+//   （都是构造一个 ShutdownGuard）——
+//   靠析构隐式注销的话，丢弃返回值就等于「注册完立刻注销」，
+//   这正是原来的 bug。
+//   显式 reset() 没有这个歧义。
+[[nodiscard]] inline ShutdownGuard on_shutdown(std::function<void()> fn) {
+    // ⚠️ 走自己的注册路径，不经过 set() ——
+    //   set() 会把序号记到 guard 上（my_seq_），
+    //   那样 guard 析构时就会注销回调 —— 正是我们要避免的。
+    detail::ensure_platform_init();
+    {
+        std::lock_guard<std::mutex> lk(detail::g_mtx);
+        detail::g_callback = std::move(fn);
+    }
+    detail::g_reg_seq.fetch_add(1, std::memory_order_acq_rel);
+    detail::g_generation.fetch_add(1, std::memory_order_acq_rel);
+    if (!detail::g_running.load(std::memory_order_acquire)) {
+        detail::g_ran.store(false, std::memory_order_release);
+    }
+
+#if defined(_WIN32)
+    ::SetConsoleCtrlHandler(&detail::ctrl_handler, TRUE);
+#else
+    struct sigaction sa;
+    sa.sa_handler = &detail::handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
+    ::sigaction(SIGHUP, &sa, nullptr);
+#endif
+
+    // 返回一个「不持有所有权」的 guard：
+    // my_seq_ == 0 -> 析构时什么都不做（不会误注销回调）
+    return ShutdownGuard();
 }
 
 }  // namespace signal

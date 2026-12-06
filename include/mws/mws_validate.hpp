@@ -247,8 +247,8 @@ public:
 
     // ---- 内部 ----
     Kind kind() const { return kind_; }
-    bool is_required() const { return required_; }
-    bool has_default() const { return has_default_; }
+    [[nodiscard]] bool is_required() const { return required_; }
+    [[nodiscard]] bool has_default() const { return has_default_; }
     const std::string& default_value() const { return default_value_; }
 
     // 执行校验
@@ -725,7 +725,7 @@ public:
     //
     // 现在 ok() 会先检查「跑过没有」，没跑就跑一次。
     // 显式调 run() 仍然支持（而且是幂等的）。
-    bool ok() const {
+    [[nodiscard]] bool ok() const {
         const_cast<Validator*>(this)->ensure_run();
         return errors_.empty();
     }
@@ -738,19 +738,19 @@ public:
         return errors_;
     }
 
-    size_t error_count() const {
+    [[nodiscard]] size_t error_count() const {
         const_cast<Validator*>(this)->ensure_run();
         return errors_.size();
     }
 
     // 第一条错误信息（没有错误时返回空）
-    std::string first_error() const {
+    [[nodiscard]] std::string first_error() const {
         if (errors_.empty()) return {};
         return errors_.front().message;
     }
 
     // 第一条错误的字段名
-    std::string first_field() const {
+    [[nodiscard]] std::string first_field() const {
         if (errors_.empty()) return {};
         return errors_.front().field;
     }
@@ -767,7 +767,7 @@ public:
     //      res.fail(v.to_api_error());     // <- 推荐
     //    或者如果你就是想自己拼：
     //      res.json_raw(v.error_json());   // <- 裸数组，不走 envelope
-    std::string error_json() const {
+    [[nodiscard]] std::string error_json() const {
         std::string out = "[";
         for (size_t i = 0; i < errors_.size(); ++i) {
             if (i) out += ",";
@@ -809,7 +809,7 @@ public:
     }
 
     // 错误文本（人读）
-    std::string error_text() const {
+    [[nodiscard]] std::string error_text() const {
         std::string out;
         for (size_t i = 0; i < errors_.size(); ++i) {
             if (i) out += "; ";
@@ -824,30 +824,30 @@ public:
     //
     // 校验通过后取值。key 是 "query.page" 这种全路径。
     // 取不到（没校验过 / 校验失败）返回空。
-    std::string get(std::string_view key) const {
+    [[nodiscard]] std::string get(std::string_view key) const {
         auto it = values_.find(std::string(key));
         if (it == values_.end()) return {};
         return it->second;
     }
 
-    std::optional<int> get_int(std::string_view key) const {
+    [[nodiscard]] std::optional<int> get_int(std::string_view key) const {
         return detail::num::parse_int<int>(get(key));
     }
 
-    std::optional<long long> get_ll(std::string_view key) const {
+    [[nodiscard]] std::optional<long long> get_ll(std::string_view key) const {
         return detail::num::parse_int<long long>(get(key));
     }
 
-    std::optional<double> get_double(std::string_view key) const {
+    [[nodiscard]] std::optional<double> get_double(std::string_view key) const {
         return detail::num::parse_double(get(key));
     }
 
-    std::optional<bool> get_bool(std::string_view key) const {
+    [[nodiscard]] std::optional<bool> get_bool(std::string_view key) const {
         return detail::parse_bool(get(key));
     }
 
     // 是否有这个字段（且校验通过）
-    bool has(std::string_view key) const {
+    [[nodiscard]] bool has(std::string_view key) const {
         auto it = values_.find(std::string(key));
         return it != values_.end() && !it->second.empty();
     }
@@ -954,7 +954,7 @@ private:
     }
 
     // query 里有没有这个 key（区分「没传」和「传了空值」）
-    bool query_has(std::string_view name) const {
+    [[nodiscard]] bool query_has(std::string_view name) const {
         if (!req_) return false;
         for (auto& [k, v] : req_->query_params()) {
             if (k == name) return true;

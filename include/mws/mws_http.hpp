@@ -59,7 +59,7 @@ struct ByteRange {
     bool valid = false;   // 是否是可满足的范围
 };
 
-inline ByteRange parse_range(std::string_view header, size_t total_size) {
+[[nodiscard]] inline ByteRange parse_range(std::string_view header, size_t total_size) {
     ByteRange out;
     if (header.empty()) return out;
 
@@ -162,7 +162,7 @@ inline ByteRange parse_range(std::string_view header, size_t total_size) {
 }
 
 // 生成 Content-Range 的值：bytes START-END/TOTAL
-inline std::string make_content_range(const ByteRange& r, size_t total_size) {
+[[nodiscard]] inline std::string make_content_range(const ByteRange& r, size_t total_size) {
     // 长度为 0 的范围会产生 "bytes 0--1/0" 这种非法头。
     // 按 RFC 9110 §14.4，零长度范围本来就不可满足，
     // 上层应该回 416 而不是 206。这里做个防御。
@@ -174,7 +174,7 @@ inline std::string make_content_range(const ByteRange& r, size_t total_size) {
 }
 
 // 归一化 ETag：去 W/ 前缀、去两端双引号
-inline std::string normalize_etag(std::string_view v) {
+[[nodiscard]] inline std::string normalize_etag(std::string_view v) {
     while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
     while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
     if (v.size() >= 2 && (v[0] == 'W' || v[0] == 'w') && v[1] == '/') {
@@ -188,7 +188,7 @@ inline std::string normalize_etag(std::string_view v) {
 }
 
 // If-None-Match 匹配（支持 * 和逗号分隔的列表）
-inline bool if_none_match(std::string_view header, const std::string& etag) {
+[[nodiscard]] inline bool if_none_match(std::string_view header, const std::string& etag) {
     if (header.empty()) return false;
     if (header == "*") return true;
     std::string needle = normalize_etag(etag);
@@ -203,7 +203,7 @@ inline bool if_none_match(std::string_view header, const std::string& etag) {
 }
 
 // If-Range 匹配（只有强 ETag 精确匹配时才按 Range 处理）
-inline bool if_range_ok(std::string_view header, const std::string& etag) {
+[[nodiscard]] inline bool if_range_ok(std::string_view header, const std::string& etag) {
     if (header.empty()) return true;
     // If-Range 必须是强 ETag（不能是 W/ 前缀）
     if (header.size() >= 2 && (header[0] == 'W' || header[0] == 'w')) return false;
@@ -211,7 +211,7 @@ inline bool if_range_ok(std::string_view header, const std::string& etag) {
 }
 
 // 计算文件的 ETag（size + mtime）
-inline std::string file_etag(const std::filesystem::path& p,
+[[nodiscard]] inline std::string file_etag(const std::filesystem::path& p,
                               uintmax_t& size_out) {
     std::error_code ec;
     size_out = std::filesystem::file_size(p, ec);
@@ -245,7 +245,7 @@ inline std::string file_etag(const std::filesystem::path& p,
 //
 // 大小写保留 —— media type 本来就大小写不敏感，
 // 需要比较时请用 iequals()。
-inline std::string_view content_type_media(std::string_view ct) {
+[[nodiscard]] inline std::string_view content_type_media(std::string_view ct) {
     size_t semi = ct.find(';');
     if (semi == std::string_view::npos) return ct;
     return ct.substr(0, semi);
@@ -259,7 +259,7 @@ inline std::string_view content_type_media(std::string_view ct) {
 //
 // 参数名**大小写不敏感**（RFC 9110 §8.3.1）。
 // 找不到返回空 string_view。
-inline std::string_view content_type_param(std::string_view ct,
+[[nodiscard]] inline std::string_view content_type_param(std::string_view ct,
                                            std::string_view name) {
     // 跳过 media type 和它后面的 ';'（如果第一个 ';' 之前就是 name，不匹配）
     size_t i = ct.find(';');
@@ -350,14 +350,14 @@ inline std::string_view content_type_param(std::string_view ct,
 //   content_type_boundary("multipart/form-data; boundary=XYZ")  ->  "XYZ"
 //
 // 找不到 / 没给 boundary 时返回空 string_view。
-inline std::string_view content_type_boundary(std::string_view ct) {
+[[nodiscard]] inline std::string_view content_type_boundary(std::string_view ct) {
     return content_type_param(ct, "boundary");
 }
 
 // 取 Content-Type 的 charset（大小写不敏感）。
 //
 //   content_type_charset("text/plain; charset=UTF-8")  ->  "UTF-8"
-inline std::string_view content_type_charset(std::string_view ct) {
+[[nodiscard]] inline std::string_view content_type_charset(std::string_view ct) {
     return content_type_param(ct, "charset");
 }
 
@@ -401,7 +401,7 @@ struct ContentEncodings {
 //   * 用逗号分隔
 //   * 每项前后可以有 OWS（可选空白）
 //   * 重复的编码项保留（不合并）—— 因为「gzip, gzip」是合法的两层
-inline ContentEncodings parse_content_encoding(std::string_view ce) {
+[[nodiscard]] inline ContentEncodings parse_content_encoding(std::string_view ce) {
     ContentEncodings out;
     size_t i = 0;
     while (i < ce.size()) {

@@ -288,7 +288,27 @@ public:
         return mws::detail::num::parse_int<int>(*v);
     }
 
-    // 取 64 位整数
+    // 取 64 位整数；缺失或非法 -> 记录错误，返回 fallback
+    //
+    // ⚠️ 为什么单独有 int64？
+    //    int 在 32 位平台只有 32 位范围（±21 亿）。
+    //    端口号、时间戳（毫秒）、文件大小这些都可能超。
+    [[nodiscard]] int64_t get_int64(std::string_view key,
+                                    int64_t fallback = 0) const {
+        const Value* v = find(key);
+        if (!v) {
+            add_error(key, "缺少配置项（期望 64 位整数）");
+            return fallback;
+        }
+        auto parsed = mws::detail::num::parse_int<int64_t>(*v);
+        if (!parsed) {
+            add_error(key, "不是合法整数: " + *v);
+            return fallback;
+        }
+        return *parsed;
+    }
+
+    // 取 64 位整数；缺失或非法 -> 返回 nullopt（不记录错误）
     [[nodiscard]] std::optional<int64_t> try_int64(std::string_view key) const {
         const Value* v = find(key);
         if (!v) return std::nullopt;
@@ -353,6 +373,23 @@ public:
         std::vector<std::string> out;
         const Value* v = find(key);
         if (!v) return out;
+        split_list(*v, out);
+        return out;
+    }
+
+    // 取列表；缺失 -> 返回 nullopt（不记录错误）
+    //
+    // ⚠️ 为什么需要 try_list？
+    //    get_list 缺失时返回**空 vector**，
+    //    但「配置项没写」和「配置项写了但是空的」是两回事：
+    //      PORT_LIST=      -> 空的列表（用户明确表示「不要任何项」）
+    //      （没写 PORT_LIST） -> 空列表（用户没表达意见）
+    //    前者要报错，后者不该报错 —— 用 try_list 区分。
+    [[nodiscard]] std::optional<std::vector<std::string>>
+    try_list(std::string_view key) const {
+        const Value* v = find(key);
+        if (!v) return std::nullopt;
+        std::vector<std::string> out;
         split_list(*v, out);
         return out;
     }
@@ -697,6 +734,26 @@ public:
 
     [[nodiscard]] int get_int(std::string_view key, int fallback = 0) const {
         auto v = try_int(key);
+        return v ? *v : fallback;
+    }
+
+    // ⚠️ 为什么 int 和 int64 都要？
+    //    RuleKind::Int 的校验用的是 parse_int<int64_t> ——
+    //    也就是说「校验通过」的值可能超出 int 的 32 位范围
+    //    （比如毫秒时间戳、超大端口号）。
+    //    只给 get_int 的话，读回来会被静默截断 ——
+    //    校验说 OK，读出来是另一个数。
+    //
+    //    get_int64 返回完整值，get_int 保留 32 位快捷方式。
+    [[nodiscard]] std::optional<int64_t> try_int64(std::string_view key) const {
+        auto it = values_.find(key);
+        if (it == values_.end()) return std::nullopt;
+        return mws::detail::num::parse_int<int64_t>(it->second);
+    }
+
+    [[nodiscard]] int64_t get_int64(std::string_view key,
+                                    int64_t fallback = 0) const {
+        auto v = try_int64(key);
         return v ? *v : fallback;
     }
 

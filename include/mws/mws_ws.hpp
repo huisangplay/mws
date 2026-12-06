@@ -200,15 +200,15 @@ public:
 
         // ---- 信息 ----
 
-        std::string_view path() const { return path_; }
-        std::string_view query() const { return query_; }
+        [[nodiscard]] std::string_view path() const { return path_; }
+        [[nodiscard]] std::string_view query() const { return query_; }
 
         // 协商成功的子协议（RFC 6455 §4.2.2）
         // 没配 subprotocols 时是空字符串。
-        std::string_view subprotocol() const { return subprotocol_; }
+        [[nodiscard]] std::string_view subprotocol() const { return subprotocol_; }
 
         // 客户端在握手时发来的候选子协议列表（原始逗号分隔字符串）
-        std::string_view offered_protocols() const { return offered_protocols_; }
+        [[nodiscard]] std::string_view offered_protocols() const { return offered_protocols_; }
 
         // 从连接元信息构造 Conn（内部使用）。
         //
@@ -265,7 +265,7 @@ public:
         }
 
         // 是否还活着
-        bool alive() const { return sock_ != nullptr; }
+        [[nodiscard]] bool alive() const { return sock_ != nullptr; }
 
     private:
         SendResult send(std::string_view msg, uWS::OpCode op) {
@@ -548,7 +548,7 @@ public:
     //   uWS 的 send 失败时可能同步触发 close 回调，
     //   而 close 回调又会去拿同一把锁（mtx_）-> 自死锁。
     //
-    size_t connection_count() const {
+    [[nodiscard]] size_t connection_count() const {
         std::lock_guard<std::mutex> lk(mtx_);
         return conns_.size();
     }
@@ -639,7 +639,7 @@ public:
     }
 
     // 某主题的订阅者数量（0 = 服务器未启动或没人订阅）
-    size_t topic_subscriber_count(std::string_view topic) {
+    [[nodiscard]] size_t topic_subscriber_count(std::string_view topic) {
         uWS::App* app = srv_.app();
         if (!app) return 0;
         return app->numSubscribers(topic);

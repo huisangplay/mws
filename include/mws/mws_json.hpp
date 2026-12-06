@@ -706,12 +706,12 @@ public:
         return v;
     }
 
-    bool is_null() const { return type == Type::Null; }
-    bool is_bool() const { return type == Type::Bool; }
-    bool is_number() const { return type == Type::Number; }
-    bool is_string() const { return type == Type::String; }
-    bool is_array() const { return type == Type::Array; }
-    bool is_object() const { return type == Type::Object; }
+    [[nodiscard]] bool is_null() const { return type == Type::Null; }
+    [[nodiscard]] bool is_bool() const { return type == Type::Bool; }
+    [[nodiscard]] bool is_number() const { return type == Type::Number; }
+    [[nodiscard]] bool is_string() const { return type == Type::String; }
+    [[nodiscard]] bool is_array() const { return type == Type::Array; }
+    [[nodiscard]] bool is_object() const { return type == Type::Object; }
 
     // ---- 只读下标访问（对标 nlohmann 的 const operator[]）----
     //
@@ -802,29 +802,29 @@ public:
     //   auto n = v.as_number();          // optional<double>
     //   auto s = v.as_string("default");  // 类型不对就用默认值
     //
-    std::optional<bool> as_bool() const {
+    [[nodiscard]] std::optional<bool> as_bool() const {
         if (type != Type::Bool) return std::nullopt;
         return boolean;
     }
-    std::optional<double> as_number() const {
+    [[nodiscard]] std::optional<double> as_number() const {
         if (type != Type::Number) return std::nullopt;
         return number;
     }
-    std::optional<std::string_view> as_string() const {
+    [[nodiscard]] std::optional<std::string_view> as_string() const {
         if (type != Type::String) return std::nullopt;
         return std::string_view(str);
     }
 
     // 带默认值的版本 —— 类型不匹配时直接用 fallback
-    bool as_bool(bool fallback) const {
+    [[nodiscard]] bool as_bool(bool fallback) const {
         auto v = as_bool();
         return v ? *v : fallback;
     }
-    double as_number(double fallback) const {
+    [[nodiscard]] double as_number(double fallback) const {
         auto v = as_number();
         return v ? *v : fallback;
     }
-    std::string_view as_string(std::string_view fallback) const {
+    [[nodiscard]] std::string_view as_string(std::string_view fallback) const {
         auto v = as_string();
         return v ? *v : fallback;
     }
@@ -1033,10 +1033,10 @@ public:
     // ---- 常用便利方法 ----
     //
     // 对标 nlohmann 的 .contains() / .size() / .empty()
-    bool contains(std::string_view key) const { return find(key) != nullptr; }
+    [[nodiscard]] bool contains(std::string_view key) const { return find(key) != nullptr; }
 
     // 数组长度 / 对象字段数 / 字符串长度
-    size_t size() const {
+    [[nodiscard]] size_t size() const {
         switch (type) {
             case Type::Array:  return array.size();
             case Type::Object: return object.size();
@@ -1045,7 +1045,7 @@ public:
         }
     }
 
-    bool empty() const { return size() == 0; }
+    [[nodiscard]] bool empty() const { return size() == 0; }
 
     // ---- 类型化取值 + 默认值（对标 nlohmann 的 .value()）----
     //
@@ -1167,7 +1167,7 @@ public:
     }
 
     // string_view 版本（避免拷贝）
-    std::string_view value(std::string_view key, std::string_view fallback) const {
+    [[nodiscard]] std::string_view value(std::string_view key, std::string_view fallback) const {
         const JsonValue* v = find(key);
         if (!v) return fallback;
         if (v->type == Type::String) return v->str;
@@ -1190,7 +1190,7 @@ public:
     //   上限取 512（比解析器的 200 宽松，允许程序化构造的深结构）。
     static constexpr int kMaxDumpDepth = 512;
 
-    std::string dump(int indent = -1) const {
+    [[nodiscard]] std::string dump(int indent = -1) const {
         std::string out;
         dump_to(out, indent, 0);
         return out;

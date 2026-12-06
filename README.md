@@ -273,12 +273,19 @@ res.not_found();
 res.unprocessable_entity();    // 422（校验失败）
 res.not_implemented();
 res.internal_error();
-res.error(422, "unprocessable");   // error() 是 fail() 的别名
+res.fail(422, "unprocessable");   // 任意状态码
 ```
 
 > **不要用 `res.ok()`** —— 已移除。
 > `"ok"` 这个词和 envelope 里的 `"ok":true` 撞车，容易误解。
 > 要 200 纯文本用 `res.text("...")`，要 200 envelope 用 `res.success(...)`。
+
+> **`res.error()` 已废弃** —— 它现在是 `res.fail()` 的别名，
+> 保留只是为了让老代码能编译（编译器会给出警告提示你改）。
+> 新代码一律用 `res.fail()`。
+>
+> 同样地，`Err::internal` / `Err::unprocessable` 也已废弃，
+> 分别用 `Err::internal_error` / `Err::unprocessable_entity`。
 
 > 旧名字 `text_()` / `json_()` / `html_()` / `bytes_()` / `error_()` / `send_()`
 > 已移除 —— 现在只有一套统一的链式 API（`text()` / `json()` / …）。
@@ -503,7 +510,8 @@ srv.use("/api/*", [](const Req& req, Res& res, const Next& next) -> Result<void>
 > `Err::internal_error` ↔ `Res::internal_error`，
 > `Err::unprocessable_entity` ↔ `Res::unprocessable_entity`。
 > 记一个就行。
-> 旧名 `Err::internal` / `Err::unprocessable` 还在（别名），但别用。
+> 旧名 `Err::internal` / `Err::unprocessable` 还在，但**已废弃**
+> （标了 `[[deprecated]]`，编译器会提示你改）—— 别用。
 
 **附加细节**：
 

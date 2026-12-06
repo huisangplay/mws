@@ -1,4 +1,4 @@
-// ===========================================================================
+﻿// ===========================================================================
 // mws_decompress.hpp —— 内容解码（Content-Encoding 解压）
 //
 // 用途：
@@ -65,7 +65,7 @@ namespace codec {
 //
 // 注意：**没有**「自动识别 zlib 和裸 deflate」的档位，
 // 裸 deflate（RFC 1951）要用 -MAX_WBITS。
-inline bool inflate_all(const char* data, size_t size, int window_bits,
+[[nodiscard]] inline bool inflate_all(const char* data, size_t size, int window_bits,
                          std::string& out, size_t max_output = 0) {
     z_stream zs{};
     if (inflateInit2(&zs, window_bits) != Z_OK) return false;
@@ -126,7 +126,7 @@ inline bool inflate_all(const char* data, size_t size, int window_bits,
 }
 
 #ifdef MWS_WITH_BROTLI
-inline bool brotli_all(const char* data, size_t size, std::string& out,
+[[nodiscard]] inline bool brotli_all(const char* data, size_t size, std::string& out,
                        size_t max_output = 0) {
     BrotliDecoderState* dec =
         BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
@@ -192,7 +192,7 @@ struct ZstdDCtxHolder {
 
 }  // namespace zstd_detail
 
-inline bool zstd_all(const char* data, size_t size, std::string& out,
+[[nodiscard]] inline bool zstd_all(const char* data, size_t size, std::string& out,
                      size_t max_output = 0) {
     // 复用线程本地的 ZSTD 解压上下文。
     //
@@ -243,7 +243,7 @@ inline bool zstd_all(const char* data, size_t size, std::string& out,
 #endif
 
 // 按单个编码解码（不认识返回 false）。
-inline bool decode_one(std::string_view encoding, const char* data,
+[[nodiscard]] inline bool decode_one(std::string_view encoding, const char* data,
                        size_t size, std::string& out, size_t max_output = 0) {
     if (iequals(encoding, "gzip") || iequals(encoding, "x-gzip")) {
         // gzip 包装（RFC 1952）
@@ -294,7 +294,7 @@ inline bool decode_one(std::string_view encoding, const char* data,
 // 用来防「解压炸弹」—— 压缩比可以到 1000:1，
 // 1MB 的响应能膨胀成 1GB。
 // ---------------------------------------------------------------------------
-inline bool decode_body(const char* data, size_t size,
+[[nodiscard]] inline bool decode_body(const char* data, size_t size,
                         std::string_view encoding, std::string& out,
                         size_t max_output = 0) {
     ContentEncodings enc = parse_content_encoding(encoding);

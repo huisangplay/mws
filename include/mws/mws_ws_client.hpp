@@ -374,7 +374,7 @@ public:
     }
 
     // 服务端是否同意压缩（connect 之后可读）
-    bool deflate_active() const { return deflate_active_; }
+    [[nodiscard]] bool deflate_active() const { return deflate_active_; }
 
     // 连接 / 读超时
     WsClient& timeout(std::chrono::milliseconds ms) {
@@ -400,7 +400,7 @@ public:
     }
 
     // 握手失败时返回的 HTTP 状态码（0 表示没拿到响应）
-    int handshake_status() const { return handshake_status_; }
+    [[nodiscard]] int handshake_status() const { return handshake_status_; }
 
     const std::string& url() const { return url_; }
 
@@ -537,7 +537,7 @@ public:
     //
     // 阻塞等待一条消息，超时返回 nullopt。
     // 期间会自动处理 ping（回 pong）、close（回 close）。
-    std::optional<WsMessage> recv(std::chrono::milliseconds timeout_ms) {
+    [[nodiscard]] std::optional<WsMessage> recv(std::chrono::milliseconds timeout_ms) {
         if (!sock_) return std::nullopt;
 
         auto deadline = std::chrono::steady_clock::now() + timeout_ms;
@@ -608,10 +608,10 @@ public:
         cleanup_socket();
     }
 
-    bool connected() const { return sock_ && connected_ && !closed_ && !failed_; }
-    bool closed() const { return closed_; }
+    [[nodiscard]] bool connected() const { return sock_ && connected_ && !closed_ && !failed_; }
+    [[nodiscard]] bool closed() const { return closed_; }
     // 是否因为错误（协议违规、超时、网络故障）而断开
-    bool failed() const { return failed_; }
+    [[nodiscard]] bool failed() const { return failed_; }
     const std::string& last_error() const { return error_; }
 
     WsClient(const WsClient&) = delete;

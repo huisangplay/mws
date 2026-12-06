@@ -49,7 +49,7 @@ namespace path_guard {
 //   因为规范化（lexically_normal）不处理符号链接，
 //   而且 "..." 这种名字是合法的文件名 ——
 //   直接禁 ".." 会误伤（但安全优先）。
-inline bool looks_dangerous(std::string_view rel) {
+[[nodiscard]] inline bool looks_dangerous(std::string_view rel) {
     return rel.find("..") != std::string_view::npos ||
            rel.find('\\') != std::string_view::npos ||
            (rel.size() >= 2 && rel[1] == ':');
@@ -63,7 +63,7 @@ inline bool looks_dangerous(std::string_view rel) {
 //   因为 root 本身可能是符号链接（/var/www -> /data/www），
 //   而请求路径可能通过符号链接绕出去。
 //   所以两边都 canonical 化，再做「前缀匹配」。
-inline bool resolve_within(const std::string& root, std::string_view rel,
+[[nodiscard]] inline bool resolve_within(const std::string& root, std::string_view rel,
                            std::filesystem::path& out) {
     std::error_code ec;
 

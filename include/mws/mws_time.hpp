@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #ifndef MWS_MOD_TIME
 #define MWS_MOD_TIME
@@ -113,12 +113,12 @@ inline constexpr std::array<int, 12> kMonthDays = {
     31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
 };
 
-inline constexpr bool is_leap_year(int y) noexcept {
+[[nodiscard]] inline constexpr bool is_leap_year(int y) noexcept {
     // 闰年规则：能被 4 整除，且（不被 100 整除 或 能被 400 整除）
     return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
 }
 
-inline constexpr int days_in_month(int y, int m) noexcept {
+[[nodiscard]] inline constexpr int days_in_month(int y, int m) noexcept {
     // m 是 1..12
     if (m < 1 || m > 12) return 0;
     if (m == 2 && is_leap_year(y)) return 29;
@@ -126,7 +126,7 @@ inline constexpr int days_in_month(int y, int m) noexcept {
 }
 
 // 月份名（1..12），越界返回空
-inline constexpr std::string_view month_name(int m) noexcept {
+[[nodiscard]] inline constexpr std::string_view month_name(int m) noexcept {
     switch (m) {
         case 1:  return "Jan"; case 2:  return "Feb"; case 3:  return "Mar";
         case 4:  return "Apr"; case 5:  return "May"; case 6:  return "Jun";
@@ -146,7 +146,7 @@ inline constexpr std::array<std::string_view, 7> kWeekdayNames = {
 };
 
 // 从 1970-01-01 起的天数 -> 星期名
-inline constexpr std::string_view weekday_from_epoch_days(int64_t days) noexcept {
+[[nodiscard]] inline constexpr std::string_view weekday_from_epoch_days(int64_t days) noexcept {
     // C++17 的 % 对负数返回负数，先修正到非负
     int64_t idx = (days % 7 + 7) % 7;
     // 数组下标 0 == 星期四（epoch 当天），所以这里**直接用 idx**，不再加 4
@@ -155,7 +155,7 @@ inline constexpr std::string_view weekday_from_epoch_days(int64_t days) noexcept
 
 // 民用日期（年/月/日）-> 1970-01-01 起的天数。
 // 算法：Howard Hinnant 的 days_from_civil（公历，闰年规则已内建）。
-inline constexpr int64_t days_from_civil(int y, unsigned m, unsigned d) noexcept {
+[[nodiscard]] inline constexpr int64_t days_from_civil(int y, unsigned m, unsigned d) noexcept {
     y -= (m <= 2);
     const int64_t era = (y >= 0 ? y : y - 399) / 400;
     const unsigned yoe = static_cast<unsigned>(y - era * 400);              // [0, 399]
@@ -190,7 +190,7 @@ struct Civil {
     unsigned second;
 };
 
-inline constexpr Civil to_civil(sys_time t) noexcept {
+[[nodiscard]] inline constexpr Civil to_civil(sys_time t) noexcept {
     auto secs = std::chrono::duration_cast<seconds>(t.time_since_epoch());
     int64_t days = secs.count() / 86400;
     int64_t rem = secs.count() % 86400;
@@ -264,14 +264,14 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
 // ⚠️ 注意：system_clock 的 epoch 未必是 1970-01-01（标准允许任意 epoch）。
 //    但主流实现（Windows / libstdc++ / libc++）都是 1970-01-01，
 //    本文件的 unix_seconds() 依赖这一点。
-inline sys_time now() noexcept {
+[[nodiscard]] inline sys_time now() noexcept {
     // system_clock::now() 的精度取决于实现（常见是纳秒），
     // 这里显式截断到秒，和 sys_time 的 duration 对齐。
     return std::chrono::time_point_cast<seconds>(std::chrono::system_clock::now());
 }
 
 // Unix 时间戳（秒）
-inline int64_t unix_seconds(sys_time t) noexcept {
+[[nodiscard]] inline int64_t unix_seconds(sys_time t) noexcept {
     return std::chrono::duration_cast<seconds>(t.time_since_epoch()).count();
 }
 
@@ -281,12 +281,12 @@ inline sys_time from_unix_seconds(int64_t sec) noexcept {
 }
 
 // Unix 时间戳（毫秒）
-inline int64_t unix_millis(sys_time t) noexcept {
+[[nodiscard]] inline int64_t unix_millis(sys_time t) noexcept {
     return std::chrono::duration_cast<milliseconds>(t.time_since_epoch()).count();
 }
 
 // 星期名（"Sunday" 等）
-inline std::string_view weekday_name(sys_time t) noexcept {
+[[nodiscard]] inline std::string_view weekday_name(sys_time t) noexcept {
     auto secs = std::chrono::duration_cast<seconds>(t.time_since_epoch());
     int64_t days = secs.count() / 86400;
     if (secs.count() % 86400 < 0) days -= 1;
@@ -294,7 +294,7 @@ inline std::string_view weekday_name(sys_time t) noexcept {
 }
 
 // 一年中的第几天（1..366）
-inline int day_of_year(sys_time t) noexcept {
+[[nodiscard]] inline int day_of_year(sys_time t) noexcept {
     auto c = detail::to_civil(t);
     int64_t days = detail::days_from_civil(c.year, c.month, c.day);
     int64_t jan1 = detail::days_from_civil(c.year, 1, 1);
@@ -310,7 +310,7 @@ inline int day_of_year(sys_time t) noexcept {
 // 解析时可以走快路径。
 // ===========================================================================
 
-inline std::string format_http(sys_time t) {
+[[nodiscard]] inline std::string format_http(sys_time t) {
     auto c = detail::to_civil(t);
     std::string out;
     out.reserve(29);
@@ -348,7 +348,7 @@ inline std::string format_http(sys_time t) {
 //   3. asctime             "Sun Nov  6 08:49:37 1994"
 //
 // 返回 nullopt 表示格式不对。
-inline std::optional<sys_time> parse_http(std::string_view s) {
+[[nodiscard]] inline std::optional<sys_time> parse_http(std::string_view s) {
     // 格式 1：Sun, 06 Nov 1994 08:49:37 GMT（长度 29）
     if (s.size() == 29 && s[3] == ',' && s[4] == ' ') {
         auto day = detail::parse_digits(s, 5, 2);
@@ -495,7 +495,7 @@ inline std::optional<sys_time> parse_http(std::string_view s) {
 //   "1994-11-06"                     （只有日期）
 // ===========================================================================
 
-inline std::string format_iso8601(sys_time t) {
+[[nodiscard]] inline std::string format_iso8601(sys_time t) {
     auto c = detail::to_civil(t);
     std::string out;
     out.reserve(20);
@@ -515,7 +515,7 @@ inline std::string format_iso8601(sys_time t) {
 }
 
 // 带毫秒的 ISO 8601（"1994-11-06T08:49:37.123Z"）
-inline std::string format_iso8601_ms(sys_time t) {
+[[nodiscard]] inline std::string format_iso8601_ms(sys_time t) {
     auto ms = std::chrono::duration_cast<milliseconds>(t.time_since_epoch()).count() % 1000;
     if (ms < 0) ms += 1000;
     auto c = detail::to_civil(t);
@@ -543,7 +543,7 @@ inline std::string format_iso8601_ms(sys_time t) {
 //
 // 严格程度：接受上面列出的所有变体，但**拒绝**其它（比如 "2024-1-1"）。
 // 返回 nullopt 表示格式不对。
-inline std::optional<sys_time> parse_iso8601(std::string_view s) {
+[[nodiscard]] inline std::optional<sys_time> parse_iso8601(std::string_view s) {
     // 最短 "YYYY-MM-DD" = 10 字符
     if (s.size() < 10) return std::nullopt;
 
@@ -649,7 +649,7 @@ inline std::optional<sys_time> parse_iso8601(std::string_view s) {
 //   - 允许小数："1.5h"
 //
 // 返回 nullopt 表示格式不对或溢出。
-inline std::optional<Duration> parse_duration(std::string_view s) {
+[[nodiscard]] inline std::optional<Duration> parse_duration(std::string_view s) {
     if (s.empty()) return std::nullopt;
 
     // 整体用 double 累加，再转 int64 —— 便于支持小数
@@ -783,7 +783,7 @@ inline std::optional<Duration> parse_duration(std::string_view s) {
 // 格式化时长：秒 -> "1h30m10s" / "500ms" / "0s"
 //
 // 只输出**有意义**的部分（跳过 0），但总是至少输出一个单位。
-inline std::string format_duration(Duration d) {
+[[nodiscard]] inline std::string format_duration(Duration d) {
     int64_t total_ms = d.count();
     bool neg = total_ms < 0;
     // 注意 INT64_MIN 取绝对值会溢出

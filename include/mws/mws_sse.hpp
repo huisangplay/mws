@@ -98,7 +98,7 @@ struct SseEvent {
     //
     // 复用 sse::format_event —— 和 SseSession 走同一份实现，
     // 保证两条路径产出的帧格式完全一致。
-    std::string to_frame() const {
+    [[nodiscard]] std::string to_frame() const {
         return sse::format_event(event, id, data, extra);
     }
 };
@@ -128,7 +128,7 @@ public:
     const std::string& subscriber_id() const { return subscriber_id_; }
 
     // ---- 生命周期 ----
-    bool closed() const { return !alive_->load(std::memory_order_acquire); }
+    [[nodiscard]] bool closed() const { return !alive_->load(std::memory_order_acquire); }
 
     // 主动关闭这个订阅
     //
@@ -219,8 +219,8 @@ public:
                  std::string_view data);
 
     // ---- 统计 ----
-    size_t subscriber_count() const;
-    std::vector<std::string> subscriber_ids() const;
+    [[nodiscard]] size_t subscriber_count() const;
+    [[nodiscard]] std::vector<std::string> subscriber_ids() const;
 
     // ---- 内部 ----
     void add(std::shared_ptr<SseSubscription> sub);
@@ -231,8 +231,8 @@ public:
     size_t replay(SseSubscription* sub, std::string_view last_event_id) const;
 
     // 缓冲区里最早/最新的 id
-    std::string oldest_id() const;
-    std::string newest_id() const;
+    [[nodiscard]] std::string oldest_id() const;
+    [[nodiscard]] std::string newest_id() const;
 
 private:
     friend class SseHub;
@@ -356,7 +356,7 @@ public:
     bool remove_topic(std::string_view name);
 
     // 当前有多少主题
-    size_t topic_count() const;
+    [[nodiscard]] size_t topic_count() const;
 
     // 清理没有任何订阅者的主题（内部用，也可以在业务低峰期手动调）
     void prune_empty_topics();
@@ -400,12 +400,12 @@ public:
                  std::string_view event, std::string_view data);
 
     // ---- 统计 ----
-    size_t total_subscribers() const;
-    size_t total_topics() const { return topic_count(); }
+    [[nodiscard]] size_t total_subscribers() const;
+    [[nodiscard]] size_t total_topics() const { return topic_count(); }
 
     // ---- 配置 ----
     void set_buffer_size(size_t n) { buffer_size_ = n; }
-    size_t buffer_size() const { return buffer_size_; }
+    [[nodiscard]] size_t buffer_size() const { return buffer_size_; }
 
     // 关闭所有订阅（服务下线时用）
     void close_all();

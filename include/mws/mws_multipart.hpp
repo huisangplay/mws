@@ -69,16 +69,16 @@ public:
     const std::string& content() const { return content_; }
 
     // 是否是文件（有 filename）
-    bool is_file() const { return !filename_.empty(); }
+    [[nodiscard]] bool is_file() const { return !filename_.empty(); }
     // 内容是否大于阈值（已转存临时文件）
-    bool spilled() const { return !temp_path_.empty(); }
+    [[nodiscard]] bool spilled() const { return !temp_path_.empty(); }
     // 落盘后的临时文件路径（spilled() 为真时有效）
     const std::string& temp_path() const { return temp_path_; }
 
     // 把内容追加到输出流（已落盘则从文件复制，否则从内存写）
     //
     // 返回 false 表示写失败。
-    bool write_to(std::ostream& os) const {
+    [[nodiscard]] bool write_to(std::ostream& os) const {
         if (spilled()) {
             std::ifstream in(temp_path_, std::ios::binary);
             if (!in) return false;
@@ -113,7 +113,7 @@ public:
     }
 
     // 当前部件已接收的字节数
-    size_t bytes_received() const { return bytes_; }
+    [[nodiscard]] size_t bytes_received() const { return bytes_; }
 
     // =========================================================================
     // 安全的文件名（防路径穿越）
@@ -140,7 +140,7 @@ public:
     //
     // 返回值**只含安全字符**，可以直接拼进路径。
     // =========================================================================
-    std::string safe_filename(std::string fallback = "upload") const {
+    [[nodiscard]] std::string safe_filename(std::string fallback = "upload") const {
         std::string out;
         out.reserve(filename_.size());
         for (unsigned char c : filename_) {
@@ -290,7 +290,7 @@ public:
     // 解析错误信息（空 = 没错误）
     const std::string& error() const { return error_; }
 
-    bool ok() const { return error_.empty(); }
+    [[nodiscard]] bool ok() const { return error_.empty(); }
 
     // 喂一块数据进来
     void feed(std::string_view data) { feed(data.data(), data.size()); }
@@ -314,10 +314,10 @@ public:
     }
 
     // 解析出的部件数
-    size_t part_count() const { return part_count_; }
+    [[nodiscard]] size_t part_count() const { return part_count_; }
 
     // 已接收的字节数（用于大小限制检查）
-    size_t bytes_received() const { return received_; }
+    [[nodiscard]] size_t bytes_received() const { return received_; }
 
 private:
     // ---- 解析状态机 ----
@@ -740,7 +740,7 @@ public:
     bool has_handler() const { return (bool)handler_; }
 
     // 已接收的字节数（用于大小限制检查）
-    size_t bytes_received() const { return received_; }
+    [[nodiscard]] size_t bytes_received() const { return received_; }
 
     // ---- 内部 ----
     bool feed(std::string_view data, bool is_last) {

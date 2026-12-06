@@ -68,7 +68,7 @@ int main() {
     });
 
     // ---- 优雅退出 ----
-    mws::signal::on_shutdown([&srv] {
+    (void)mws::signal::on_shutdown([&srv] {
         std::puts("[mws] shutting down...");
         srv.stop();
     });

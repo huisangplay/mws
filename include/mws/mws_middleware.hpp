@@ -1130,8 +1130,8 @@ public:
             // ⚠️ double -> long long 的转换在越界时是 **UB**
             //   （[conv.fpint]/1）。b.tokens 来自 burst_（用户配置），
             //   配一个 1e30 的 burst 就会触发。
-            //   用 double_to_ll 安全转换（越界时钳到 int64 边界）。
-            detail::double_to_ll(b.tokens, r.remaining);
+            //   用 double_to_ll_sat 饱和转换（越界钳到 int64 边界）。
+            r.remaining = detail::double_to_ll_sat(b.tokens);
         } else {
             r.allowed = false;
             r.remaining = 0;
@@ -1142,7 +1142,7 @@ public:
             double need = 1.0 - b.tokens;
             double secs = std::ceil(need / rate_);
             // ⚠️ 同上：secs 可能超出 long long 范围（rate_ 配成 1e-30 时）
-            detail::double_to_ll(secs, r.retry_after);
+            r.retry_after = detail::double_to_ll_sat(secs);
             if (r.retry_after < 1) r.retry_after = 1;
         }
         return r;
@@ -1313,7 +1313,7 @@ public:
             auto wait = hits.front() + window_ - now;
             double secs = std::ceil(std::chrono::duration<double>(wait).count());
             // ⚠️ double -> long long 越界是 UB（[conv.fpint]/1）
-            detail::double_to_ll(secs, r.retry_after);
+            r.retry_after = detail::double_to_ll_sat(secs);
             // 至少 1 秒 —— Retry-After: 0 会让客户端立刻重试（紧循环）
             if (r.retry_after < 1) r.retry_after = 1;
         }

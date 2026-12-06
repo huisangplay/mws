@@ -69,12 +69,15 @@ static void test_basic_types() {
     src["NAME"] = "hello";
     src["LIST"] = "a, b ,c";
     src["BAD_INT"] = "notanumber";
+    // 超过 32 位 int 范围（毫秒时间戳级别）
+    src["BIG_NUM"] = "9007199254740993";   // 2^53 + 1
+    src["EMPTY_LIST"] = "";
 
     Config cfg(src);
 
     CHECK(cfg.has("PORT"), "has PORT");
     CHECK(!cfg.has("NOPE"), "has NOPE == false");
-    CHECK(cfg.size() == 6, "size == 6");
+    CHECK(cfg.size() == 8, "size == 8");
 
     CHECK_STR(cfg.get_str("NAME"), std::string("hello"), "get_str");
     CHECK_EQ(cfg.get_int("PORT", 1), 8080, "get_int");
@@ -98,6 +101,34 @@ static void test_basic_types() {
         CHECK_STR(list[2], std::string("c"), "列表 2");
     }
     CHECK(cfg.get_list("MISSING").empty(), "缺失列表为空");
+
+    // ---- 64 位整数 ----
+    //
+    // ⚠️ 以前只有 try_int64()，没有 get_int64() ——
+    //    不对称（其它类型都是 get/try 一对），
+    //    而且拿不到「缺失时用 fallback」的能力。
+    CHECK(cfg.try_int64("BIG_NUM").value_or(0) == 9007199254740993LL,
+          "try_int64 能取到超出 int 范围的值");
+    CHECK(cfg.get_int64("BIG_NUM", 0) == 9007199254740993LL,
+          "get_int64 能取到超出 int 范围的值");
+    CHECK(cfg.get_int64("MISSING", -1) == -1,
+          "get_int64 缺失时用 fallback");
+    CHECK(!cfg.try_int64("MISSING").has_value(),
+          "try_int64 缺失返回 nullopt");
+    CHECK(!cfg.try_int64("BAD_INT").has_value(),
+          "try_int64 非法返回 nullopt");
+
+    // ---- try_list ----
+    //
+    // ⚠️ 以前只有 get_list()，没有 try_list() ——
+    //    「配置项没写」和「配置项写了但是空的」分不开。
+    CHECK(cfg.try_list("MISSING").has_value() == false,
+          "try_list 缺失返回 nullopt");
+    CHECK(cfg.try_list("LIST").has_value(),
+          "try_list 存在时返回列表");
+    auto empty_list = cfg.try_list("EMPTY_LIST");
+    CHECK(empty_list.has_value() && empty_list->empty(),
+          "try_list 能区分「写了但是空的」和「没写」");
 }
 
 // ---------------------------------------------------------------------------
@@ -258,6 +289,24 @@ static void test_validator() {
     CHECK_STR(r.get_str("SECRET"), std::string("0123456789abcdef"), "SECRET");
     CHECK(r.get_int("PORT") == 8080, "PORT");
     CHECK(r.get_bool("DEBUG") == false, "DEBUG 用默认值");
+
+    // ⚠️ RuleKind::Int 的校验用的是 parse_int<int64_t> ——
+    //    也就是「校验通过」的值可能超出 int 的 32 位范围。
+    //    以前 Result 只有 get_int（32 位），读回来会被静默截断 ——
+    //    校验说 OK，读出来是另一个数。
+    //    现在补上了 get_int64 / try_int64。
+    {
+        Source big_src;
+        big_src["BIG"] = "9007199254740993";   // 2^53 + 1
+        Config big_cfg(big_src);
+
+        auto br = Validator().require("BIG", req_int()).run(big_cfg);
+        CHECK(br.ok(), "超出 int 范围的值通过 req_int 校验");
+        CHECK(br.get_int64("BIG") == 9007199254740993LL,
+              "Result::get_int64 读回完整值（不被截断）");
+        CHECK(br.try_int64("BIG").value_or(0) == 9007199254740993LL,
+              "Result::try_int64 读回完整值（不被截断）");
+    }
 
     // 失败情况
     Source bad;

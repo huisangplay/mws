@@ -90,16 +90,16 @@ namespace url {
 // 为什么保留 ! * ' ( )：
 //   RFC 3986 说是 sub-delims，但 RFC 2396（旧规范）把它们标为 unsafe。
 //   实际上浏览器和 curl 都会原样发送，保留它们兼容性更好。
-inline bool is_unreserved(unsigned char c) {
+[[nodiscard]] inline bool is_unreserved(unsigned char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
            c == '~' || c == '!' || c == '*' || c == '\'' || c == '(' || c == ')';
 }
 
-inline const char* hex_digits() { return "0123456789ABCDEF"; }
+[[nodiscard]] inline const char* hex_digits() { return "0123456789ABCDEF"; }
 
 // 编码（可指定哪些字符「额外不编码」，比如已经编码好的路径）
-inline std::string encode(std::string_view s, bool encode_slash = true) {
+[[nodiscard]] inline std::string encode(std::string_view s, bool encode_slash = true) {
     std::string out;
     out.reserve(s.size());
     for (unsigned char c : s) {
@@ -119,7 +119,7 @@ inline std::string encode(std::string_view s, bool encode_slash = true) {
 // 处理 '+' -> 空格：这是 application/x-www-form-urlencoded 的约定。
 // 但在 **路径** 里 '+' 应该是字面加号，不是空格。
 // 所以解码路径时传 plus_as_space=false。
-inline std::string decode(std::string_view s, bool plus_as_space = false) {
+[[nodiscard]] inline std::string decode(std::string_view s, bool plus_as_space = false) {
     std::string out;
     out.reserve(s.size());
 
@@ -155,7 +155,7 @@ inline std::string decode(std::string_view s, bool plus_as_space = false) {
 //   make_query({{"a","1"},{"b","hello world"}})  ->  "a=1&b=hello%20world"
 //
 // 顺序按传入顺序（用 map 的话会按 key 排序）。
-inline std::string make_query(
+[[nodiscard]] inline std::string make_query(
     const std::vector<std::pair<std::string, std::string>>& params) {
     std::string out;
     for (const auto& [k, v] : params) {
@@ -180,7 +180,7 @@ inline std::string make_query(
 //
 // 没有 '=' 的片段当成空值（a -> ("a","")）。
 // 空片段（"a=1&&b=2" 中间那个）直接跳过。
-inline std::vector<std::pair<std::string, std::string>> parse_query(
+[[nodiscard]] inline std::vector<std::pair<std::string, std::string>> parse_query(
     std::string_view raw, bool plus_as_space = false) {
     std::vector<std::pair<std::string, std::string>> out;
     size_t pos = 0;

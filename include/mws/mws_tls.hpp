@@ -1,4 +1,4 @@
-// ===========================================================================
+﻿// ===========================================================================
 // mws_tls.hpp —— 线程局部存储（TLS）的安全封装
 //
 // ===========================================================================
@@ -238,7 +238,7 @@ inline DWORD& fls_index() noexcept {
 }
 
 // 读当前线程的链表头
-inline ExitList* get_exit_list() noexcept {
+[[nodiscard]] inline ExitList* get_exit_list() noexcept {
     // ⚠️ 用 FLS 存指针（而不是 thread_local）——
     //    理由见文件头的说明（MinGW 的 thread_local 在间接调用路径上有坑）。
     return static_cast<ExitList*>(FlsGetValue(fls_index()));
@@ -264,7 +264,7 @@ inline pthread_key_t& key() noexcept {
 }
 
 // 读当前线程的链表头
-inline ExitList* get_exit_list() noexcept {
+[[nodiscard]] inline ExitList* get_exit_list() noexcept {
     return static_cast<ExitList*>(pthread_getspecific(key()));
 }
 

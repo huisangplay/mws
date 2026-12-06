@@ -3974,7 +3974,7 @@ private:
         return buf;
     }
 
-    // ok()/created()/accepted() 的公共实现：
+    // created()/accepted() 的公共实现：
     // 设状态码，body 非空时以 text/plain 发出。
     Res& status_with_text(int code, std::string_view body) {
         status_ = code;

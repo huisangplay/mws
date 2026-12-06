@@ -66,7 +66,7 @@ namespace detail {
 //   long long n;
 //   if (detail::double_to_ll(d, n)) { /* n 是可信的整数 */ }
 // ===========================================================================
-inline bool double_to_ll(double v, long long& out) noexcept {
+[[nodiscard]] inline bool double_to_ll(double v, long long& out) noexcept {
     // NaN / inf 直接排除（isfinite 同时排除两者）
     if (!std::isfinite(v)) return false;
 
@@ -81,10 +81,30 @@ inline bool double_to_ll(double v, long long& out) noexcept {
 }
 
 // 便捷版：能安全转换就返回 optional，不能就返回 nullopt。
-inline std::optional<long long> double_to_ll(double v) noexcept {
+[[nodiscard]] inline std::optional<long long> double_to_ll(double v) noexcept {
     long long out = 0;
     if (!double_to_ll(v, out)) return std::nullopt;
     return out;
+}
+
+// ===========================================================================
+// 饱和转换：double -> long long（越界钳到边界）
+//
+// 为什么需要：
+//   double_to_ll() 遇到越界会**拒绝**（返回 false），
+//   但有些场景需要的是「钳到边界」而不是「拒绝」——
+//   比如限流器的 Retry-After：
+//     * 拒绝 -> 拿不到值 -> 要另外决定 fallback
+//     * 钳位 -> 永远有个合理值（LLONG_MAX），逻辑更简单
+//
+//   NaN / inf 也钳到边界（inf -> LLONG_MAX，-inf -> LLONG_MIN，
+//   NaN -> 0，因为 NaN 没有「大小」）。
+// ===========================================================================
+[[nodiscard]] inline long long double_to_ll_sat(double v) noexcept {
+    if (std::isnan(v)) return 0;
+    if (v >= 9.2233720368547758e18) return LLONG_MAX;   // LLONG_MAX
+    if (v <= -9.2233720368547758e18) return LLONG_MIN;  // LLONG_MIN
+    return static_cast<long long>(v);
 }
 
 // ===========================================================================
@@ -103,7 +123,7 @@ inline std::optional<long long> double_to_ll(double v) noexcept {
 // 越界时返回 false（调用方决定用 fallback）。
 // ===========================================================================
 template <typename T>
-inline bool double_to_arith(double v, T& out) noexcept {
+[[nodiscard]] inline bool double_to_arith(double v, T& out) noexcept {
     static_assert(std::is_arithmetic_v<T>, "T 必须是算术类型");
 
     // bool / 浮点目标：直接转是安全的（double -> bool 饱和，double -> float
@@ -212,7 +232,7 @@ private:
 // 转小写（返回新 string —— 会分配）。
 //
 // HTTP 头名归一化用；热路径请改用 to_lower_into()。
-inline std::string to_lower(std::string_view s) {
+[[nodiscard]] inline std::string to_lower(std::string_view s) {
     std::string out(s);
     std::transform(out.begin(), out.end(), out.begin(),
                    [](unsigned char c) { return char(std::tolower(c)); });
@@ -223,7 +243,7 @@ inline std::string to_lower(std::string_view s) {
 //
 // 只比较不产生新字符串，热路径（逐个比对已存在的 header 名）用这个
 // 比「先 to_lower 再 ==」少一次堆分配。
-inline bool iequals(std::string_view a, std::string_view b) {
+[[nodiscard]] inline bool iequals(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
         if (std::tolower(static_cast<unsigned char>(a[i])) !=
@@ -237,7 +257,7 @@ inline bool iequals(std::string_view a, std::string_view b) {
 // 把 s 转成小写写进 buf（buf 至少要 s.size() + 1 字节）。
 //
 // 返回 buf 的 string_view —— 不分配堆内存。
-inline std::string_view to_lower_into(std::string_view s, char* buf) {
+[[nodiscard]] inline std::string_view to_lower_into(std::string_view s, char* buf) {
     for (size_t i = 0; i < s.size(); ++i) {
         buf[i] = char(std::tolower(static_cast<unsigned char>(s[i])));
     }
@@ -246,7 +266,7 @@ inline std::string_view to_lower_into(std::string_view s, char* buf) {
 }
 
 // 去掉首尾空白（空格 / 制表符）—— 返回 string_view，不分配。
-inline std::string_view trim(std::string_view s) {
+[[nodiscard]] inline std::string_view trim(std::string_view s) {
     auto is_space = [](char c) { return c == ' ' || c == '\t'; };
     while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
     while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
@@ -254,7 +274,7 @@ inline std::string_view trim(std::string_view s) {
 }
 
 // 去掉首尾空白（含 \r \n）—— 用于 HTTP 头部值这类可能带 CRLF 的场景。
-inline std::string_view trim_crlf(std::string_view s) {
+[[nodiscard]] inline std::string_view trim_crlf(std::string_view s) {
     size_t b = s.find_first_not_of(" \t\r\n");
     if (b == std::string_view::npos) return {};
     size_t e = s.find_last_not_of(" \t\r\n");
@@ -422,7 +442,7 @@ private:
 //   has_token("keep-alive, Close", "close")   -> true
 //   has_token("xclose", "close")               -> false
 //   has_token("chunked", "chunked")            -> true
-inline bool has_token(std::string_view list, std::string_view token) {
+[[nodiscard]] inline bool has_token(std::string_view list, std::string_view token) {
     if (token.empty()) return false;
     size_t pos = 0;
     while (pos <= list.size()) {
@@ -440,7 +460,7 @@ inline bool has_token(std::string_view list, std::string_view token) {
 // Base64 编码（RFC 4648 标准字母表 + '=' 补位）。
 //
 // 用途：HTTP Basic 认证、WS 握手 key、SHA-1 摘要。
-inline std::string base64_encode(const unsigned char* data, size_t len) {
+[[nodiscard]] inline std::string base64_encode(const unsigned char* data, size_t len) {
     static const char* tbl =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -480,7 +500,7 @@ inline std::string base64_encode(const unsigned char* data, size_t len) {
     return out;
 }
 
-inline std::string base64_encode(std::string_view s) {
+[[nodiscard]] inline std::string base64_encode(std::string_view s) {
     return base64_encode(reinterpret_cast<const unsigned char*>(s.data()),
                          s.size());
 }
@@ -562,7 +582,7 @@ inline void html_escape(std::string& out, std::string_view s) {
 }
 
 // HTML 转义（返回新字符串）
-inline std::string html_escape(std::string_view s) {
+[[nodiscard]] inline std::string html_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 16);
     html_escape(out, s);
@@ -576,7 +596,7 @@ inline std::string html_escape(std::string_view s) {
 //
 // 这是全 SDK **唯一**的一份布尔字面量表 ——
 // query 参数、路由参数、校验规则、env 变量都走这里，行为完全一致。
-inline std::optional<bool> parse_bool(std::string_view s) {
+[[nodiscard]] inline std::optional<bool> parse_bool(std::string_view s) {
     if (s.empty()) return std::nullopt;
     // 布尔字面量最长 5 个字符（"false"），超长的直接不是布尔值
     char buf[8];
@@ -612,7 +632,7 @@ namespace num {
 //   parse_int<int>("42abc")    -> nullopt
 //   parse_int<int>("-1")       -> -1（无符号类型会溢出，返回 nullopt）
 template <typename T>
-inline std::optional<T> parse_int(std::string_view s) {
+[[nodiscard]] inline std::optional<T> parse_int(std::string_view s) {
     if (s.empty()) return std::nullopt;
     T out{};
     auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
@@ -628,7 +648,7 @@ inline std::optional<T> parse_int(std::string_view s) {
 //   libstdc++ 直到很晚才支持浮点的 from_chars，
 //   而且很多实现直接不支持（返回 errc::invalid_argument）。
 //   所以用 strtod + 严格检查。
-inline std::optional<double> parse_double(std::string_view s) {
+[[nodiscard]] inline std::optional<double> parse_double(std::string_view s) {
     if (s.empty()) return std::nullopt;
 
     // strtod 会**跳过前导空白**（"  12" -> 12），
@@ -660,7 +680,7 @@ inline std::optional<double> parse_double(std::string_view s) {
 //   实际后果：拿到一个垃圾端口，连接到了一个意外的服务。
 //
 // 返回 nullopt 表示「不是合法端口」。
-inline std::optional<int> parse_port(std::string_view s) {
+[[nodiscard]] inline std::optional<int> parse_port(std::string_view s) {
     if (s.empty()) return std::nullopt;
     // 不允许符号（+/-）—— from_chars 对 unsigned 不接受 '-'，
     // 这里显式拒绝 '+'（from_chars 也不接受）。
