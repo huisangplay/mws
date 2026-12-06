@@ -762,7 +762,7 @@ public:
     //   16 是分界点。
     static constexpr size_t kObjectIndexThreshold = 16;
 
-    const JsonValue* find(std::string_view key) const {
+    [[nodiscard]] const JsonValue* find(std::string_view key) const {
         if (type != Type::Object) return nullptr;
 
         // ---- 索引路径 ----
@@ -830,11 +830,11 @@ public:
     }
 
     // 数组 / 对象 —— 类型不对返回空 vector
-    const std::vector<JsonValue>& as_array() const {
+    [[nodiscard]] const std::vector<JsonValue>& as_array() const {
         static const std::vector<JsonValue> kEmpty;
         return type == Type::Array ? array : kEmpty;
     }
-    const std::vector<std::pair<std::string, JsonValue>>& as_object() const {
+    [[nodiscard]] const std::vector<std::pair<std::string, JsonValue>>& as_object() const {
         static const std::vector<std::pair<std::string, JsonValue>> kEmpty;
         return type == Type::Object ? object : kEmpty;
     }
@@ -863,7 +863,7 @@ public:
     //   j.at_path("user.name")  ->  const JsonValue*
     //
     // 中间任一段不是对象就返回 nullptr（不抛异常）。
-    const JsonValue* at_path(std::string_view path) const {
+    [[nodiscard]] const JsonValue* at_path(std::string_view path) const {
         const JsonValue* cur = this;
         size_t pos = 0;
         while (pos < path.size()) {
@@ -1068,7 +1068,8 @@ public:
     //    否则调用方写 `.data()` / `.size()` 会编译失败。
     //    这靠 ValueFallback 这个 trait 规范化。
     template <typename T>
-    typename ValueFallback<T>::type value(std::string_view key, T fallback = T{}) const {
+    [[nodiscard]] typename ValueFallback<T>::type value(std::string_view key,
+                                                         T fallback = T{}) const {
         return convert_value<T>(find(key), fallback);
     }
 
@@ -1082,8 +1083,8 @@ public:
     // ⚠️ 如果你的 JSON 键本身含点（少见但合法），
     //    用 value() 而不是 value_at_path()。
     template <typename T>
-    typename ValueFallback<T>::type value_at_path(std::string_view path,
-                                                 T fallback = T{}) const {
+    [[nodiscard]] typename ValueFallback<T>::type value_at_path(std::string_view path,
+                                                               T fallback = T{}) const {
         return convert_value<T>(at_path(path), fallback);
     }
 
@@ -1431,7 +1432,7 @@ public:
         return *this;
     }
 
-    JsonValue parse() {
+    [[nodiscard]] JsonValue parse() {
         skip_bom();
         skip_ws();
         JsonValue v = parse_value();

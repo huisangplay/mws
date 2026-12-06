@@ -124,22 +124,22 @@ int main() {
             JsonParser p(s);
             p.max_depth(3);
             bool threw = false;
-            try {
-                p.parse();
-            } catch (const std::exception&) {
-                threw = true;
-            }
+              try {
+                  (void)p.parse();
+              } catch (const std::exception&) {
+                  threw = true;
+              }
             CHECK(threw, "max_depth(3) 生效");
 
             // 深度够的时候不报错
             JsonParser p2(s);
             p2.max_depth(10);
             bool threw2 = false;
-            try {
-                p2.parse();
-            } catch (const std::exception&) {
-                threw2 = true;
-            }
+              try {
+                  (void)p2.parse();
+              } catch (const std::exception&) {
+                  threw2 = true;
+              }
             CHECK(!threw2, "max_depth(10) 不报错");
         }
     }

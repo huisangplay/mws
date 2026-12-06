@@ -388,13 +388,20 @@ public:
     }
 
     // 处理一个相对路径
-    bool handle(std::string_view rel, const Req& req, Res& res) {
+    //
+    // ⚠️ 返回 void 而不是 bool：
+    //    之前返回 bool，但**每一条路径都 return true** ——
+    //    没有「没处理」的情况（找不到也回 404，穿越也回 403）。
+    //    恒真的返回值会让人误以为「返回 false = 没处理，让别的处理器接手」，
+    //    而实际上根本不会发生。
+    //    现在签名如实反映行为：**一定会写出响应**。
+    void handle(std::string_view rel, const Req& req, Res& res) {
         if (!rel.empty() && rel.front() == '/') rel.remove_prefix(1);
 
         // ---- 路径穿越防护 ----
         if (path_guard::looks_dangerous(rel)) {
             res.fail(status::FORBIDDEN, "forbidden path");
-            return true;
+            return;
         }
 
         std::filesystem::path full;
@@ -402,7 +409,7 @@ public:
             // 分不清是「穿越」还是「不存在」——
             // 这里统一报 403，避免通过状态码探测文件系统结构。
             res.fail(status::FORBIDDEN, "forbidden path");
-            return true;
+            return;
         }
 
         std::error_code ec;
@@ -427,7 +434,7 @@ public:
             if (!index_.empty() && std::filesystem::is_regular_file(index_file, ec) && !ec) {
                 if (!cache_control_.empty()) res.header("Cache-Control", cache_control_);
                 res.file(index_file);
-                return true;
+                return;
             }
             if (dir_listing_) {
                 std::string html;
@@ -435,17 +442,17 @@ public:
                 if (dl.render(dir_rel, html)) {
                     // html() 会自己设 Content-Type，不用再 type() 一次
                     res.html(html);
-                    return true;
+                    return;
                 }
             }
             res.fail(status::NOT_FOUND, "not found");
-            return true;
+            return;
         }
 
         ec.clear();
         if (!std::filesystem::is_regular_file(full, ec) || ec) {
             res.fail(status::NOT_FOUND, "not found");
-            return true;
+            return;
         }
 
         if (!cache_control_.empty()) {
@@ -453,7 +460,6 @@ public:
         }
         // res.file() 内部处理 Range / ETag / 304 / 分块读取
         res.file(full);
-        return true;
     }
 
 private:
