@@ -1476,7 +1476,9 @@ public:
     void remove_sink(const std::shared_ptr<sink>& s) {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
         auto next = std::make_shared<sink_list>(*sinks_);
-        next->erase(std::remove(next->begin(), next->end(), s), next->end());
+        // ⭐ 用 std::erase_if（C++20）而不是手写 erase(remove(...)) ——
+        //    手写版一旦写错迭代器范围就是 UB，std::erase_if 没有这种失配空间。
+        std::erase_if(*next, [&](const std::shared_ptr<sink>& item) { return item == s; });
         sinks_ = std::move(next);
     }
 

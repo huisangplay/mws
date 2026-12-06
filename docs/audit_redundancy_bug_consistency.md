@@ -265,6 +265,45 @@ client.get("/x");   // 看起来像「发了请求」，实际上响应被丢掉
 返回 `false` 表示「没发出去」（文件不存在 / 客户端已断开 / 已被发送过）。
 忽略返回值的话，调用方会以为文件已经发出去了。
 
+### 3. `logger::remove_sink()` 手写 `erase(remove(...))` 且**零测试覆盖**
+
+**位置**：`include/logger.hpp`
+
+现代化扫描第一轮只看了 `include/mws/*.hpp`，**漏了独立的
+`include/logger.hpp`** —— 那里还藏着一处手写的 Erase-Remove 惯用法：
+
+```cpp
+next->erase(std::remove(next->begin(), next->end(), s), next->end());
+```
+
+手写版一旦写错迭代器范围就是 **UB**，而 `std::erase_if` 没有这种失配空间。
+
+**更关键的是：这个函数从来没有测试覆盖过。**
+「`erase` 和 `remove` 必须配对」这种约定，靠编译器只能挡住**类型**不匹配，
+挡不住**范围**写错（比如 `remove` 用了一个容器的区间，`erase` 用了另一个）。
+
+**修复**：
+
+```cpp
+std::erase_if(*next, [&](const std::shared_ptr<sink>& item) { return item == s; });
+```
+
+**补测试**：新增 `tests/logger_sink_test.cpp`（33 条断言），覆盖：
+
+- `add_sink` / `sinks()` 的基本行为与顺序
+- `remove_sink` 删中间 / 删头部 / 删尾部
+- **删不存在的 sink 是无操作**（列表不变，其它 sink 不受影响）
+- 空列表上 `remove_sink`
+- 重复删除同一个 sink
+- **同一个 sink 加两次 -> remove 删掉全部匹配项**
+- 写时复制（copy-on-write）：`remove` 后**旧快照仍然有效**
+- `clear_sinks` 后仍可继续 `add_sink`
+- 端到端：被移除的 sink 不再收到日志
+
+> 💡 **变异测试验证**：把 `std::erase_if` 改成「只删第一个匹配项」
+> 后重新跑，新测试**确实失败**（1 条断言挂掉）——
+> 证明它能真正捕获「删少了」这类回归，不是空跑测试。
+
 ---
 
 ## 四、确认无问题（已复核）
@@ -309,7 +348,7 @@ sizeof(Result<int>) = 104
 
 ```
 构建：clean rebuild 通过，0 error / 0 warning
-测试：50/50 通过
+测试：51/51 通过
 发布包：隔离目录冒烟测试通过（含端到端 HTTP 请求）
 static_web：重新编译通过，零代码改动
 ```

@@ -625,6 +625,10 @@ mws_add_test(threadpool_cancel_test tests/threadpool_cancel_test.cpp)
 mws_add_test(logger_async_test tests/logger_async_test.cpp)
 # logger 的 level 枚举 <-> 整数转换测试（std::to_underlying 改造）
 mws_add_test(logger_level_test tests/logger_level_test.cpp)
+# logger 的 sink 管理测试（add_sink / remove_sink / clear_sinks）
+#   （remove_sink 用 std::erase_if 改造 —— 覆盖删不存在的 sink、重复项、
+#     写时复制快照等边界）
+mws_add_test(logger_sink_test tests/logger_sink_test.cpp)
 
 
 # 调试构建（-O0 + 符号，用于 gdb）

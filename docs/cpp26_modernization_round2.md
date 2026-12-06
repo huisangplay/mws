@@ -10,7 +10,7 @@
 
 | 项目 | 状态 | 效果 |
 |---|---|---|
-| `std::erase_if`（2 处） | ✅ **已做** | 少 2 个「erase/remove_if 必须配对」的失配点 |
+| `std::erase_if`（**3 处**） | ✅ **已做** | 少 3 个「erase/remove_if 必须配对」的失配点 |
 | `starts_with` / `ends_with`（**7 处**） | ✅ **已做** | 消掉 7 个「手数字符串长度」的 bug 温床 |
 | `ApiError::details_` → `optional<unique_ptr<JsonValue>>` | ✅ **已做** | **`ApiError` 240 → 88 字节（-63%）**，`Result<int>` 256 → **104** |
 | `std::span` 扩展（`DataSink::write` / `MultipartParser::feed`） | ✅ **已做** | 消除「指针对、长度错」的越界风险 |
@@ -18,7 +18,20 @@
 | `std::generator` 新 API | ⏸ 未做 | 见 §2.4 |
 | `std::inplace_vector` | ⏸ 待测量 | 见 §3.6 |
 
-**回归**：`ctest` **50/50 通过**（24.1s），构建零警告零错误。
+**回归**：`ctest` **51/51 通过**，构建零警告零错误。
+
+> 📌 **补扫发现（第 3 处 `std::erase_if`）**：
+> `logger.hpp` 的 `remove_sink()` 里还藏着一处手写
+> `erase(remove(...))` —— 第一轮扫描只看了 `include/mws/*.hpp`，
+> 漏了独立的 `include/logger.hpp`。
+>
+> 而且它**完全没有测试覆盖**，所以手写版的潜在迭代器失配
+> 一直没人发现。已一并改为 `std::erase_if`，并新增
+> `tests/logger_sink_test.cpp`（33 条断言）专门覆盖
+> `add_sink` / `remove_sink` / `clear_sinks`。
+>
+> 变异测试验证：把 `std::erase_if` 改成「只删第一个匹配项」后，
+> 新测试**确实报错**（1 条失败）—— 说明它不是空跑测试。
 
 ---
 
@@ -504,7 +517,7 @@ ADL `from_json` 路径），**保持不变**。
 
 | 优先级 | 项目 | 工程量 | 收益 | 风险 | 状态 |
 |---|---|---|---|---|---|
-| 🔴 高 | `std::erase_if`（2 处） | 极小 | 中（少一个易错点） | 零 | ✅ **已做** |
+| 🔴 高 | `std::erase_if`（**3 处**） | 极小 | 中（少一个易错点） | 零 | ✅ **已做** |
 | 🔴 高 | `starts_with`/`ends_with`（**7 处**） | 极小 | 中（**消掉手数字符串长度的 bug 温床**） | 零 | ✅ **已做** |
 | 🔴 高 | `ApiError::details_` → `optional<unique_ptr<JsonValue>>` | 小 | **大**（`ApiError` 240 → **88**，`Result<int>` 256 → **104**） | 低 | ✅ **已做** |
 | 🟢 低 | `std::span` 扩展（2 个公开 API） | 小 | 中（消除越界风险） | 低 | ✅ **已做** |
@@ -522,6 +535,9 @@ std::erase_if(sse_probes_, [](const std::weak_ptr<SseProbeEntry>& w) {
 
 // 2. include/mws/mws_middleware.hpp —— 线程缓冲清理
 std::erase_if(registered_, [&](const std::weak_ptr<ThreadBuf>& w) { ... });
+
+// 2.1 include/logger.hpp —— remove_sink（第三轮补扫发现）
+std::erase_if(*next, [&](const std::shared_ptr<sink>& item) { return item == s; });
 
 // 3. include/mws/mws.hpp —— Expect 头
 expect_hdr.starts_with("100-continue");
