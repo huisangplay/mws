@@ -3215,3 +3215,38 @@ sizeof(expected<int, ApiError>)  = 248     ← expected 反而更小
 
 > ⚠️ 其中 **uWebSockets 和 uSockets 是 Apache-2.0**，
 > 再分发时必须保留其版权声明与许可声明全文。
+
+---
+
+## 十四、版本
+
+当前版本：**v0.1.0**（预发布）
+
+```cpp
+#include "mws.hpp"
+
+MWS_VERSION           // "0.1.0"
+MWS_VERSION_MAJOR     // 0
+MWS_VERSION_MINOR     // 1
+MWS_VERSION_PATCH     // 0
+MWS_VERSION_HEX       // 0x00000100  （major<<16 | minor<<8 | patch）
+```
+
+版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
+
+| 位 | 变更含义 | 例子 |
+|---|---|---|
+| MAJOR | 不兼容的 API 变更 | `0.1.0` → `1.0.0` |
+| MINOR | 向后兼容的新功能 | `0.1.0` → `0.2.0` |
+| PATCH | 向后兼容的 bug 修复 | `0.1.0` → `0.1.1` |
+
+判断「某个 API 是不是我用的版本才有的」：
+
+```cpp
+#if MWS_VERSION_HEX >= 0x00010000
+    // 1.0.0 才有的 API
+#endif
+```
+
+> 这些宏是**编译期常量**，跟着头文件走 ——
+> 升级库文件即可生效，不需要动业务代码里的版本判断。

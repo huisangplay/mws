@@ -16,6 +16,35 @@
 #ifndef MWS_MOD_MWS
 #define MWS_MOD_MWS
 
+// ===========================================================================
+// 版本信息
+//
+//   MWS_VERSION          —— 完整版本号 "0.1.0"
+//   MWS_VERSION_MAJOR    —— 主版本号
+//   MWS_VERSION_MINOR    —— 次版本号
+//   MWS_VERSION_PATCH    —— 修订号
+//   MWS_VERSION_HEX      —— 0x00MMmmpp，方便数值比较
+//
+//   HEX 的编码方式：**major<<16 | minor<<8 | patch**
+//   所以 0.1.0 -> 0x00000100，1.2.3 -> 0x00010203。
+//   （每个段占 8 位，够用到 255 —— 现实里版本号不会超过这个范围）
+//
+// 用法：
+//   static_assert(MWS_VERSION_MAJOR >= 0);
+//   if (MWS_VERSION_HEX >= 0x00010000) { /* 用了 1.x 才有的新 API */ }
+//
+// ⚠️ 这些宏是**编译期常量**，跟着头文件走 ——
+//    升级库文件即可，不需要重新编译业务代码里的版本判断。
+// ===========================================================================
+#ifndef MWS_VERSION
+#    define MWS_VERSION          "0.1.0"
+#    define MWS_VERSION_MAJOR    0
+#    define MWS_VERSION_MINOR    1
+#    define MWS_VERSION_PATCH    0
+//   major<<16 | minor<<8 | patch  ->  0.1.0 = 0x00000100
+#    define MWS_VERSION_HEX      0x00000100
+#endif
+
 #include <uWebSockets/App.h>
 
 // uSockets 的底层 API（us_socket_timeout / us_socket_t）

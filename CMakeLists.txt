@@ -1,5 +1,29 @@
 ﻿cmake_minimum_required(VERSION 3.20)
-project(cpp_web_demo LANGUAGES C CXX)
+
+# ---------------------------------------------------------------------------
+# 项目信息
+#
+# ⚠️ 项目名保持 `cpp_web_demo`（历史名，改了会破坏现有构建脚本和文档引用）。
+#    对外的**产品名**是 `mws`（库名 / 头文件前缀 / 仓库名都是它）。
+#
+# 版本号用 Semantic Versioning：
+#   MAJOR.MINOR.PATCH
+#   MAJOR  —— 不兼容的 API 变更
+#   MINOR  —— 向后兼容的新功能
+#   PATCH  —— 向后兼容的 bug 修复
+# ---------------------------------------------------------------------------
+project(cpp_web_demo
+        VERSION 0.1.0
+        DESCRIPTION "mws —— 单头文件风格的 C++26 Web 框架"
+        HOMEPAGE_URL "https://github.com/huisangplay/mws"
+        LANGUAGES C CXX)
+
+# 产品名（对外统一用这个，不是项目名）
+set(MWS_PRODUCT_NAME "mws")
+set(MWS_VERSION       "${PROJECT_VERSION}")
+set(MWS_VERSION_MAJOR "${PROJECT_VERSION_MAJOR}")
+set(MWS_VERSION_MINOR "${PROJECT_VERSION_MINOR}")
+set(MWS_VERSION_PATCH "${PROJECT_VERSION_PATCH}")
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -607,6 +631,8 @@ mws_add_test(adl_form_test tests/adl_form_test.cpp)
 #   返回的是局部 std::string 的 view —— 函数返回后立刻析构 -> 悬垂。
 #   GCC 下「看起来正常」，Clang+ASan 下会读到垃圾。
 mws_add_test(dangling_view_test tests/dangling_view_test.cpp)
+# 版本宏测试（确保 MWS_VERSION / _MAJOR / _MINOR / _PATCH / _HEX 自洽）
+mws_add_test(version_test tests/version_test.cpp)
 # C++26 原生反射序列化测试（反射不可用时自动跳过）
 mws_add_test(json_reflect_test tests/json_reflect_test.cpp)
 # 优化回归测试：解压炸弹 / JSON 数值溢出 / 类型切换 / Accept-Encoding / 压缩上下文复用
