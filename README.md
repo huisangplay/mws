@@ -22,7 +22,7 @@ cpp_web_demo/
 ├── include/mws/      ← 22 个公开头文件（对外 API）
 ├── include/logger.hpp ← 自研日志库（框架不依赖，可选）
 ├── vendor/           ← 本地化依赖（头文件 + 预编译静态库）—— 离线构建用
-├── tests/            ← 52 个测试源文件（ctest 注册 43 个）
+├── tests/            ← 68 个测试源文件（ctest 注册 56 个）
 │   └── release/      ← 发布产物的冒烟测试（只用 build/release/ 编译）
 ├── examples/         ← 3 个演示程序
 ├── tools/            ← 辅助脚本（压测 / WS 客户端 / vendor 重建 / 发布打包 / include guard）
@@ -3201,3 +3201,17 @@ sizeof(expected<int, ApiError>)  = 248     ← expected 反而更小
 ## 十二、与 cpp-httplib 的对比
 
 见 [COMPARISON_httplib.md](COMPARISON_httplib.md)。
+
+---
+
+## 十三、许可证
+
+本项目采用 **MIT** 许可证，见 [`LICENSE`](LICENSE)。
+
+仓库里的 `vendor/` 包含预编译的第三方静态库
+（uWebSockets / uSockets / libuv / zlib / Brotli / Zstandard），
+各自许可证与再分发要求见
+[`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)。
+
+> ⚠️ 其中 **uWebSockets 和 uSockets 是 Apache-2.0**，
+> 再分发时必须保留其版权声明与许可声明全文。
