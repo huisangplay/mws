@@ -166,21 +166,20 @@ admin.get("/stats", ...);
 
 ### 3.1·一、Expect: 100-continue
 
-大文件上传时，客户端可以先问「我要发 1GB 了，你收得下吗」，
-服务端回 `100 Continue` 才开始传 —— 避免白传 1GB 才发现 413。
+大文件上传时，客户端可以先发送 `Expect: 100-continue`，再决定是否发送 body。
+但本项目底层 uWS 会在调用 handler 前自动回 `100 Continue`，因此**不能保证等业务批准后才开始上传**；拒绝时应返回 417 并关闭连接，尽量阻止客户端继续发送。
 
 ```cpp
-// 收到 Expect: 100-continue 时的决策
-// 返回 true = 继续（回 100 Continue），false = 拒绝（响应已由你发出）
+// 收到 Expect: 100-continue 时检查大小；底层可能已自动发送 100
 srv.expect_handler([](const mws::Req& req, mws::Res& res) {
     if (req.header_int("content-length", 0) > 100'000'000) {
-        res.fail(413, "TOO_LARGE", "body exceeds limit");
-        return false;      // 拒绝，不收 body
+        res.fail(417, "EXPECTATION_FAILED", "body exceeds limit");
+        return false;      // 拒绝，并关闭连接，尽量阻止继续上传
     }
-    return true;           // 继续
+    return true;           // 接受（不是“批准后才发送”的保证）
 });
 
-// 自动处理（默认行为）：小请求直接 100，大请求先查上限
+// 默认开启底层自动应答；关闭也不能撤回已经自动发送的 100
 srv.auto_expect_continue(true);
 ```
 
@@ -207,28 +206,24 @@ srv.reject_status(429);
 
 ### 3.1·三、延迟执行（defer）
 
-有些清理工作必须**等响应发完之后**才能做（比如关闭文件句柄、
-归还连接池资源）。`defer` 就是干这个的：
+`defer` 把任务排到事件循环线程的队列中，**不是响应完成回调**；任务通常在下一轮执行，
+并与其他任务共享一个 FIFO 队列。`Req`、`Res`、`Next` 只在当前调用栈/请求生命周期内有效，
+不要在后台线程保存引用或异步使用；后台任务应使用 `async`/`detach`，并复制所需数据，
+需要操作事件循环对象时再通过 `defer` 投递。下面仅演示数据复制与投递：
 
 ```cpp
-srv.get("/x", [](const Req& req, Res& res) {
-    srv.defer([&]{
-        // 响应发送完成后才跑
+srv.get("/x", [&srv](const Req& req, Res& res) {
+    auto value = std::string(req.header("x-value")); // 复制数据
+    srv.defer([value = std::move(value)] {
+        // 事件循环中的后续工作；不捕获 Req/Res/Next 引用
+        // 此处执行不代表客户端已经收完响应。
     });
     res.text("ok");
 });
 ```
 
-队列**有上限** —— 生产者比消费者快时（死循环广播、事件循环卡住），
-会丢**最旧的、可丢弃的**任务，防止内存被撑爆。
-
-关键任务（不能丢）走单独的队列，永远优先执行：
-
-```cpp
-srv.defer_critical([&]{
-    // 一定不会被丢掉
-});
-```
+普通队列有容量上限，拥塞时会丢弃最旧的可丢弃任务；`stop()` 后提交的任务也会丢弃。
+`defer_critical` 与普通任务仍在同一个 FIFO 队列，容量耗尽时也存在兜底丢弃，**没有“永不丢”保证**。
 
 ### 3.1·四、路由元数据批量应用
 
@@ -477,7 +472,8 @@ srv.post("/api/order", handler, aspects::AuthAspect{}, aspects::RateLimit{});
 
 ### 3.6 后置切面（After）
 
-`after` 在 handler 跑完、响应写出**之前**执行 —— 适合访问日志、耗时统计、响应头改写。
+`after` 在 handler 跑完、响应提交前执行 —— 适合访问日志、耗时统计和尚未提交时的响应头调整；
+它不是响应完成回调。流式响应一旦提交，After 不能再修改已提交的状态、响应头或内容。
 
 ```cpp
 srv.after([](const Req& req, Res& res) {
@@ -1077,8 +1073,13 @@ mws::staticfiles::StaticFiles files{"./public"};
 files.index("index.html");        // 目录默认首页
 files.directory_listing(true);    // 没有首页时列出目录内容
 files.cache_control("max-age=3600");
-srv.use(files);                   // 挂到服务器上
+files.serve(srv, "/static");       // /static/app.js 对应 ./public/app.js
 ```
+
+`files` 必须存活到服务结束：注册的 handler 捕获它的 `this`。
+当前 `serve()` 会注册 GET / HEAD 的 `/*`，前缀外请求或文件未命中直接返回
+404，不会继续调用 `srv.fallback()`。多个挂载会竞争相同的 catch-all 路由；
+需要多个目录时应自行分派，不能简单多次调用 `serve()`。
 
 ---
 
@@ -1157,6 +1158,9 @@ guard.reset();     // 主动注销（比如只想在某个作用域内有效）
 > `mws_middleware.hpp` **不 include** 任何日志库 —— 接 spdlog / zlog /
 > 自己写的都行，只要给一个回调。`mws_logging.hpp` 是「mws + logger.hpp」
 > 这一组合的现成适配器。
+>
+> 以下独立头文件写法用于源码树（include 路径需含 `include/` 和 `include/mws/`）；
+> 发布包已合并日志库及适配器，只需 `#include "mws.hpp"`。
 
 ### 快速开始
 
@@ -1185,7 +1189,8 @@ LOG_WARN("disk usage {:.1f}%", 87.5);
 | `LOG_ERROR(...)` | error | 出错了 |
 | `LOG_CRITICAL(...)` | critical | 致命错误 |
 
-参数走 `std::format`：**`{}` 占位 + 运行时类型检查**。
+参数走 `std::format`：**`{}` 占位 + `std::format_string` 编译期格式检查**；
+正文格式化仍在调用线程完成，异步模式也一样。
 
 ```cpp
 LOG_INFO("user {} logged in from {}", user_id, ip);
@@ -1193,7 +1198,7 @@ LOG_INFO("took {}ms", 12);                    // int 也行
 LOG_INFO("raw: {}", 42);                      // 自动转字符串
 ```
 
-不想让格式化开销发生在业务线程上，就用 `LOG_RAW_*`（不格式化，直接拼字符串）：
+已有完整文本时可用 `LOG_RAW_*`：只接收单条文本，不做占位替换，也不拼接多个参数：
 
 ```cpp
 LOG_RAW_INFO("already a string");
@@ -1213,8 +1218,7 @@ lg::init(lg::cfg()
     .max_size(10ull << 20)          // 单文件上限 10 MB
     .max_files(5)                   // 保留 5 个（含当前）
     .policy(lg::rotate_policy::daily)  // 按天滚动
-    .async(true)                    // 后台线程写盘
-    .queue_size(4096)               // 异步队列容量
+    .async(true, 4096)              // 后台线程写盘；异步队列容量 4096
     .color(true)                    // 控制台彩色
     .pattern("[%T] [%^%-5l%$] %v"));
 ```
@@ -1238,8 +1242,7 @@ lg::init(lg::cfg()
 | `.max_size(bytes)` | 单文件上限 | 5 MB |
 | `.max_files(n)` | 保留文件数（含当前） | 3 |
 | `.policy(p)` | 轮转策略 | `size` |
-| `.async(bool)` | 异步写入（后台线程） | `false` |
-| `.queue_size(n)` | 异步队列容量 | 8192 |
+| `.async(bool, queue = 8192)` | 异步写入（后台线程），同时设置队列容量 | `false`，容量 8192 |
 | `.overflow(p)` | 队列满时策略 | `block` |
 
 #### 轮转策略
@@ -1252,12 +1255,13 @@ lg::rotate_policy::hourly    // 按小时：a.log / a.log.2026-12-06.13
 
 #### 异步写入
 
-`.async(true)` 之后日志走后台线程，业务线程只做入队：
+`.async(true)` 将写出交给后台线程；调用线程仍完成正文格式化再入队。
+队列满时默认 `block`，因此不保证立即返回：
 
 ```cpp
 lg::init(lg::cfg().file("app.log").async(true));
 
-LOG_INFO("this returns immediately");   // 只是入队，不等磁盘
+LOG_INFO("queued message");            // 格式化后入队；队列满时默认阻塞
 ```
 
 队列满时的策略：
@@ -1312,6 +1316,9 @@ lg::set_pattern("[%^%-5l%$] %v");            // 彩色等级（%-5s = 左对齐�
 ```cpp
 auto db   = lg::create("db",   lg::level::debug);
 auto http = lg::create("http", lg::level::info);
+// create() 不自动添加输出目标，需显式配置 sink
+db->add_sink(std::make_shared<lg::console_sink>());
+http->add_sink(std::make_shared<lg::console_sink>());
 
 LOG_TO(db.get(),   lg::level::info, "query took {}ms", 12);
 LOG_TO(http.get(), lg::level::info, "GET {} -> {}", "/api/x", 200);
@@ -1342,7 +1349,7 @@ lg::set_pattern("[%T] %v");
 lg::set_flush_level(lg::level::info);
 lg::set_async(true);
 lg::flush();                            // 手动 flush
-std::puts(lg::describe());              // 打印当前配置摘要
+std::puts(lg::describe().c_str());      // 打印当前配置摘要
 ```
 
 ### 等级字符串互转
@@ -1369,7 +1376,8 @@ lg::init("app.log");
 mws::mw::access_log_to_logger(srv);
 ```
 
-默认是**批量 flush**（每 100 条或每 1 秒 flush 一次）：
+默认是**批量 flush**：访问日志回调中每 100 条，或检查到距上次 flush 已过 1 秒时触发。
+**不是后台定时器**；没有新请求就不会触发时间检查，空闲前的尾批可用 `lg::flush()` 手动刷出：
 
 ```cpp
 // 每条都 flush —— 调试 / 小流量时用
@@ -1381,7 +1389,7 @@ mws::mw::access_log_to_logger(srv, false, /*flush_every=*/50, /*flush_interval_m
 
 > **为什么默认不每条 flush**：每次 flush 都是一次 `write` 系统调用，
 > 高频场景下吞吐会从 **4 万 req/s 掉到 130 req/s**。
-> 批量 flush 既保证 `tail -f` 能实时看到日志，吞吐又基本不受影响。
+> 批量 flush 可减少高频刷盘开销；尾批是否及时可见取决于后续请求或显式 flush。
 
 要接到别的日志系统（spdlog / zlog / 自己写的），走回调：
 
@@ -1470,6 +1478,9 @@ cli.follow_redirects(5);                 // 最多跟随 5 次 3xx（0 = 不跟�
 
 > `timeout()` / `connect_timeout()` 收的是 `std::chrono::milliseconds` ——
 > 传 `std::chrono::seconds(30)` 会隐式转换成毫秒，正好是你想要的。
+>
+> `timeout()` 是**每次底层 HTTP 往返**的超时预算；重试、跟随重定向会重新开始预算。
+> 重试退避时间另计，因此整次调用可能超过设置时长，不能将它当作跨重试/重定向的总期限。
 
 ### 7.1·二、GET 的几个变体
 
@@ -1596,18 +1607,17 @@ mws::Client cli("http://api.internal");
 cli.retry(3, std::chrono::milliseconds(100));   // 3 次，100ms 起指数退避
 ```
 
-**自动的幂等性判断**（避免重复下单这类事故）：
+**默认按幂等方法重试**（避免重复下单）：
 
 | 情况 | 是否重试 |
 |---|---|
-| `GET` / `HEAD` / `OPTIONS` / `PUT` / `DELETE` | ✅ |
-| `POST` / `PATCH` | ❌（除非你自己指定） |
-| 连接失败 / 超时（传输层错误） | ✅（任何方法） |
-| `429` / `502` / `503` / `504` | ✅（任何方法） |
+| `GET` / `HEAD` / `OPTIONS` / `PUT` / `DELETE` / `TRACE` + `429` / `502` / `503` / `504` | ✅ |
+| `POST` / `PATCH` 的 HTTP 状态重试 | ❌ |
+| 连接失败 / 超时（传输层错误） | ✅，但请求可能已到达服务端，`POST` 也可能重复 |
 
-退避是 `base * 2^(n-1)`，并带 **±25% jitter**（防止服务恢复时的「惊群」）。
-`Retry-After` 头会被尊重（支持秒数和 HTTP-date 两种格式），
-实际等待时间取 `max(退避值, Retry-After)`。
+退避是 `base * 2^(n-1)`，并带 **±25% jitter**。若 `Retry-After` 是正数秒数，
+直接采用该值（当前实现上限 60 秒），而不是再与退避取最大值；HTTP-date 格式目前不解析，无有效提示时才使用退避。
+自定义 `retry_policy` 可改变上述默认限制，但仍需自行承担非幂等请求重复执行的风险。
 
 精细控制用 `retry_policy`：
 
@@ -1947,16 +1957,24 @@ ws.route("/ws", {
     },
 });
 
-// 从**任意线程**发布（线程安全）
-size_t sent = ws.publish_topic("room:42", "有人说话了");
-size_t sent2 = ws.publish_topic("room:42", binary, mws::ws::MsgType::binary);
+// publish_topic 直接调用 app.publish；不要从任意线程直接调用。
+// 跨线程时，把值捕获后 defer 到服务器事件循环：
+srv.defer([&ws, msg = std::string("有人说话了")] {
+    ws.publish_topic("room:42", msg);
+});
 
-// 有多少人订阅了
+// 二进制同样复制数据，并在事件循环中发布
+srv.defer([&ws, binary = std::string(binary)] {
+    ws.publish_topic("room:42", binary, mws::ws::MsgType::binary);
+});
+
+// 有多少人订阅了（仅事件循环线程读取）
 size_t n = ws.topic_subscriber_count("room:42");
 ```
 
-`publish_topic()` 走 uWS 的 `TopicTree`，消息进队列后由 uWS 在自己的线程里投递 ——
-**所以它是唯一能跨线程用的发送方式**。
+`publish_topic()` 最终直接调用 `app.publish()`；它不是跨线程安全 API，也不保证返回时已经送达。
+示例中的 `srv.defer` 只是把调用串回事件循环，且通过值捕获避免异步使用失效引用。
+`topic_subscriber_count()` 同样应在事件循环线程读取，并且只能作为当时的订阅者数量提示。
 
 > 跨线程要「广播给所有连接」时，正确做法是：
 > 让每个客户端订阅一个内部主题（比如 `"__broadcast__"`），
@@ -2034,18 +2052,22 @@ ws.route("/ws", {
 
 ### 8.0 两条路径：反射（省事） vs ADL（通用）
 
-JSON 序列化有**两条独立**的路径，**任选其一**：
+JSON 自定义类型有**反射与 ADL** 两条路径；反射可处理的类型优先走反射，不能用 ADL 覆盖：
 
 | | **路径 A：C++26 反射** | **路径 B：ADL 自由函数** |
 |---|---|---|
 | 需要写代码吗 | ❌ 不用 | ✅ 每个类型写 1~2 个函数 |
-| 编译器要求 | GCC 16+ 且 `-freflection` | **任何 C++17+ 编译器** |
-| 支持的类型 | 聚合体（public 成员） | **任何类型**（含非聚合体） |
+| 编译器要求 | GCC 16+ 且 `-freflection` | **支持 C++20 concepts / requires 的编译器与标准库**（非 C++17） |
+| 支持的类型 | 聚合体（public 成员） | 不走内置 / 反射重载的自定义类型（含非聚合体） |
 | 字段名怎么定 | 成员名 | 你自己定 |
 | 适合 | 纯数据 DTO | 有特殊逻辑 / 老编译器 / 非聚合体 |
 
-**两条路径可以混用** —— 反射能处理的自定义类型走反射，
-不能处理的走 ADL，互不干扰。
+**两条路径可以混用** —— 反射能处理的自定义类型走反射，不能处理的走 ADL。
+要确保自定义逻辑被调用，可像下例 `Money` 一样使用非聚合类型。
+
+> 单独使用 JSON 模块至少需要 C++20；完整框架仍按项目的 C++26 配置构建。
+> 源码树可 `#include "mws/mws_json.hpp"`（include 路径为 `include/`），或像下文
+> 配置 `include/mws/` 后引用 `"mws_json.hpp"`；发布包只需 `#include "mws.hpp"`。
 
 #### 路径 A：反射（推荐）
 
@@ -2073,7 +2095,7 @@ auto u = mws::json::from_json<User>(body);
 > ⚠️ 反射是**可选增强**，不是必需。
 > 编译期用宏 `MWS_HAS_CPP26_REFLECTION` 判断（1 = 可用，0 = 不可用）。
 
-#### 路径 B：ADL 自由函数（任何编译器都可用）
+#### 路径 B：ADL 自由函数（不要求反射，仍需 C++20）
 
 在**类型所在的命名空间**里提供自由函数（ADL 规则）：
 
@@ -2082,6 +2104,8 @@ namespace app {
 
 struct Money {
     long long cents;
+    // 用户声明构造函数使其成为非聚合类型，开启反射后仍走 ADL
+    explicit Money(long long value = 0) : cents(value) {}
 };
 
 // 序列化
@@ -2170,7 +2194,7 @@ auto b = dom.as_bool();                // std::optional<bool>
 double n2 = dom.as_number(0.0);
 std::string_view s2 = dom.as_string("default");
 
-// ---- 数组 / 对象（类型不对返回空容器）----
+// ---- 数组 / 对象（只读引用；类型不对返回静态空容器）----
 const auto& arr = dom.as_array();
 const auto& obj = dom.as_object();     // vector<pair<string, JsonValue>>
 
@@ -2179,7 +2203,7 @@ const auto& obj = dom.as_object();     // vector<pair<string, JsonValue>>
 auto p = dom.try_array();              // optional<const vector<JsonValue>*>
 if (!p) {
     // 不是数组
-} else if (p->empty()) {
+} else if ((*p)->empty()) {
     // 是数组，但是空的
 }
 
@@ -2253,12 +2277,12 @@ auto v = dom.value_at_path("user.profile.name", "unknown");
 bool has = dom.contains("user");
 
 // 清空 / 重置
-dom.reset_to(JsonValue::Type::Object);   // 重置成空对象
-dom.reset_to(JsonValue::Type::Array);    // 重置成空数组
+dom.set_type(JsonValue::Type::Object);   // 重置成空对象
+dom.set_type(JsonValue::Type::Array);    // 重置成空数组
 
-// 嵌套的数组 / 对象访问器
-auto& a = dom.as_array();
-auto& o = dom.as_object();
+// 数组 / 对象访问器只提供只读视图；修改请用 set/push_back 等
+const auto& a = dom.as_array();
+const auto& o = dom.as_object();
 ```
 
 ### 8.1·四、解析器的其它用法
@@ -2273,21 +2297,23 @@ parser.max_depth(32);      // 超过就报错
 auto dom = parser.parse();
 ```
 
-> ⚠️ **JSON 解析失败是抛异常，不是返回 nullopt** ——
-> `json::parse()` / `from_json<T>()` 失败都抛 `std::runtime_error`。
-> 要「不抛异常」的版本，用 `ClientResponse::json<T>()`（客户端），
-> 它失败返回 `std::nullopt`。
->
-> 服务端如果要处理客户端发来的坏 JSON，记得 catch：
->
-> ```cpp
-> try {
->     auto dom = mws::json::parse(req.body());
->     // ...
-> } catch (const std::exception& e) {
->     res.fail(400, "BAD_JSON", e.what());
-> }
-> ```
+处理不可信输入，优先用 `mws::json::try_parse()`：解析失败返回 `std::nullopt`，
+可通过 `std::string* error` 取得错误信息（成功时不会清空它）：
+
+```cpp
+std::string error;
+auto dom = mws::json::try_parse(req.body(), &error);
+if (!dom) {
+    res.fail(400, "BAD_JSON", error);
+    return;
+}
+// 使用 *dom；不需要错误详情时可只传 body
+```
+
+> `parse()` / `from_json<T>()` 的解析或类型错误仍抛 `std::runtime_error`，
+> 服务端调用时应捕获异常，避免逃出请求回调；`try_parse()` 只解析 DOM，
+> 不会替后续 `from_json<T>(*dom)` 捕获类型转换异常。
+> 客户端的 `ClientResponse::json<T>()` 则在失败时返回 `std::nullopt`。
 
 ---
 
@@ -2580,15 +2606,20 @@ url = postgres://localhost/app
 ### 多来源合并（优先级）
 
 ```cpp
-// 环境变量 > .env > INI
+// 当前 from_all() 的实际优先级：INI > .env > 环境变量
+// merge() 先到先得，不覆盖已有键。
 auto cfg = config::from_all(".env", "config.ini");
 
-// 或者手动合并
-Config cfg;
-cfg.merge(config::ini_source("config.ini"));     // 最低
-cfg.merge(config::dotenv_source(".env"));
-cfg.merge(config::env_source());                  // 最高（不覆盖已有的）
+// 若部署时要求环境变量 > .env > INI，应从高优先级开始合并：
+Config deployment_cfg;
+deployment_cfg.merge(config::env_source());
+deployment_cfg.merge(config::dotenv_source(".env"));
+deployment_cfg.merge(config::ini_source("config.ini"));
 ```
+
+当前 `from_env_with_dotenv()` 同样是 `.env` 优先于环境变量。
+这些工厂函数尚不提供通常期望的“环境变量覆盖文件”语义；需要这种行为时，
+使用上面的手动合并顺序。单个键需要显式覆盖时使用 `set()`。
 
 ### 声明式校验
 
@@ -2694,7 +2725,13 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DMWS_VENDORED_DEPS=OFF
 
 ## 九·五、发布（单头文件 + 单静态库）
 
-服务端和客户端**合并成一个** `mws.hpp`。
+发布版把服务端、客户端、JSON、Logger 和访问日志适配器**合并成一个**
+`mws.hpp`。只需这个头文件和 `libmws.a`，无需另带 `logger.hpp`、JSON 库
+或第三方头文件目录。
+
+注意源码版与发布版的区别：源码树中的 `include/mws/mws.hpp` 是服务端核心，
+扩展模块按需包含；发布版同名头文件是完整合并版。不要按文件名相同就将二者互换。
+JSON 和 Logger 的 inline / 模板实现位于头文件，底层依赖实现位于静态库。
 
 ```bash
 cmake --build build --target release
@@ -2705,21 +2742,22 @@ cmake --build build --target release
 ```
 build/release/
 ├── include/
-│   ├── mws.hpp          单头文件（服务端 + 客户端全在里面）
-│   ├── uWebSockets/     uWebSockets 头文件
-│   ├── uSockets/        uSockets 头文件
-│   ├── brotli/          brotli 头文件
-│   ├── zlib.h zstd.h ... zlib / zstd 头文件（平铺）
-│   └── logger.hpp       自研日志库
+│   └── mws.hpp          单头文件（含服务端 / 客户端 / JSON / Logger / 扩展）
 ├── lib/
 │   └── libmws.a         单静态库（含 uSockets / libuv / zlib / brotli / zstd）
-└── README.md            发布说明
+├── examples/            可独立构建的发布包样例（附 CMakeLists.txt）
+├── README.md            完整参考文档（本文件）
+├── QUICKSTART.md        发布包快速说明与样例编译命令
+├── LICENSE
+└── THIRD_PARTY_LICENSES.md
 ```
 
 用法：
 
 ```cmake
 add_executable(myapp main.cpp)
+target_compile_features(myapp PRIVATE cxx_std_23) # 合并版需要相应标准库支持
+# 使用反射序列化时，另需支持 C++26 反射的编译器及对应选项。
 target_include_directories(myapp PRIVATE mws_release/include)
 target_link_directories(myapp PRIVATE mws_release/lib)
 target_link_libraries(myapp PRIVATE mws
@@ -2738,10 +2776,42 @@ srv.get("/ping", [](const mws::Req&, mws::Res& res) {
 });
 srv.run("127.0.0.1", 8080);
 
-// 客户端
+// 客户端（在另一个程序或线程中运行）
 mws::Client cli("http://127.0.0.1:8080");
 auto resp = cli.get("/ping");
 ```
+
+### 发布包：同时使用 JSON 与 Logger
+
+下面是独立的完整程序，只包含发布的 `mws.hpp`，无需初始化服务器。
+
+```cpp
+// doccheck: release-header
+#include "mws.hpp"
+
+int main() {
+    lg::init(lg::cfg().file("app.log").async(true, 4096));
+
+    auto user = mws::json::JsonValue::make_object();
+    user.set("name", "alice");
+    user.set("age", 30);
+    const auto text = user.dump();
+    LOG_INFO("JSON: {}", text);
+
+    std::string error;
+    if (auto parsed = mws::json::try_parse(text, &error)) {
+        if (const auto* name = parsed->find("name")) {
+            LOG_INFO("name={}", name->as_string("unknown"));
+        }
+    } else {
+        LOG_ERROR("invalid JSON: {}", error);
+    }
+
+    lg::shutdown(); // 正常退出前排空异步日志
+}
+```
+
+JSON 的 DOM、ADL 与反射用法见第八节，日志等级、sink、滚动与异步配置见六·九节。
 
 > **纯客户端场景**（爬虫 / 调用第三方 API / CI 脚本）如果不想拖进
 > uWebSockets，源码树里的 `include/mws/mws_client.hpp` 仍然可以单独用。
@@ -2749,8 +2819,8 @@ auto resp = cli.get("/ping");
 
 **实现要点**（`tools/release.cmake` + `tools/amalgamate.cmake`）：
 
-- 按**拓扑序**合并 `include/mws/*.hpp`（19 个模块），
-  内联本地 include，保留外部 `<...>`。
+- 按**拓扑序**合并 `include/mws/*.hpp` 和 `include/logger.hpp`，
+  同时内联所需第三方头文件；保留标准库与系统头文件依赖。
 - 每个模块包在自己的 `#ifndef MWS_MOD_XXX` guard 里 ——
   这样用户即使同时 include 发布的 `mws.hpp` 和源码树的 `mws_client.hpp`
   （两边共享 `str / url / http / json`），也不会重复定义。

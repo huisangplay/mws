@@ -1,0 +1,37 @@
+cmake_minimum_required(VERSION 3.25)
+project(mws_release_examples LANGUAGES CXX)
+
+# 支持标准 include/lib 目录和 GitHub 发布的平铺目录。
+get_filename_component(MWS_PACKAGE_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+find_path(MWS_PACKAGE_INCLUDE mws.hpp
+    PATHS "${MWS_PACKAGE_ROOT}/include" "${MWS_PACKAGE_ROOT}" NO_DEFAULT_PATH REQUIRED)
+find_library(MWS_PACKAGE_LIBRARY NAMES mws libmws
+    PATHS "${MWS_PACKAGE_ROOT}/lib" "${MWS_PACKAGE_ROOT}" NO_DEFAULT_PATH REQUIRED)
+
+# GCC 的 std::print / std::println 可能需要实验标准库。
+find_library(MWS_EXAMPLES_STDCXXEXP NAMES stdc++exp stdcpp-exp)
+include(CheckCXXCompilerFlag)
+set(CMAKE_REQUIRED_FLAGS "-std=c++26")
+check_cxx_compiler_flag("-freflection" MWS_EXAMPLES_CPP26_REFLECTION)
+unset(CMAKE_REQUIRED_FLAGS)
+foreach(example demo main bench_test)
+    add_executable(${example} "${example}.cpp")
+    target_compile_features(${example} PRIVATE cxx_std_23)
+    if(MWS_EXAMPLES_CPP26_REFLECTION)
+        set_property(TARGET ${example} PROPERTY CXX_STANDARD 26)
+        target_compile_options(${example} PRIVATE -freflection)
+    elseif(example STREQUAL "main")
+        message(FATAL_ERROR "main.cpp 展示反射序列化，需要支持 C++26 及 -freflection 的编译器")
+    endif()
+    target_include_directories(${example} PRIVATE "${MWS_PACKAGE_INCLUDE}")
+    target_link_libraries(${example} PRIVATE "${MWS_PACKAGE_LIBRARY}")
+    if(MWS_EXAMPLES_STDCXXEXP)
+        target_link_libraries(${example} PRIVATE "${MWS_EXAMPLES_STDCXXEXP}")
+    endif()
+    if(WIN32)
+        target_link_libraries(${example} PRIVATE ws2_32 iphlpapi advapi32 userenv psapi dbghelp shell32 ole32 user32)
+    else()
+        find_package(Threads REQUIRED)
+        target_link_libraries(${example} PRIVATE Threads::Threads)
+    endif()
+endforeach()

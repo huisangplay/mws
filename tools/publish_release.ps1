@@ -96,7 +96,9 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 Copy-Item (Join-Path $releaseDir 'include\mws.hpp') (Join-Path $stage 'mws.hpp') -Force
 Copy-Item (Join-Path $releaseDir 'lib\libmws.a')  (Join-Path $stage 'libmws.a') -Force
-Copy-Item (Join-Path $root 'README.md')             (Join-Path $stage 'README.md') -Force
+Copy-Item (Join-Path $releaseDir 'README.md')       (Join-Path $stage 'README.md') -Force
+Copy-Item (Join-Path $releaseDir 'QUICKSTART.md')   (Join-Path $stage 'QUICKSTART.md') -Force
+Copy-Item (Join-Path $releaseDir 'examples')        (Join-Path $stage 'examples') -Recurse -Force
 Copy-Item (Join-Path $root 'LICENSE')               (Join-Path $stage 'LICENSE') -Force
 Copy-Item (Join-Path $root 'THIRD_PARTY_LICENSES.md') (Join-Path $stage 'THIRD_PARTY_LICENSES.md') -Force
 

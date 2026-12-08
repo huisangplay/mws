@@ -10,7 +10,22 @@
 | `include/mws.hpp` | ~1.5 MB | **单头文件**（服务端 + 客户端 + 全部第三方头文件内容） |
 | `lib/libmws.a` | ~2.9 MB | 单静态库（uSockets / libuv / zlib / brotli / zstd 的实现） |
 
-**就这两个文件。** 拷贝到任何地方都能直接编译。
+运行库只需这两个文件。包内还附带完整 `README.md`、本快速说明 `QUICKSTART.md`、
+`examples/` 和许可证；完整 README 中引用的源码目录仅存在于源码仓库。
+
+## 编译样例
+
+在解压后的发布包根目录运行（这组样例包含反射演示，需要支持
+C++26 反射的 GCC 16+ 与 `-freflection`；构建配置会自动检测并开启）：
+
+```bash
+cmake -S examples -B examples-build
+cmake --build examples-build
+```
+
+生成 `demo`（带自检）、`main`（功能总览）和 `bench_test`。
+样例已改为只包含发布的 `mws.hpp`，无需源码树中的分模块头文件。
+`demo`、`main` 默认作为服务器持续运行，用法见各文件开头。
 
 > 第三方库（uWebSockets / uSockets / zlib / brotli / zstd）的
 > **头文件内容已经全部内联进 `mws.hpp`**，

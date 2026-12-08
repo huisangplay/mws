@@ -155,10 +155,10 @@ if ($Zip) {
     Copy-Item (Join-Path $inc 'mws.hpp')  (Join-Path $stageInc 'mws.hpp')
     Copy-Item (Join-Path $lib 'libmws.a') (Join-Path $stageLib 'libmws.a')
 
-    $readme = Join-Path $OutputDir 'README.md'
-    if (Test-Path $readme) {
-        Copy-Item $readme (Join-Path $staging 'README.md')
+    foreach ($doc in @('README.md', 'QUICKSTART.md', 'LICENSE', 'THIRD_PARTY_LICENSES.md')) {
+        Copy-Item (Join-Path $OutputDir $doc) (Join-Path $staging $doc)
     }
+    Copy-Item (Join-Path $OutputDir 'examples') (Join-Path $staging 'examples') -Recurse
 
     # 直接打包 staging 目录本身 —— 这样 zip 里的结构是
     #     include/mws.hpp

@@ -433,7 +433,20 @@ foreach ($m in $blocks) {
     # 这里临时降级 —— 真正的失败通过 $LASTEXITCODE 判断。
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    $out = & $compiler -std=c++20 -fsyntax-only @incs $src 2>&1 | Out-String
+    # 发布包示例必须检查合并头，不能误用源码版同名头文件。
+    $checkIncs = $incs
+    $checkStandard = '-std=c++20'
+    if ($body -match '// doccheck: release-header') {
+        $releaseInclude = Join-Path $RepoRoot 'build/release/include'
+        if (-not (Test-Path (Join-Path $releaseInclude 'mws.hpp'))) {
+            $ErrorActionPreference = $prevEap
+            Write-Error '发布头文件不存在，请先运行 cmake --build build --target release'
+            exit 2
+        }
+        $checkIncs = @("-I$releaseInclude")
+        $checkStandard = '-std=c++23'
+    }
+    $out = & $compiler $checkStandard -fsyntax-only @checkIncs $src 2>&1 | Out-String
     $ErrorActionPreference = $prevEap
     $ok = ($LASTEXITCODE -eq 0)
     $checked++

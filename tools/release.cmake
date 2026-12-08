@@ -489,12 +489,27 @@ if(MWS_HAS_ZSTD)
   set(ZSTD_TEXT " / zstd")
 endif()
 
-# README 是独立模板文件（避免在 cmake 里转义 markdown 的反引号）
+# 完整参考文档与发布包快速说明分别保留。
+configure_file("${MWS_ROOT}/README.md" "${MWS_OUT_DIR}/README.md" COPYONLY)
 configure_file(
   "${CMAKE_CURRENT_LIST_DIR}/release_README.md.in"
-  "${MWS_OUT_DIR}/README.md"
+  "${MWS_OUT_DIR}/QUICKSTART.md"
   @ONLY
 )
+foreach(_license LICENSE THIRD_PARTY_LICENSES.md)
+  configure_file("${MWS_ROOT}/${_license}" "${MWS_OUT_DIR}/${_license}" COPYONLY)
+endforeach()
+
+# 样例使用合并头；剥掉源码版的分模块 include，确保只依赖发布内容。
+file(REMOVE_RECURSE "${MWS_OUT_DIR}/examples")
+file(MAKE_DIRECTORY "${MWS_OUT_DIR}/examples")
+foreach(_example demo.cpp main.cpp bench_test.cpp)
+  file(READ "${MWS_ROOT}/examples/${_example}" _example_text)
+  string(REGEX REPLACE "#include \"mws_[^\"]+\\.hpp\"[^\n]*\n" "" _example_text "${_example_text}")
+  file(WRITE "${MWS_OUT_DIR}/examples/${_example}" "${_example_text}")
+endforeach()
+configure_file("${MWS_ROOT}/examples/CMakeLists.txt"
+               "${MWS_OUT_DIR}/examples/CMakeLists.txt" COPYONLY)
 
 # ---------------------------------------------------------------------------
 # 5. 清理旧的第三方头文件（如果之前生成过）
