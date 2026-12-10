@@ -58,6 +58,12 @@
 // TLS 安全封装（见文件头的说明：MinGW 上 thread_local + 非平凡析构会崩）
 #include "mws_tls.hpp"
 
+#include <future>
+#ifndef _WIN32
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
 #include <atomic>
 #include <charconv>
 #include <cstdio>
@@ -111,6 +117,44 @@ inline std::string lower_key(std::string_view key) {
         return std::string(to_lower_into(key, buf));
     }
     return to_lower(key);
+}
+
+// ---- Socket 调优（HTTP / WS 客户端共用，item 10）----
+// fd 由调用方从 us_socket_get_native_handle 取得（void* 即 fd 值本身）。
+// tcp_nodelay / SO_RCVBUF+SO_SNDBUF 按需设置；用户钩子异常被吞掉（不拖垮请求）。
+inline void apply_socket_tuning(LIBUS_SOCKET_DESCRIPTOR fd, bool tcp_nodelay,
+                                int buffer_size,
+                                const std::function<void(LIBUS_SOCKET_DESCRIPTOR)>& hook) {
+    if (tcp_nodelay) {
+#ifdef _WIN32
+        BOOL on = TRUE;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
+#else
+        int on = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+#endif
+    }
+    if (buffer_size > 0) {
+#ifdef _WIN32
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buffer_size), sizeof(buffer_size));
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buffer_size), sizeof(buffer_size));
+#else
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer_size, sizeof(buffer_size));
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer_size, sizeof(buffer_size));
+#endif
+    }
+    if (hook) { try { hook(fd); } catch (...) {} }
+}
+
+// 从 uSockets socket 取原生 fd 并应用调优；取不到句柄时静默跳过。
+inline void apply_socket_tuning_to(struct us_socket_t* sock, bool tcp_nodelay,
+                                   int buffer_size,
+                                   const std::function<void(LIBUS_SOCKET_DESCRIPTOR)>& hook) {
+    if (!sock) return;
+    void* h = us_socket_get_native_handle(0, sock);
+    if (!h) return;
+    auto fd = reinterpret_cast<LIBUS_SOCKET_DESCRIPTOR>(h);
+    apply_socket_tuning(fd, tcp_nodelay, buffer_size, hook);
 }
 }  // namespace detail
 
@@ -219,9 +263,9 @@ struct ClientResponse {
         return v ? *v : fallback;
     }
 
-    // 是否是重定向响应（3xx 且带 Location）
+    // 是否是重定向响应（301/302/303/307/308 且带 Location，与跟随逻辑同一判定）
     [[nodiscard]] bool is_redirect() const {
-        return status >= 300 && status < 400 && !header("location").empty();
+        return detail::is_redirect_status(status) && !header("location").empty();
     }
 
     // ---- body 便捷取值 ----
@@ -321,20 +365,7 @@ struct ClientResponse {
     // 注意不能简单地 find("json") —— 那样 "text/json-patch-fake"
     // 这种畸形类型也会被误判。
     [[nodiscard]] bool is_json() const {
-        std::string_view mt = detail::content_type_media(content_type());
-        if (mt.size() < 5) return false;
-        // 小写比较（media type 大小写不敏感）
-        constexpr size_t kStackCap = 64;
-        char buf[kStackCap];
-        std::string_view ct;
-        if (mt.size() < sizeof(buf)) {
-            ct = detail::to_lower_into(mt, buf);
-        } else {
-            ct = detail::to_lower(mt);
-        }
-        if (ct == "application/json" || ct == "text/json") return true;
-        // application/vnd.api+json / application/problem+json
-        return ct.ends_with("+json");
+        return detail::content_type_is_json(content_type());
     }
 };
 
@@ -481,18 +512,13 @@ inline bool cookie_path_match(const std::string& request_path,
 inline bool cookie_domain_match(const std::string& host,
                                 const std::string& domain) {
     if (domain.empty()) return true;
-    if (host == domain) return true;
-
-    // 规范要求 domain 不带前导 '.'
-    std::string d = domain;
-    if (!d.empty() && d[0] == '.') d.erase(0, 1);
-
-    if (host.size() > d.size() &&
-        host.ends_with(d) &&
-        host[host.size() - d.size() - 1] == '.') {
-        return true;
-    }
-    return false;
+    std::string_view d(domain);
+    if (!d.empty() && d.front() == '.') d.remove_prefix(1);
+    if (d.empty()) return true;
+    if (detail::iequals(std::string_view(host), d)) return true;
+    return host.size() > d.size() &&
+           detail::iequals(std::string_view(host).substr(host.size() - d.size()), d) &&
+           host[host.size() - d.size() - 1] == '.';
 }
 
 // ---- 解析绝对 URL ----
@@ -509,7 +535,8 @@ inline bool split_absolute_url(const std::string& url, std::string& host,
     size_t p = url.find("://");
     if (p == std::string::npos) return false;
 
-    scheme = url.substr(0, p);
+    scheme.assign(url.substr(0, p));
+    detail::lower_inplace(scheme);
 
     // authority 是 "host" 或 "host:port"（可能带 user:pass@）
     // path 是 "/" 开头的那一段（**包含 query**）
@@ -612,7 +639,7 @@ inline std::string strip_ipv6_brackets(const std::string& host) {
 //   * 相对路径     "path"                 -> 相对于 current_path
 inline std::string resolve_location(const std::string& current_path,
                                     const std::string& location) {
-    if (location.starts_with("http://") || location.starts_with("https://")) {
+    if (detail::istarts_with(location, "http://") || detail::istarts_with(location, "https://")) {
         size_t p = location.find("://");
         size_t slash = location.find('/', p + 3);
         return (slash == std::string::npos) ? "/" : location.substr(slash);
@@ -646,7 +673,7 @@ inline std::string resolve_location(const std::string& current_path,
 // ===========================================================================
 class Client {
 public:
-    using Auth = AuthInfo;
+    // 认证类型直接用 AuthInfo（不再另设 Client::Auth 同义别名）。
 
     [[nodiscard]] static AuthInfo basic(std::string u, std::string p) {
         return {AuthType::basic, std::move(u), std::move(p), {}};
@@ -666,7 +693,8 @@ public:
     // key 会自动转小写 —— 因为 HTTP 头不区分大小写，
     // 内部统一用小写存，避免 "X-Token" 和 "x-token" 变成两个头。
     Client& default_header(std::string k, std::string v) {
-        default_headers_[detail::to_lower(k)] = std::move(v);
+        detail::lower_inplace(k);
+        default_headers_[std::move(k)] = std::move(v);
         return *this;
     }
     Client& user_agent(std::string ua) {
@@ -692,6 +720,26 @@ public:
         default_headers_["cookie"] = std::move(c); return *this;
     }
     Client& max_body_size(size_t bytes) { body_limit_ = bytes; return *this; }
+
+    // ---- Socket 调优（item 10）----
+    // tcp_nodelay(true)：关 Nagle（小请求/流式场景降延迟）；默认关（不改变现有行为）。
+    Client& tcp_nodelay(bool on = true) { tcp_nodelay_ = on; return *this; }
+    [[nodiscard]] bool tcp_nodelay() const noexcept { return tcp_nodelay_; }
+    // SO_RCVBUF/SO_SNDBUF（字节，0=不改）；注意 OS 会按 doublesize 实际取整。
+    Client& socket_buffer_size(int bytes) {
+        socket_buffer_size_ = bytes < 0 ? 0 : bytes;
+        return *this;
+    }
+    [[nodiscard]] int socket_buffer_size() const noexcept { return socket_buffer_size_; }
+    // 原生 fd 钩子：每个新建（或复用）socket 上调用，拿到 LIBUS_SOCKET_DESCRIPTOR
+    // （Windows=SOCKET，POSIX=int）。钩子跑在请求线程、socket 已创建未写请求头时，
+    // 适合 setsockopt 自定义选项（SO_KEEPALIVE/SO_LINGER 等）。抛异常会被吞掉。
+    using SocketOptionFn = std::function<void(LIBUS_SOCKET_DESCRIPTOR)>;
+    Client& socket_option(SocketOptionFn fn) {
+        socket_option_ = std::move(fn);
+        return *this;
+    }
+    // socket 钩子统一用 socket_option()（不再另设 on_socket() 同义别名）。
 
     // =========================================================================
     // 重试（Retry）
@@ -814,7 +862,7 @@ public:
     // 读取 jar 里的某个 cookie
     [[nodiscard]] std::string jar_cookie(std::string_view name) const {
         std::lock_guard<std::mutex> lk(jar_mtx_);
-        auto it = jar_.find(std::string(name));
+        auto it = jar_.find(name);
         return it == jar_.end() ? std::string() : it->second.value;
     }
 
@@ -836,7 +884,10 @@ public:
 
     // 当前 origin（"host:port"）—— 判断「是不是同一个服务」用
     [[nodiscard]] std::string origin() const {
-        return host_ + ":" + std::to_string(port_);
+        std::string o = host_;
+        o += ':';
+        detail::append_int(o, port_);
+        return o;
     }
 
     // =========================================================================
@@ -876,7 +927,12 @@ public:
 
     // 移除一个默认头
     Client& remove_header(std::string_view key) {
-        default_headers_.erase(detail::lower_key(key));
+        char buf[64];
+        if (key.size() < sizeof(buf)) {
+            default_headers_.erase(detail::to_lower_into(key, buf));
+        } else {
+            default_headers_.erase(detail::lower_key(key));
+        }
         return *this;
     }
 
@@ -1195,6 +1251,85 @@ public:
         }
     }
 
+    // ---- 异步 API（item 8）----
+    // 同步阻塞的 get/post 等不会变。*_async 在后台线程用一份配置克隆执行，
+    // 调用线程立即返回；future 的结果与同步版完全一致（失败=nullopt）。
+    // 注意：不要在 async_future 析构时阻塞太久——std::async 的 future 析构会等待，
+    // 需要立即返回的场景请用回调重载（内部 detach 线程后不管）。
+    using AsyncCallback = std::function<void(std::optional<ClientResponse>)>;
+    [[nodiscard]] std::future<std::optional<ClientResponse>> request_async(
+        std::string method, std::string path, std::string body = "",
+        std::map<std::string, std::string> headers = {}, std::string content_type = "",
+        AuthInfo auth = AuthInfo{}) {
+        return async_impl([m = std::move(method), p = std::move(path), b = std::move(body),
+                           h = std::move(headers), ct = std::move(content_type), a = std::move(auth)](Client& c) mutable {
+            return c.request(std::move(m), std::move(p), std::move(b), std::move(h), std::move(ct), std::move(a));
+        });
+    }
+    [[nodiscard]] std::future<std::optional<ClientResponse>> get_async(
+        std::string path = "/", std::map<std::string, std::string> headers = {}, AuthInfo auth = AuthInfo{}) {
+        return async_impl([p = std::move(path), h = std::move(headers), a = std::move(auth)](Client& c) mutable {
+            return c.get(std::move(p), std::move(h), std::move(a));
+        });
+    }
+    [[nodiscard]] std::future<std::optional<ClientResponse>> post_async(
+        std::string path, std::string body = "", std::string content_type = "",
+        std::map<std::string, std::string> headers = {}, AuthInfo auth = AuthInfo{}) {
+        return async_impl([p = std::move(path), b = std::move(body), ct = std::move(content_type),
+                           h = std::move(headers), a = std::move(auth)](Client& c) mutable {
+            return c.post(std::move(p), std::move(b), std::move(ct), std::move(h), std::move(a));
+        });
+    }
+    [[nodiscard]] std::future<std::optional<ClientResponse>> put_async(
+        std::string path, std::string body = "", std::string content_type = "",
+        std::map<std::string, std::string> headers = {}, AuthInfo auth = AuthInfo{}) {
+        return async_impl([p = std::move(path), b = std::move(body), ct = std::move(content_type),
+                           h = std::move(headers), a = std::move(auth)](Client& c) mutable {
+            return c.put(std::move(p), std::move(b), std::move(ct), std::move(h), std::move(a));
+        });
+    }
+    [[nodiscard]] std::future<std::optional<ClientResponse>> patch_async(
+        std::string path, std::string body = "", std::string content_type = "",
+        std::map<std::string, std::string> headers = {}, AuthInfo auth = AuthInfo{}) {
+        return async_impl([p = std::move(path), b = std::move(body), ct = std::move(content_type),
+                           h = std::move(headers), a = std::move(auth)](Client& c) mutable {
+            return c.patch(std::move(p), std::move(b), std::move(ct), std::move(h), std::move(a));
+        });
+    }
+    [[nodiscard]] std::future<std::optional<ClientResponse>> del_async(
+        std::string path, std::map<std::string, std::string> headers = {}, AuthInfo auth = AuthInfo{}) {
+        return async_impl([p = std::move(path), h = std::move(headers), a = std::move(auth)](Client& c) mutable {
+            return c.del(std::move(p), std::move(h), std::move(a));
+        });
+    }
+    [[nodiscard]] std::future<std::optional<ClientResponse>> head_async(
+        std::string path, std::map<std::string, std::string> headers = {}, AuthInfo auth = AuthInfo{}) {
+        return async_impl([p = std::move(path), h = std::move(headers), a = std::move(auth)](Client& c) mutable {
+            return c.head(std::move(p), std::move(h), std::move(a));
+        });
+    }
+    // 回调版（fire-and-forget，后台线程完成后调用 cb；cb 为空则等同丢弃结果）
+    void request_async(std::string method, std::string path, std::string body,
+                       std::map<std::string, std::string> headers, std::string content_type,
+                       AuthInfo auth, AsyncCallback cb) {
+        async_cb([m = std::move(method), p = std::move(path), b = std::move(body),
+                  h = std::move(headers), ct = std::move(content_type), a = std::move(auth)](Client& c) mutable {
+            return c.request(std::move(m), std::move(p), std::move(b), std::move(h), std::move(ct), std::move(a));
+        }, std::move(cb));
+    }
+    void get_async(std::string path, std::map<std::string, std::string> headers, AuthInfo auth, AsyncCallback cb) {
+        async_cb([p = std::move(path), h = std::move(headers), a = std::move(auth)](Client& c) mutable {
+            return c.get(std::move(p), std::move(h), std::move(a));
+        }, std::move(cb));
+    }
+    void post_async(std::string path, std::string body, std::string content_type,
+                    std::map<std::string, std::string> headers, AuthInfo auth, AsyncCallback cb) {
+        async_cb([p = std::move(path), b = std::move(body), ct = std::move(content_type),
+                  h = std::move(headers), a = std::move(auth)](Client& c) mutable {
+            return c.post(std::move(p), std::move(b), std::move(ct), std::move(h), std::move(a));
+        }, std::move(cb));
+    }
+
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
@@ -1257,8 +1392,8 @@ private:
         scheme = "http";
         base_path.clear();
         size_t p = 0;
-        if (url.starts_with("https://")) { scheme = "https"; p = 8; }
-        else if (url.starts_with("http://")) { p = 7; }
+        if (detail::istarts_with(url, "https://")) { scheme = "https"; p = 8; }
+        else if (detail::istarts_with(url, "http://")) { p = 7; }
 
         size_t slash = url.find('/', p);
         std::string authority = (slash == std::string::npos)
@@ -1303,10 +1438,12 @@ private:
     static std::string make_boundary() {
         static std::atomic<uint64_t> counter{0};
         uint64_t n = counter.fetch_add(1);
-        return "----mwsform" + std::to_string(n) +
-               std::to_string(static_cast<uint64_t>(
+        std::string b = "----mwsform";
+        detail::append_int(b, n);
+        detail::append_int(b, static_cast<uint64_t>(
                                   std::chrono::steady_clock::now()
                                       .time_since_epoch().count()));
+        return b;
     }
 
     static bool read_file(const std::string& path, std::string& out) {
@@ -1322,8 +1459,9 @@ private:
         std::string body_to_send;    // Expect: 100-continue 时暂存的 body
         std::string raw;             // 未解析的原始数据
         int status = -1;
-        // 响应头（key 全小写）
-    std::map<std::string, std::string> headers;
+        // 响应头（key 全小写）。必须保持默认比较器：OpenCallback 签名与
+        // ClientResponse::headers 同类型，改透明比较器会破坏用户 lambda 的类型兼容。
+        std::map<std::string, std::string> headers;
         std::string body;
         bool headers_done = false;
         bool done = false;
@@ -1511,11 +1649,11 @@ private:
     }
 
     // 只看状态行里的状态码（不解析头）
-    static int peek_status_code(const std::string& head) {
+    static int peek_status_code(std::string_view head) {
         if (head.size() < 12) return -1;
         // ⭐ starts_with（C++20）而不是 compare(0, 5, "HTTP/") != 0
         //    —— 那个 `5` 是手数的，和字面量长度重复，改字面量就可能漏改。
-        if (!head.starts_with("HTTP/")) return -1;
+        if (!detail::istarts_with(head, "HTTP/")) return -1;
         size_t sp = head.find(' ');
         if (sp == std::string::npos) return -1;
         size_t sp2 = head.find(' ', sp + 1);
@@ -1567,13 +1705,14 @@ private:
             return s;
         }
 
-        std::string head = st->raw.substr(0, hdr_end);
-        st->raw.erase(0, hdr_end + 4);
-
+        std::string_view head(st->raw.data(), hdr_end);
         int code = peek_status_code(head);
+        st->raw.erase(0, hdr_end + 4);
         if (code != 200) {
             st->error = true;
-            st->error_msg = "代理拒绝连接 (HTTP " + std::to_string(code) + ")";
+            st->error_msg = "代理拒绝连接 (HTTP ";
+            detail::append_int(st->error_msg, code);
+            st->error_msg += ')';
             st->done = true;
             safe_close(s, st);
             return s;
@@ -1694,12 +1833,12 @@ private:
                 return s;
             }
 
-            std::string head = st->raw.substr(0, hdr_end);
-            st->raw.erase(0, hdr_end + 4);
+            std::string_view head(st->raw.data(), hdr_end);
 
             // 先看看状态码
             int code = peek_status_code(head);
             if (code >= 100 && code < 200 && code != 101) {
+                st->raw.erase(0, hdr_end + 4);
                 // 中间响应（100 Continue / 103 Early Hints ...）
                 // 丢掉它，继续找真正的响应
                 // （101 是 WebSocket 升级，不走这条路）
@@ -1712,7 +1851,9 @@ private:
                 continue;
             }
 
+            // parse 前视图指向 raw，解析只把结果拷进 st，必须先 parse 再 erase
             parse_status_and_headers(head, st);
+            st->raw.erase(0, hdr_end + 4);
             st->headers_done = true;
             // 解析一次 Content-Length，流式 / 缓冲两条路径共用
             st->parse_content_length();
@@ -1816,8 +1957,11 @@ private:
                     st->done = true;   // 正常：靠关闭结束响应体
                 } else {
                     st->error = true;
-                    if (st->error_msg.empty())
-                        st->error_msg = "连接被关闭 (code=" + std::to_string(code) + ")";
+                    if (st->error_msg.empty()) {
+                        st->error_msg = "连接被关闭 (code=";
+                        detail::append_int(st->error_msg, code);
+                        st->error_msg += ')';
+                    }
                 }
             }
         }
@@ -1871,16 +2015,16 @@ private:
         return us_socket_close(0, s, 0, nullptr);
     }
 
-    static void parse_status_and_headers(const std::string& head, ConnState* st) {
+    static void parse_status_and_headers(std::string_view head, ConnState* st) {
         size_t line_end = head.find("\r\n");
-        std::string status_line = head.substr(0, line_end);
+        std::string_view status_line = head.substr(0, line_end);
 
         size_t sp1 = status_line.find(' ');
         if (sp1 != std::string::npos) {
             size_t sp2 = status_line.find(' ', sp1 + 1);
             std::string_view code = (sp2 == std::string::npos)
-                                        ? std::string_view(status_line).substr(sp1 + 1)
-                                        : std::string_view(status_line).substr(sp1 + 1, sp2 - sp1 - 1);
+                                        ? status_line.substr(sp1 + 1)
+                                        : status_line.substr(sp1 + 1, sp2 - sp1 - 1);
             // ⚠️ atoi 溢出是 UB —— 状态码来自不可信的服务器响应
             int v = 0;
             auto [ptr, ec] = std::from_chars(code.data(), code.data() + code.size(), v);
@@ -1900,7 +2044,8 @@ private:
             // 这里仍然要转小写（而不是靠 iequals 比较）：
             // 因为 st->headers 是 map<string, string>，
             // 键必须规范化才能让「同一个头的两次出现」合并到一起。
-            std::string key = detail::to_lower(hf.name);
+            std::string key(hf.name);
+            detail::lower_inplace(key);
             std::string val(hf.value);
 
             // Transfer-Encoding: chunked
@@ -1982,10 +2127,10 @@ private:
             }
             size_t e = st->raw.find("\r\n");
             if (e == std::string::npos) return;
-            std::string size_line = st->raw.substr(0, e);
-            st->raw.erase(0, e + 2);
+            // size_line 以视图直接解析（from_chars 只读），成功后才 erase —— 不复制整行。
+            std::string_view size_line(st->raw.data(), e);
             size_t semi = size_line.find(';');
-            if (semi != std::string::npos) size_line = size_line.substr(0, semi);
+            if (semi != std::string_view::npos) size_line = size_line.substr(0, semi);
             // chunk 大小是**十六进制**（RFC 9112 §7.1）。
             //
             // ⚠️ 以前用 strtoull(size_line.c_str(), nullptr, 16)：
@@ -2005,6 +2150,7 @@ private:
                 st->done = true;
                 return;
             }
+            st->raw.erase(0, e + 2);
             // 超过 size_t 能表示的范围 -> 也当协议错误
             //
             // ⚠️ 同 Content-Length 那个检查：64 位上 SIZE_MAX == ULLONG_MAX，
@@ -2372,15 +2518,13 @@ private:
                         a = attr.substr(0, eq2);
                         val = attr.substr(eq2 + 1);
                     }
-                    std::string an = detail::to_lower(a);
-
-                    if (an == "path") {
+                    if (detail::iequals(a, "path")) {
                         entry.path = std::string(val);
-                    } else if (an == "domain") {
+                    } else if (detail::iequals(a, "domain")) {
                         entry.domain = std::string(val);
-                    } else if (an == "secure") {
+                    } else if (detail::iequals(a, "secure")) {
                         entry.secure = true;
-                    } else if (an == "max-age") {
+                    } else if (detail::iequals(a, "max-age")) {
                         // Max-Age=0 表示「立刻删除这个 cookie」
                         if (!val.empty() && val[0] == '-') {
                             expired = true;
@@ -2478,7 +2622,7 @@ private:
                                   content_type, nullptr, cur_host, cur_port);
             if (!res) return std::nullopt;
 
-            if (res->status >= 300 && res->status < 400 && max_redirects_ > 0 &&
+            if (detail::is_redirect_status(res->status) && max_redirects_ > 0 &&
                 redirects < max_redirects_) {
                 auto loc = res->headers.find("location");
                 if (loc != res->headers.end()) {
@@ -2532,12 +2676,15 @@ private:
                     //
                     // 注意是 origin（host + port），不只是 host ——
                     // 从 :8080 跳到 :9090 也是不同的服务。
-                    std::string from_origin = cur_host.empty()
-                                                  ? origin()
-                                                  : cur_host + ":" + std::to_string(cur_port);
-                    std::string to_origin = new_host.empty()
-                                                ? origin()
-                                                : new_host + ":" + std::to_string(new_port);
+                    auto make_origin = [](const std::string& h, int p, const std::string& fallback) {
+                        if (h.empty()) return fallback;
+                        std::string o = h;
+                        o += ':';
+                        detail::append_int(o, p);
+                        return o;
+                    };
+                    std::string from_origin = make_origin(cur_host, cur_port, origin());
+                    std::string to_origin = make_origin(new_host, new_port, origin());
                     bool cross_origin = (from_origin != to_origin);
 
                     if (cross_origin) {
@@ -2662,7 +2809,11 @@ private:
         // 就会变成两个头同时发出去（或者后者覆盖不掉前者）。
         // 归一化之后，「查得到」和「发出去」永远一致。
         std::map<std::string, std::string> hdrs;
-        for (auto& [k, v] : headers) hdrs[detail::to_lower(k)] = v;
+        for (auto& [k, v] : headers) {
+            std::string lk(k);
+            detail::lower_inplace(lk);
+            hdrs.emplace(std::move(lk), v);
+        }
         for (auto& [k, v] : default_headers_) hdrs.emplace(k, v);
         if (auth.type == AuthType::basic) {
             hdrs["authorization"] = basic_credential(auth.user, auth.pass);
@@ -2711,7 +2862,10 @@ private:
         bool has_len = hdrs.count("content-length") > 0;
         bool has_body = !body.empty() || method == "POST" || method == "PUT" ||
                         method == "PATCH";
-        if (!has_len && has_body) hdrs["content-length"] = std::to_string(body.size());
+        if (!has_len && has_body) {
+            std::string v; v.reserve(24); detail::append_int(v, body.size());
+            hdrs["content-length"] = std::move(v);
+        }
 
         std::string req;
         req.reserve(256 + body.size());
@@ -2725,7 +2879,7 @@ private:
             int hp = target_host.empty() ? port_ : target_port;
             bool default_port = (hp == 80 && scheme_ == "http") ||
                                 (hp == 443 && scheme_ == "https");
-            if (!default_port) hostport += ":" + std::to_string(hp);
+            if (!default_port) { hostport += ':'; detail::append_int(hostport, hp); }
             req += "Host: " + hostport + "\r\n";
         }
         for (auto& [k, v] : hdrs) req += k + ": " + v + "\r\n";
@@ -2743,7 +2897,7 @@ private:
             // ⭐ starts_with（C++20）而不是
             //    `v.size() >= 15 && v.compare(0, 15, "100-continue") == 0`
             //    —— 手写的 `15` 和字面量长度重复，是典型的 bug 温床。
-            if (k == "expect" && v.starts_with("100-continue")) {
+            if (k == "expect" && detail::expect_continue_value(v)) {
                 expect_continue = true;
                 break;
             }
@@ -2861,7 +3015,7 @@ private:
         if (proxy_enabled_) {
             st->proxy_connecting = true;
             std::string target = host_;
-            if (port_ != 80) target += ":" + std::to_string(port_);
+            if (port_ != 80) { target += ':'; detail::append_int(target, port_); }
             st->connect_request = "CONNECT " + target + " HTTP/1.1\r\n";
             st->connect_request += "Host: " + target + "\r\n";
             // 代理认证（如果有）
@@ -2930,6 +3084,7 @@ private:
                 std::max<int64_t>(1, timeout_.count() / 1000));
             us_socket_timeout(0, sock, static_cast<unsigned int>(st_sec));
         }
+        apply_socket_options(sock);
 
         // ---- 复用连接：立即发请求 ----
         //
@@ -3149,6 +3304,38 @@ private:
         return out;
     }
 
+    void apply_socket_options(struct us_socket_t* sock) {
+        detail::apply_socket_tuning_to(sock, tcp_nodelay_, socket_buffer_size_, socket_option_);
+    }
+    std::unique_ptr<Client> clone_for_async() const {
+        auto c = std::make_unique<Client>(base_url_);
+        c->max_redirects_ = max_redirects_; c->timeout_ = timeout_; c->connect_timeout_ = connect_timeout_;
+        c->accept_compressed_ = accept_compressed_; c->body_limit_ = body_limit_; c->tcp_nodelay_ = tcp_nodelay_;
+        c->socket_buffer_size_ = socket_buffer_size_; c->socket_option_ = socket_option_;
+        c->retry_max_ = retry_max_; c->retry_base_delay_ = retry_base_delay_; c->retry_max_delay_ = retry_max_delay_;
+        c->retry_policy_ = retry_policy_; c->proxy_enabled_ = proxy_enabled_; c->proxy_scheme_ = proxy_scheme_;
+        c->proxy_host_ = proxy_host_; c->proxy_port_ = proxy_port_; c->proxy_path_ = proxy_path_;
+        c->unix_socket_path_ = unix_socket_path_; c->cookie_jar_ = cookie_jar_;
+        { std::lock_guard<std::mutex> lk(jar_mtx_); c->jar_ = jar_; }
+        c->default_headers_ = default_headers_; c->pool_mode_ = pool_mode_; c->max_idle_ = max_idle_;
+        return c;
+    }
+    template <typename Fn>
+    [[nodiscard]] std::future<std::optional<ClientResponse>> async_impl(Fn fn) const {
+        auto cloned = clone_for_async();
+        return std::async(std::launch::async, [c = std::move(cloned), fn = std::move(fn)]() mutable {
+            return fn(*c);
+        });
+    }
+    template <typename Fn>
+    void async_cb(Fn fn, AsyncCallback cb) const {
+        auto cloned = clone_for_async();
+        std::thread([c = std::move(cloned), fn = std::move(fn), cb = std::move(cb)]() mutable {
+            auto r = fn(*c);
+            if (cb) cb(std::move(r));
+        }).detach();
+    }
+
     // uSockets 要求 pre_cb / post_cb / wakeup_cb 非空，否则 libuv 后端会崩溃
     static void loop_noop(struct us_loop_t*) {}
 
@@ -3221,13 +3408,16 @@ private:
     int port_ = 80;
     std::string base_path_;
 
-    // 默认请求头（key 全小写）
-    std::map<std::string, std::string> default_headers_;
+    // 默认请求头（key 全小写）；less<> 透明比较使 erase/find 可用小写 string_view 免分配
+    std::map<std::string, std::string, std::less<>> default_headers_;
     int max_redirects_ = 3;
     std::chrono::milliseconds timeout_{30000};
     std::chrono::milliseconds connect_timeout_{10000};
     bool accept_compressed_ = true;
     size_t body_limit_ = 64ull * 1024 * 1024;
+    bool tcp_nodelay_ = false;
+    int socket_buffer_size_ = 0;
+    SocketOptionFn socket_option_;
 
     // ---- 重试 ----
     int retry_max_ = 0;                              // 0 = 不重试
@@ -3248,7 +3438,7 @@ private:
     // ---- Cookie jar ----
     bool cookie_jar_ = false;
     mutable std::mutex jar_mtx_;
-    std::map<std::string, CookieEntry> jar_;
+    std::map<std::string, CookieEntry, std::less<>> jar_;
 
     // ---- Keep-Alive 连接池 ----
     bool pool_mode_ = false;
@@ -3522,6 +3712,23 @@ public:
         forward<&Client::connect_timeout>(ms);
     }
     void accept_compressed(bool on) { forward<&Client::accept_compressed>(on); }
+    void tcp_nodelay(bool on = true) { client().tcp_nodelay(on); }
+    void socket_buffer_size(int b) { client().socket_buffer_size(b); }
+    void socket_option(Client::SocketOptionFn fn) { forward<&Client::socket_option>(std::move(fn)); }
+    [[nodiscard]] std::future<std::optional<ClientResponse>> get_async(
+        std::string path = "/", std::map<std::string, std::string> headers = {}, AuthInfo auth = AuthInfo{}) {
+        return client().get_async(std::move(path), std::move(headers), std::move(auth));
+    }
+    [[nodiscard]] std::future<std::optional<ClientResponse>> post_async(
+        std::string path, std::string body = "", std::string content_type = "",
+        std::map<std::string, std::string> headers = {}, AuthInfo auth = AuthInfo{}) {
+        return client().post_async(std::move(path), std::move(body), std::move(content_type), std::move(headers), std::move(auth));
+    }
+    [[nodiscard]] std::future<std::optional<ClientResponse>> request_async(
+        std::string method, std::string path, std::string body = "",
+        std::map<std::string, std::string> headers = {}, std::string content_type = "", AuthInfo auth = AuthInfo{}) {
+        return client().request_async(std::move(method), std::move(path), std::move(body), std::move(headers), std::move(content_type), std::move(auth));
+    }
 
     // 给当前线程的 Client 加默认头（要加在第一次请求之前）
     void default_header(std::string k, std::string v) {

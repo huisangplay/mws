@@ -238,27 +238,50 @@ inline void for_each_encoding(std::string_view accept_encoding, Sink&& sink) {
 
 }  // namespace compress_detail
 
-[[nodiscard]] inline std::unordered_map<std::string, double> parse_accept_encoding(
+using AcceptEncodingMap = std::unordered_map<std::string, double,
+                                               detail::TransparentStringHash,
+                                               std::equal_to<>>;
+
+[[nodiscard]] inline AcceptEncodingMap parse_accept_encoding(
     std::string_view accept_encoding) {
-    std::unordered_map<std::string, double> q_values;
+    AcceptEncodingMap q_values;
     if (accept_encoding.empty()) return q_values;
 
     compress_detail::for_each_encoding(
         accept_encoding, [&](std::string_view name, double q) {
         // 同一编码出现多次时取最大的 q（RFC 9110 允许这样）
-        std::string key(mws::detail::to_lower(name));
+        char buf[64];
+        if (name.size() < sizeof(buf)) {
+            std::string_view keyv = detail::to_lower_into(name, buf);
+            auto it = q_values.find(keyv);
+            if (it == q_values.end()) {
+                q_values.emplace(std::string(keyv), q);
+            } else if (q > it->second) {
+                it->second = q;
+            }
+            return;
+        }
+        std::string key = detail::to_lower(name);
         auto it = q_values.find(key);
-        if (it == q_values.end() || q > it->second) {
-            q_values[key] = q;
+        if (it == q_values.end()) {
+            q_values.emplace(std::move(key), q);
+        } else if (q > it->second) {
+            it->second = q;
         }
     });
     return q_values;
 }
 
-// 从已解析的表里查 q 值。
+// 从已解析的表里查 q 值（大小写不敏感、异构查找免分配）。
 // 没出现返回 -1；出现但被 "q=0" 禁用返回 0。
-[[nodiscard]] inline double quality_of(const std::unordered_map<std::string, double>& q_values,
+// 注意：表内 key 已是小写 normalized，token 需先小写（短 token 走栈缓冲）。
+[[nodiscard]] inline double quality_of(const AcceptEncodingMap& q_values,
                                   std::string_view token) {
+    char buf[64];
+    if (token.size() < sizeof(buf)) {
+        auto it = q_values.find(detail::to_lower_into(token, buf));
+        return (it == q_values.end()) ? -1.0 : it->second;
+    }
     auto it = q_values.find(detail::to_lower(token));
     return (it == q_values.end()) ? -1.0 : it->second;
 }
@@ -350,7 +373,7 @@ inline AcceptEncodingTable parse_accept_encoding_fast(
 // 客户端是否接受该编码（且没被 q=0 禁用）
 [[nodiscard]] inline bool accepts(std::string_view accept_encoding,
                                   std::string_view token) {
-    return quality_of(parse_accept_encoding(accept_encoding), token) > 0.0;
+    return parse_accept_encoding_fast(accept_encoding).quality_of(token) > 0.0;
 }
 
 // 内容协商：选出客户端和服务器都支持的、q 值最高的编码。
@@ -367,19 +390,6 @@ inline Encoding negotiate(std::string_view accept_encoding,
     // 每次调用都重新构造一个 vector 是浪费 —— 缓存成 static。
     static const std::vector<Encoding> kAllAvailable = available();
 
-    std::vector<Encoding> avail;
-    if (allowed.empty()) {
-        avail = kAllAvailable;
-    } else {
-        avail.reserve(kAllAvailable.size());
-        for (Encoding e : kAllAvailable) {
-            for (Encoding a : allowed) {
-                if (e == a) { avail.push_back(e); break; }
-            }
-        }
-    }
-    if (avail.empty()) return Encoding::none;
-
     // 零分配的解析（见 AcceptEncodingTable 的说明）
     AcceptEncodingTable q_values = parse_accept_encoding_fast(accept_encoding);
 
@@ -388,7 +398,14 @@ inline Encoding negotiate(std::string_view accept_encoding,
 
     Encoding best = Encoding::none;
     double best_q = 0.0;
-    for (Encoding e : avail) {
+    // 直接按服务器偏好顺序遍历 kAllAvailable，allowed 非空时在内层过滤，
+    // 不再每请求拷贝/构造 avail vector（原实现每响应一次 vector 堆分配）。
+    for (Encoding e : kAllAvailable) {
+        if (!allowed.empty()) {
+            bool ok = false;
+            for (Encoding a : allowed) if (e == a) { ok = true; break; }
+            if (!ok) continue;
+        }
         std::string_view name = to_string(e);
         double q = q_values.quality_of(name);
         if (q < 0.0) {
@@ -409,34 +426,21 @@ inline Encoding negotiate(std::string_view accept_encoding,
 // 3. 可压缩类型判断
 // ===========================================================================
 [[nodiscard]] inline bool compressible_type(std::string_view content_type) {
-    // 只看 media type（去掉 ";charset=..."），转小写后匹配。
-    content_type = detail::content_type_media(content_type);
-
-    constexpr size_t kStackCap = 64;
-    char buf[kStackCap];
-    std::string_view ct;
-    if (content_type.size() < sizeof(buf)) {
-        ct = detail::to_lower_into(content_type, buf);
-    } else {
-        ct = detail::to_lower(content_type);
-    }
-
-    // text/* 全部可压缩
-    if (ct.starts_with("text/")) return true;
-
-    // 精确匹配 —— 不能用 starts_with("application/json")，
+    std::string_view mt = detail::content_type_media(content_type);
+    if (mt.size() >= 5 && detail::iequals(mt.substr(0, 5), "text/")) return true;
+    // 精确匹配（iequals 大小写不敏感）—— 不能用 starts_with("application/json")，
     // 否则 "application/jsonx" 这种畸形类型也会被误判成可压缩。
-    return ct == "application/json" ||
-           ct == "application/javascript" ||
-           ct == "application/xml" ||
-           ct == "application/xhtml+xml" ||
-           ct == "application/x-javascript" ||
-           ct == "application/wasm" ||
-           ct == "application/problem+json" ||
-           ct == "application/ld+json" ||
-           ct == "application/manifest+json" ||
-           ct == "image/svg+xml" ||
-           ct == "image/x-icon";
+    return detail::iequals(mt, "application/json") ||
+           detail::iequals(mt, "application/javascript") ||
+           detail::iequals(mt, "application/xml") ||
+           detail::iequals(mt, "application/xhtml+xml") ||
+           detail::iequals(mt, "application/x-javascript") ||
+           detail::iequals(mt, "application/wasm") ||
+           detail::iequals(mt, "application/problem+json") ||
+           detail::iequals(mt, "application/ld+json") ||
+           detail::iequals(mt, "application/manifest+json") ||
+           detail::iequals(mt, "image/svg+xml") ||
+           detail::iequals(mt, "image/x-icon");
 }
 
 // ===========================================================================
@@ -994,7 +998,12 @@ struct Options {
     // 覆盖的话，CDN 就分不清响应变体了
     //（把带 Origin 的响应当成通用响应缓存）。
     res.vary("Accept-Encoding");
-    res.header("x-original-content-length", std::to_string(body.size()));
+    {
+        std::string orig;
+        orig.reserve(24);
+        detail::append_int(orig, body.size());
+        res.header("x-original-content-length", std::move(orig));
+    }
     return true;
 }
 

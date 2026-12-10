@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_sse.hpp —— SSE Hub：多订阅者广播 + Last-Event-ID 断线重连
 //
 // SSE（Server-Sent Events）是服务端单向推送的标准方案。
@@ -420,7 +420,7 @@ public:
 
     // ---- 统计 ----
     [[nodiscard]] size_t total_subscribers() const;
-    [[nodiscard]] size_t total_topics() const { return topic_count(); }
+    // 主题数用 topic_count()（上面），不再另设 total_topics() 同义别名。
 
     // ---- 配置 ----
     void set_buffer_size(size_t n) { buffer_size_ = n; }
@@ -446,7 +446,7 @@ private:
     //
     //   用 shared_ptr 的话，快照持有一份引用计数，
     //   topic 至少活到快照用完为止。
-    std::unordered_map<std::string, std::shared_ptr<SseTopic>> topics_;
+    std::unordered_map<std::string, std::shared_ptr<SseTopic>, detail::TransparentStringHash, std::equal_to<>> topics_;
     size_t buffer_size_ = 256;
 
     // 主题锁的顺序（避免死锁）
@@ -555,7 +555,8 @@ inline size_t SseTopic::broadcast(const SseEvent& ev_in) {
         // 自动生成 id（保证单调递增，断线重连能精确定位）
         if (auto_id_ && ev.id.empty()) {
             ++seq_;
-            ev.id = id_prefix_ + std::to_string(seq_);
+            ev.id = id_prefix_;
+            detail::append_int(ev.id, seq_);
         }
         // 注意：**不要**清空 ev.extra ——
         // extra 是用户的字段（比如 "retry: 5000"），清掉就丢信息了。
@@ -603,7 +604,8 @@ inline bool SseTopic::send_to(std::string_view subscriber_id,
         std::lock_guard<std::mutex> lk(mtx_);
         if (auto_id_ && ev.id.empty()) {
             ++seq_;
-            ev.id = id_prefix_ + std::to_string(seq_);
+            ev.id = id_prefix_;
+            detail::append_int(ev.id, seq_);
         }
         remember(ev);
 
@@ -707,12 +709,12 @@ inline std::vector<std::shared_ptr<SseTopic>> SseHub::snapshot_topics() const {
 
 inline std::shared_ptr<SseTopic> SseHub::topic(std::string_view name) {
     std::lock_guard<std::mutex> lk(mtx_);
-    std::string key(name);
-    auto it = topics_.find(key);
+    auto it = topics_.find(name);
     if (it == topics_.end()) {
+        std::string key(name);
         auto t = std::make_shared<SseTopic>(key);
         t->buffer_cap_ = buffer_size_;
-        it = topics_.emplace(key, std::move(t)).first;
+        it = topics_.emplace(std::move(key), std::move(t)).first;
     }
     // 返回 shared_ptr 的拷贝 —— 调用方持有引用计数，
     // 即使 prune_empty_topics() 把 map 里的那份删了，
@@ -732,12 +734,12 @@ inline std::shared_ptr<SseTopic> SseHub::add_subscriber(
     std::shared_ptr<SseTopic> t;
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        std::string key(name);
-        auto it = topics_.find(key);
+        auto it = topics_.find(name);
         if (it == topics_.end()) {
+            std::string key(name);
             auto created = std::make_shared<SseTopic>(key);
             created->buffer_cap_ = buffer_size_;
-            it = topics_.emplace(key, std::move(created)).first;
+            it = topics_.emplace(std::move(key), std::move(created)).first;
         }
         t = it->second;
 
@@ -764,7 +766,7 @@ inline SseTopic* SseHub::find_topic(std::string_view name) const {
     //
     // 为了彻底消除这个风险，改用 find_topic_shared()（返回 shared_ptr）。
     std::lock_guard<std::mutex> lk(mtx_);
-    auto it = topics_.find(std::string(name));
+    auto it = topics_.find(name);
     if (it == topics_.end()) return nullptr;
     return it->second.get();
 }
@@ -773,7 +775,7 @@ inline SseTopic* SseHub::find_topic(std::string_view name) const {
 inline std::shared_ptr<SseTopic> SseHub::find_topic_shared(
     std::string_view name) const {
     std::lock_guard<std::mutex> lk(mtx_);
-    auto it = topics_.find(std::string(name));
+    auto it = topics_.find(name);
     if (it == topics_.end()) return nullptr;
     return it->second;
 }
@@ -782,7 +784,7 @@ inline bool SseHub::remove_topic(std::string_view name) {
     std::shared_ptr<SseTopic> victim;
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        auto it = topics_.find(std::string(name));
+        auto it = topics_.find(name);
         if (it == topics_.end()) return false;
         victim = std::move(it->second);
         topics_.erase(it);

@@ -419,12 +419,18 @@ public:
         if (has_len_) {
             size_t n = v.size();
             if (n < len_min_ || n > len_max_) {
+                std::string msg;
                 if (len_min_ == len_max_) {
-                    err = fail("长度必须是 " + std::to_string(len_min_));
+                    msg = "长度必须是 ";
+                    detail::append_int(msg, len_min_);
                 } else {
-                    err = fail("长度必须在 " + std::to_string(len_min_) + "-" +
-                                    std::to_string(len_max_) + " 之间");
+                    msg = "长度必须在 ";
+                    detail::append_int(msg, len_min_);
+                    msg += '-';
+                    detail::append_int(msg, len_max_);
+                    msg += " 之间";
                 }
+                err = fail(std::move(msg));
                 return false;
             }
         }
@@ -493,9 +499,11 @@ private:
     static std::string format_bound(double v) {
         long long n = 0;
         if (detail::double_to_ll(v, n) && static_cast<double>(n) == v) {
-            return std::to_string(n);
+            std::string s; s.reserve(24); detail::append_int(s, n);
+            return s;
         }
-        return std::to_string(v);
+        std::string s; s.reserve(24); detail::append_double(s, v);
+        return s;
     }
 
     // 正则匹配（带缓存，避免每次重新编译）
@@ -517,12 +525,7 @@ private:
     //   * 查找时**不需要**构造临时 std::string（省一次堆分配）
     //   * map 的 key 仍然是 std::string（存副本），
     //     所以 pattern 的生命周期不受调用方影响
-    struct PatternHash {
-        using is_transparent = void;
-        size_t operator()(std::string_view s) const noexcept {
-            return std::hash<std::string_view>{}(s);
-        }
-    };
+    using PatternHash = detail::TransparentStringHash;
 
     static bool regex_match(std::string_view pattern, const std::string& value) {
         static std::mutex mtx;
@@ -897,7 +900,7 @@ public:
     // 校验通过后取值。key 是 "query.page" 这种全路径。
     // 取不到（没校验过 / 校验失败）返回空。
     [[nodiscard]] std::string get(std::string_view key) const {
-        auto it = values_.find(std::string(key));
+        auto it = values_.find(key);
         if (it == values_.end()) return {};
         return it->second;
     }
@@ -920,7 +923,7 @@ public:
 
     // 是否有这个字段（且校验通过）
     [[nodiscard]] bool has(std::string_view key) const {
-        auto it = values_.find(std::string(key));
+        auto it = values_.find(key);
         return it != values_.end() && !it->second.empty();
     }
 
@@ -1025,7 +1028,7 @@ private:
                 break;
             case Source::Header:
                 if (req_) {
-                    std::string_view h = req_->header(detail::to_lower(name));
+                    std::string_view h = req_->header(name);  // Req::header 已做小写归一化
                     e.raw = std::string(h);
                     e.present = !h.empty();
                 }
@@ -1108,9 +1111,10 @@ private:
                 const double d = static_cast<double>(j.number);
                 long long n = 0;
                 if (detail::double_to_ll(d, n) && static_cast<double>(n) == d) {
-                    return std::to_string(n);
+                    std::string s; s.reserve(24); detail::append_int(s, n);
+                    return s;
                 }
-                return std::to_string(d);
+                { std::string s; s.reserve(24); detail::append_double(s, d); return s; }
             }
             case detail::JsonValue::Type::Bool:
                 return static_cast<bool>(j.boolean) ? "true" : "false";
@@ -1167,7 +1171,7 @@ private:
 
     std::vector<std::pair<std::string, Entry>> entries_;
     // ⚠️ errors_ 在基类 detail::ErrorList<ValidationError> 里
-    std::unordered_map<std::string, std::string> values_;
+    std::unordered_map<std::string, std::string, detail::TransparentStringHash, std::equal_to<>> values_;
     // 是否已经跑过校验（ok() 会据此决定要不要自动跑）
     bool ran_ = false;
 

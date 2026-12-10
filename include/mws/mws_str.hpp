@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #ifndef MWS_MOD_STR
 #define MWS_MOD_STR
@@ -122,6 +122,12 @@ inline constexpr std::string_view EVENT_STREAM = "text/event-stream; charset=utf
 }  // namespace mime
 
 namespace detail {
+
+// Transparent hash for heterogeneous lookup: find(string_view) without a temporary std::string.
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
 
 // ===========================================================================
 // 安全的 double -> long long 转换
@@ -321,6 +327,34 @@ private:
     return out;
 }
 
+// 就地转小写（已持有 std::string 时用 —— 不产生第二份拷贝/分配）。
+inline void lower_inplace(std::string& s) noexcept {
+    for (auto& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+}
+
+// 零分配整数追加（栈缓冲 + append，替代 append(std::to_string(v))）。
+template <typename I>
+    requires std::is_integral_v<I>
+inline void append_int(std::string& out, I v) {
+    char buf[32];
+    auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    out.append(buf, p);
+}
+
+// 浮点最短往返追加（与 JsonValue::write_number 同一规则：0.5 -> "0.5"，
+// 不是 std::to_string(double) 的固定六位小数 "0.500000"）。
+inline void append_double(std::string& out, double v) {
+    char buf[48];
+    auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) {
+        out.append(buf, p);
+    } else {
+        out.append(std::to_string(v));
+    }
+}
+
 // 大小写不敏感比较（ASCII）—— 不分配。
 //
 // 只比较不产生新字符串，热路径（逐个比对已存在的 header 名）用这个
@@ -334,6 +368,12 @@ private:
         }
     }
     return true;
+}
+
+// 大小写不敏感前缀比较（ASCII）—— 不分配。
+//   istarts_with("HTTP://x", "http://") == true
+[[nodiscard]] inline bool istarts_with(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && iequals(s.substr(0, prefix.size()), prefix);
 }
 
 // 把 s 转成小写写进 buf（buf 至少要 s.size() + 1 字节）。

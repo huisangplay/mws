@@ -1430,7 +1430,7 @@ if (r) {
     r->content_length();
     r->etag();
     r->location();
-    r->is_redirect();              // 3xx 且带 Location
+    r->is_redirect();              // 301/302/303/307/308 且带 Location
     r->is_json();
     r->text();                     // body 的 string_view
     r->json<User>();               // 反序列化（失败返回 nullopt）

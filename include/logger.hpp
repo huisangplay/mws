@@ -1970,8 +1970,16 @@ inline std::mutex& registry_mutex() {
 //   * logger 里的后台线程（异步模式）永远不会退出，进程退出时挂住
 //   * 文件句柄 / 内存一直被占着
 // 用户自己持有的 shared_ptr 才是 logger 的真正生命周期。
-inline std::unordered_map<std::string, std::weak_ptr<logger>>& registry() {
-    static std::unordered_map<std::string, std::weak_ptr<logger>> r;
+struct registry_hash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+inline std::unordered_map<std::string, std::weak_ptr<logger>, registry_hash,
+                          std::equal_to<>>& registry() {
+    static std::unordered_map<std::string, std::weak_ptr<logger>, registry_hash,
+                              std::equal_to<>> r;
     return r;
 }
 
@@ -2081,12 +2089,12 @@ inline std::shared_ptr<logger> create(std::string_view name, level lv = level::i
     {
         std::lock_guard<std::mutex> lk(detail::registry_mutex());
         auto& r = detail::registry();
-        auto it = r.find(std::string(name));
+        auto it = r.find(name);
         if (it != r.end()) {
             if (auto p = it->second.lock()) old = std::move(p);
             r.erase(it);
         }
-        r[std::string(name)] = l;
+        r[std::string(name)] = l;  // 插入路径才分配 key
     }
     // 锁外停掉旧 logger 的后台线程
     if (old && old != l) {
@@ -2099,7 +2107,7 @@ inline std::shared_ptr<logger> create(std::string_view name, level lv = level::i
 inline std::shared_ptr<logger> get(std::string_view name) {
     std::lock_guard<std::mutex> lk(detail::registry_mutex());
     auto& r = detail::registry();
-    auto it = r.find(std::string(name));
+    auto it = r.find(name);
     if (it == r.end()) return nullptr;
     // registry 存的是 weak_ptr，可能已经过期
     if (auto p = it->second.lock()) return p;
@@ -2109,7 +2117,7 @@ inline std::shared_ptr<logger> get(std::string_view name) {
 
 inline void drop(std::string_view name) {
     std::lock_guard<std::mutex> lk(detail::registry_mutex());
-    detail::registry().erase(std::string(name));
+    detail::registry().erase(name);
 }
 
 inline void drop_all() {

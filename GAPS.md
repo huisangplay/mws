@@ -19,7 +19,7 @@
 | ~~**P1**~~ | WS 客户端 permessage-deflate 压缩 | ✅ **已完成** | 大 payload 传输 | 中 |
 | ~~**P1**~~ | WS 子协议协商（`Sec-WebSocket-Protocol`） | ✅ **已完成** | graphql-ws / json-rpc 生态 | 低 |
 | **P2** | 内建指标（Prometheus `/metrics`） | ⏳ 待做 | 生产可观测性 | 中 |
-| **P2** | 客户端 TCP_NODELAY / socket 选项 | ⏳ 待做 | 延迟敏感 | 低 |
+| ~~**P2**~~ | 客户端 TCP_NODELAY / socket 选项 | ✅ **已完成** | 延迟敏感 | 低 |
 | ~~**P2**~~ | 客户端 `Retry-After` 感知 + 429/503 语义 | ✅ **已完成** | 限流友好 | 低 |
 | ~~**P2**~~ | 客户端 cookie jar（自动存/发 cookie） | ✅ **已完成** | 登录后抓取 | 低 |
 | **P3** | 服务端响应缓存（Cache-Control 协商） | ❌ 不建议做 | 静态资源加速 | 中 |

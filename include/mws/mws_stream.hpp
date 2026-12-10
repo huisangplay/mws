@@ -18,11 +18,13 @@
 #define MWS_MOD_STREAM
 
 #include "mws.hpp"
+#include "mws_compress.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -216,8 +218,15 @@ public:
 
         // 标题只转义一次 —— <title> 和 <h1> 用的是同一份
         //（以前算了两遍，每次都要新建一个 std::string）
-        std::string esc_title = detail::html_escape(
-            title_.empty() ? std::string("Index of ") + std::string(rel) : title_);
+        std::string esc_title;
+        if (title_.empty()) {
+            // "Index of " 无需转义的字符，直接追加；rel 段单独转义，避免整串拼接临时量
+            esc_title.reserve(9 + rel.size() + 16);
+            esc_title += "Index of ";
+            detail::html_escape(esc_title, rel);
+        } else {
+            esc_title = detail::html_escape(std::string_view(title_));
+        }
 
         out += "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">";
         out += "<title>";
@@ -244,17 +253,17 @@ public:
         if (show_parent_ && !rel.empty()) {
             std::string parent = parent_path(rel);
             out += "<tr><td><a href=\"";
-            out += detail::html_escape(parent);
+            detail::html_escape(out, parent);
             out += "\">../</a></td><td class=\"size\">-</td>"
                    "<td class=\"date\">-</td></tr>\n";
         }
 
         for (auto& e : entries) {
             out += "<tr><td><a href=\"";
-            out += detail::html_escape(url::encode(e.name));
+            { std::string enc; enc.reserve(e.name.size()); url::encode_into(enc, e.name); detail::html_escape(out, enc); }
             if (e.is_dir) out += "/";
             out += "\">";
-            out += detail::html_escape(e.name);
+            detail::html_escape(out, e.name);
             if (e.is_dir) out += "/";
             out += "</a></td><td class=\"size\">";
             if (e.is_dir) {
@@ -263,13 +272,13 @@ public:
                 out += human_size(e.size);
             }
             out += "</td><td class=\"date\">";
-            out += detail::html_escape(e.modified);
+            detail::html_escape(out, e.modified);
             out += "</td></tr>\n";
         }
 
         out += "</tbody></table>\n";
         out += "<hr><p style=\"color:#888;font-size:.85rem\">";
-        out += std::to_string(entries.size());
+        detail::append_int(out, entries.size());
         out += " item(s) &middot; mws</p>\n";
         out += "</body></html>\n";
 
@@ -289,7 +298,12 @@ public:
             v /= 1024.0;
             ++u;
         }
-        if (u == 0) return std::to_string(n) + " B";
+        if (u == 0) {
+            std::string s; s.reserve(24);
+            detail::append_int(s, n);
+            s += " B";
+            return s;
+        }
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%.1f %s", v, units[u]);
         return buf;
@@ -299,7 +313,11 @@ public:
     static std::string parent_path(std::string_view rel) {
         auto slash = rel.rfind('/');
         if (slash == std::string_view::npos) return "./";
-        return std::string(rel.substr(0, slash + 1)) + "../";
+        std::string out;
+        out.reserve(slash + 1 + 3);
+        out.append(rel.substr(0, slash + 1));
+        out += "../";
+        return out;
     }
 
 private:
@@ -341,6 +359,13 @@ public:
         return *this;
     }
 
+    // 是否协商预压缩变体（.br / .gz 与原文件同目录同名）
+    StaticFiles& precompressed(bool v = true) {
+        precompressed_ = v;
+        return *this;
+    }
+    [[nodiscard]] bool precompressed() const noexcept { return precompressed_; }
+
     // 挂载到服务器
     //
     // ⚠️ 必须用 **get("/*") + head("/*")**，不能用 any("/*")。
@@ -372,24 +397,38 @@ public:
         if (!url_prefix.empty() && url_prefix.back() == '/') {
             url_prefix.pop_back();
         }
-
-        auto handler = [this, url_prefix](const Req& req, Res& res) {
+        // 非根挂载：注册前缀通配，多个 StaticFiles 可共存、各管各的前缀，
+        // 且不与根 "/*" 冲突（路由树里静态段优先于通配）。
+        // 根挂载（url_prefix==""）：保持旧的 get("/*") 行为。
+        auto handler = [self = std::shared_ptr<StaticFiles>(this, [](StaticFiles*){}),
+                        url_prefix](const Req& req, Res& res) {
             std::string_view path = req.path();
-            // ⭐ starts_with（C++20）—— 自带长度检查。
-            //    注意 `path.size() <= url_prefix.size()` 这个「必须更长」
-            //    的条件要保留（下面要 substr 掉前缀，路径不能正好等于前缀）。
-            if (path.size() <= url_prefix.size() ||
-                !path.starts_with(url_prefix)) {
-                res.fail(status::NOT_FOUND, "not found");
+            if (!url_prefix.empty()) {
+                if (path.size() <= url_prefix.size() || !path.starts_with(url_prefix)) {
+                    res.fail(status::NOT_FOUND, "not found");
+                    return;
+                }
+                char nc = path[url_prefix.size()];
+                if (nc != '/' && nc != '\0') {
+                    res.fail(status::NOT_FOUND, "not found");
+                    return;
+                }
+                std::string_view rel = path.substr(url_prefix.size());
+                if (!rel.empty() && rel.front() == '/') rel.remove_prefix(1);
+                self->handle(rel, req, res);
                 return;
             }
-            std::string_view rel = path.substr(url_prefix.size());
+            std::string_view rel = path;
             if (!rel.empty() && rel.front() == '/') rel.remove_prefix(1);
-            handle(rel, req, res);
+            self->handle(rel, req, res);
         };
-
-        srv.get("/*", handler);
-        srv.head("/*", handler);
+        if (url_prefix.empty()) {
+            srv.get("/*", handler);
+            srv.head("/*", handler);
+        } else {
+            srv.get(url_prefix + "/*", handler);
+            srv.head(url_prefix + "/*", handler);
+        }
     }
 
     // 处理一个相对路径
@@ -437,12 +476,7 @@ public:
             std::filesystem::path index_file = full / index_;
             ec.clear();
             if (!index_.empty() && std::filesystem::is_regular_file(index_file, ec) && !ec) {
-                if (!cache_control_.empty()) res.header("Cache-Control", cache_control_);
-                // ⚠️ file() 返回 false 表示「没发出去」
-                //    （客户端已断开 / 响应已被发送过）。
-                //    这时不能再发错误响应（响应通道已经关了），
-                //    只能安静返回。
-                if (!res.file(index_file)) return;
+                serve_file(index_file, req, res);
                 return;
             }
             if (dir_listing_) {
@@ -464,8 +498,41 @@ public:
             return;
         }
 
+        serve_file(full, req, res);
+    }
+
+    // 发送一个已确认存在的文件：Cache-Control + 预压缩协商 + res.file()
+    void serve_file(const std::filesystem::path& full, const Req& req, Res& res) {
         if (!cache_control_.empty()) {
             res.header("Cache-Control", cache_control_);
+        }
+        if (precompressed_) {
+            res.vary("Accept-Encoding");
+            // 与 compress 一致：用零分配的 AcceptEncodingTable 解析（完整 token、
+            // q 值语义）。显式 q=0 拒绝优先于通配 "*"；缺省时才看通配。
+            compress::AcceptEncodingTable ae =
+                compress::parse_accept_encoding_fast(req.header("Accept-Encoding"));
+            double wildcard = ae.quality_of("*");
+            auto quality = [&](std::string_view tok) {
+                double q = ae.quality_of(tok);
+                return q >= 0.0 ? q : (wildcard > 0.0 ? wildcard : -1.0);
+            };
+            struct Var { const char* ext; const char* enc; double q; };
+            // 按 q 降序、其次服务器偏好（br > gzip）选优先候选。
+            Var vars[2] = {{".br", "br", quality("br")},
+                           {".gz", "gzip", quality("gzip")}};
+            if (vars[1].q > vars[0].q) std::swap(vars[0], vars[1]);
+            for (const Var& v : vars) {
+                if (v.q <= 0.0) continue;
+                std::filesystem::path cand = full;
+                cand += v.ext;
+                std::error_code ec2;
+                if (std::filesystem::is_regular_file(cand, ec2) && !ec2) {
+                    if (!res.file(cand, std::nullopt, std::nullopt, v.enc,
+                                  detail::mime_of(full))) return;
+                    return;
+                }
+            }
         }
         // res.file() 内部处理 Range / ETag / 304 / 分块读取
         //
@@ -479,6 +546,7 @@ private:
     std::string index_ = "index.html";
     std::string cache_control_ = "public, max-age=3600";
     bool dir_listing_ = true;
+    bool precompressed_ = true;
 };
 
 }  // namespace staticfiles

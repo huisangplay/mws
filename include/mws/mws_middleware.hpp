@@ -93,7 +93,10 @@ inline void cors_preflight_headers(Res& res, const CorsOptions& o,
     res.header("access-control-allow-origin", std::string(origin));
     res.header("access-control-allow-methods", join_headers(o.allow_methods));
     res.header("access-control-allow-headers", join_headers(o.allow_headers));
-    res.header("access-control-max-age", std::to_string(o.max_age));
+    {
+        std::string v; v.reserve(24); detail::append_int(v, o.max_age);
+        res.header("access-control-max-age", std::move(v));
+    }
     if (o.allow_credentials) {
         res.header("access-control-allow-credentials", "true");
     }
@@ -312,9 +315,9 @@ public:
             tb.buf.push_back(' ');
             tb.buf.append(path);
             tb.buf.push_back(' ');
-            tb.buf.append(std::to_string(status));
+            detail::append_int(tb.buf, status);
             tb.buf.push_back(' ');
-            tb.buf.append(std::to_string(duration_us));
+            detail::append_int(tb.buf, duration_us);
             tb.buf.append("us ");
             tb.buf.append(ip);
             tb.buf.push_back('\n');
@@ -797,7 +800,9 @@ public:
         std::string_view body) {
         std::unordered_map<std::string, std::string> out;
         // '+' -> 空格 是 form-urlencoded 的约定
-        for (auto& [k, v] : url::parse_query(body, /*plus_as_space=*/true)) {
+        auto pairs = url::parse_query(body, /*plus_as_space=*/true);
+        out.reserve(pairs.size());
+        for (auto& [k, v] : pairs) {
             out.emplace(std::move(k), std::move(v));
         }
         return out;
@@ -898,44 +903,9 @@ public:
     // 做法：从 '=' 往前找参数名（跳过前导的 ';' 和空格）。
     static std::string parse_param(std::string_view header,
                                    std::string_view key) {
-        size_t search = 0;
-        while (true) {
-            size_t eq = header.find('=', search);
-            if (eq == std::string_view::npos) break;
-
-            // 从 eq 往前扫出参数名
-            size_t name_end = eq;
-            while (name_end > 0 &&
-                   (header[name_end - 1] == ' ' || header[name_end - 1] == '\t')) {
-                name_end--;
-            }
-            size_t name_start = name_end;
-            while (name_start > 0) {
-                char c = header[name_start - 1];
-                if (c == ' ' || c == '\t' || c == ';' || c == ',') break;
-                name_start--;
-            }
-            std::string_view name = header.substr(name_start, name_end - name_start);
-
-            if (name == key) {
-                size_t vstart = eq + 1;
-                while (vstart < header.size() &&
-                       (header[vstart] == ' ' || header[vstart] == '\t')) {
-                    vstart++;
-                }
-                if (vstart < header.size() && header[vstart] == '"') {
-                    size_t end = header.find('"', vstart + 1);
-                    if (end == std::string_view::npos) return {};
-                    return std::string(header.substr(vstart + 1, end - vstart - 1));
-                }
-                size_t end = header.find_first_of("; \r\n", vstart);
-                if (end == std::string_view::npos) end = header.size();
-                return std::string(header.substr(vstart, end - vstart));
-            }
-            search = eq + 1;
-        }
-        return {};
+        return detail::header_param_value(header, key);
     }
+
 };
 
 // ===========================================================================
@@ -1024,12 +994,7 @@ public:
         // 这一条很关键 —— 限流器的 key 是 IP 字符串，
         // 每次请求 find 一次；如果 find 要先构造 std::string，
         // 就等于「省掉一次分配，又在别处加回来」。
-        struct TransparentStringHash {
-            using is_transparent = void;
-            size_t operator()(std::string_view s) const noexcept {
-                return std::hash<std::string_view>{}(s);
-            }
-        };
+        using TransparentStringHash = detail::TransparentStringHash;
         std::unordered_map<std::string, V, TransparentStringHash,
                            std::equal_to<>> map;
     };
@@ -1418,7 +1383,10 @@ inline void ratelimit_reject(Res& res, const ratelimit::Result& r,
     long long retry_after = r.retry_after > 0 ? r.retry_after : 1;
 
     res.status(status_code);
-    res.header("retry-after", std::to_string(retry_after));
+    {
+        std::string v; v.reserve(24); detail::append_int(v, retry_after);
+        res.header("retry-after", std::move(v));
+    }
     res.header("x-ratelimit-limit", "0");
     res.header("x-ratelimit-remaining", "0");
 
@@ -1440,7 +1408,8 @@ inline void ratelimit_reject(Res& res, const ratelimit::Result& r,
 
 // 限流通过时写回剩余额度
 inline void ratelimit_ok(Res& res, const ratelimit::Result& r) {
-    res.header("x-ratelimit-remaining", std::to_string(r.remaining));
+    std::string v; v.reserve(24); detail::append_int(v, r.remaining);
+    res.header("x-ratelimit-remaining", std::move(v));
 }
 
 template <typename S, typename KeyFn>

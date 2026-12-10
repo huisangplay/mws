@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_url.hpp —— URL 编解码
 //
 //   #include "mws.hpp"     // 已经自动包含本文件
@@ -99,9 +99,8 @@ namespace url {
 [[nodiscard]] inline const char* hex_digits() { return "0123456789ABCDEF"; }
 
 // 编码（可指定哪些字符「额外不编码」，比如已经编码好的路径）
-[[nodiscard]] inline std::string encode(std::string_view s, bool encode_slash = true) {
-    std::string out;
-    out.reserve(s.size());
+inline void encode_into(std::string& out, std::string_view s, bool encode_slash = true) {
+    out.reserve(out.size() + s.size());
     // ⚠️ 按字节处理 —— char 是 signed 的，要转成 unsigned 才能正确比较。
     for (char ch : s) {
         const auto c = static_cast<unsigned char>(ch);
@@ -113,6 +112,11 @@ namespace url {
             out += hex_digits()[c & 0x0F];
         }
     }
+}
+
+[[nodiscard]] inline std::string encode(std::string_view s, bool encode_slash = true) {
+    std::string out;
+    encode_into(out, s, encode_slash);
     return out;
 }
 
@@ -185,6 +189,11 @@ namespace url {
 [[nodiscard]] inline std::vector<std::pair<std::string, std::string>> parse_query(
     std::string_view raw, bool plus_as_space = false) {
     std::vector<std::pair<std::string, std::string>> out;
+    if (!raw.empty()) {
+        size_t est = 0;
+        for (char c : raw) if (c == '&') ++est;
+        out.reserve(std::min<size_t>(est + 1, 1024));
+    }
     size_t pos = 0;
     while (pos <= raw.size()) {
         size_t amp = raw.find('&', pos);

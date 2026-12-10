@@ -355,7 +355,17 @@ public:
 
     // ---- 配置 ----
     WsClient& header(std::string k, std::string v) {
-        extra_headers_[std::move(k)] = std::move(v);
+        detail::lower_inplace(k);
+        extra_headers_[std::move(k)] = std::move(v);  // 与 HTTP Client 一致：头名规范化为小写
+        return *this;
+    }
+    WsClient& remove_header(std::string_view key) {
+        char buf[64];
+        if (key.size() < sizeof(buf)) {
+            extra_headers_.erase(detail::to_lower_into(key, buf));
+        } else {
+            extra_headers_.erase(detail::to_lower(key));
+        }
         return *this;
     }
 
@@ -406,6 +416,21 @@ public:
         timeout_ = ms;
         return *this;
     }
+
+    // ---- Socket 调优（同 HTTP Client）----
+    WsClient& tcp_nodelay(bool on = true) { tcp_nodelay_ = on; return *this; }
+    [[nodiscard]] bool tcp_nodelay() const noexcept { return tcp_nodelay_; }
+    WsClient& socket_buffer_size(int bytes) {
+        socket_buffer_size_ = bytes < 0 ? 0 : bytes;
+        return *this;
+    }
+    [[nodiscard]] int socket_buffer_size() const noexcept { return socket_buffer_size_; }
+    using SocketOptionFn = std::function<void(LIBUS_SOCKET_DESCRIPTOR)>;
+    WsClient& socket_option(SocketOptionFn fn) {
+        socket_option_ = std::move(fn);
+        return *this;
+    }
+    // socket 钩子统一用 socket_option()（不再另设 on_socket() 同义别名）。
 
     // 单条消息的最大字节数（分片消息按**累计**大小算）
     //
@@ -458,6 +483,7 @@ public:
 
         auto* slot = static_cast<WsSlot*>(us_socket_ext(0, sock_));
         slot->cli = this;
+        apply_socket_options();
 
         // 等连接建立（on_open 里发握手请求）
         auto deadline = std::chrono::steady_clock::now() + timeout_;
@@ -657,39 +683,38 @@ private:
     // ---- URL 解析 ----
     void parse_url(const std::string& url) {
         url_ = url;
-        std::string rest;
         size_t p = 0;
-        if (url.starts_with("wss://")) {
+        if (detail::istarts_with(url, "wss://")) {
             scheme_ = "wss"; p = 6;
-        } else if (url.starts_with("ws://")) {
+        } else if (detail::istarts_with(url, "ws://")) {
             scheme_ = "ws"; p = 5;
-        } else if (url.starts_with("http://")) {
+        } else if (detail::istarts_with(url, "http://")) {
             scheme_ = "ws"; p = 7;
-        } else if (url.starts_with("https://")) {
+        } else if (detail::istarts_with(url, "https://")) {
             scheme_ = "wss"; p = 8;
         } else {
             scheme_ = "ws"; p = 0;
         }
-        rest = url.substr(p);
+        // rest/authority 全程走视图，只在 host_/path_ 落盘时分配一次。
+        std::string_view rest(url.data() + p, url.size() - p);
 
         size_t slash = rest.find('/');
-        std::string authority = (slash == std::string::npos)
+        std::string_view authority = (slash == std::string_view::npos)
                                     ? rest : rest.substr(0, slash);
-        path_ = (slash == std::string::npos) ? "/" : rest.substr(slash);
+        path_ = (slash == std::string_view::npos) ? "/" : std::string(rest.substr(slash));
         if (path_.empty()) path_ = "/";
 
         size_t at = authority.rfind('@');
-        if (at != std::string::npos) authority = authority.substr(at + 1);
+        if (at != std::string_view::npos) authority = authority.substr(at + 1);
 
         size_t colon = authority.rfind(':');
-        if (colon != std::string::npos) {
-            host_ = authority.substr(0, colon);
+        if (colon != std::string_view::npos) {
+            host_.assign(authority.substr(0, colon));
             // ⚠️ 端口来自用户提供的 URL —— atoi 溢出是 UB
-            auto parsed = detail::num::parse_port(
-                std::string_view(authority).substr(colon + 1));
+            auto parsed = detail::num::parse_port(authority.substr(colon + 1));
             port_ = parsed ? *parsed : ((scheme_ == "wss") ? 443 : 80);
         } else {
-            host_ = authority;
+            host_.assign(authority);
             port_ = (scheme_ == "wss") ? 443 : 80;
         }
     }
@@ -757,6 +782,10 @@ private:
         // 没注册就是空指针，进程直接崩。
         us_socket_context_on_end(0, ctx_, on_end);
         return true;
+    }
+
+    void apply_socket_options() {
+        detail::apply_socket_tuning_to(sock_, tcp_nodelay_, socket_buffer_size_, socket_option_);
     }
 
     void cleanup_socket() {
@@ -962,11 +991,14 @@ private:
                 return false;
             }
 
+            if ((opcode >= 0x3 && opcode <= 0x7) || opcode >= 0xB) { set_error("reserved opcode"); return false; }
+
             if (len == 126) {
                 if (buf.size() < offset + 2) return true;
                 len = (static_cast<uint64_t>(static_cast<unsigned char>(buf[offset])) << 8) |
                       static_cast<unsigned char>(buf[offset + 1]);
                 offset += 2;
+                if (len <= 125) { set_error("non-minimal frame length"); return false; }
             } else if (len == 127) {
                 if (buf.size() < offset + 8) return true;
                 len = 0;
@@ -974,6 +1006,8 @@ private:
                     len = (len << 8) | static_cast<unsigned char>(buf[offset + i]);
                 }
                 offset += 8;
+                if (len & (1ull << 63)) { set_error("invalid frame length"); return false; }
+                if (len <= 65535) { set_error("non-minimal frame length"); return false; }
             }
 
             // 防护：单个帧别太大
@@ -1145,6 +1179,7 @@ private:
                 break;
             }
             default:
+                set_error("unknown opcode");
                 break;   // 忽略未知 opcode
         }
     }
@@ -1190,7 +1225,7 @@ private:
 
         std::string req = "GET " + c->path_ + " HTTP/1.1\r\n";
         std::string hostport = c->host_;
-        if (c->port_ != 80) hostport += ":" + std::to_string(c->port_);
+        if (c->port_ != 80) { hostport += ':'; detail::append_int(hostport, c->port_); }
         req += "Host: " + hostport + "\r\n";
         req += "Upgrade: websocket\r\n";
         req += "Connection: Upgrade\r\n";
@@ -1258,10 +1293,13 @@ private:
             size_t hdr_end = c->raw_.find("\r\n\r\n");
             if (hdr_end == std::string::npos) return s;
 
-            std::string head = c->raw_.substr(0, hdr_end);
+            // 视图直接解析（不复制整段头），解析后才 erase —— parse_handshake
+            // 只把需要的值拷贝进成员字符串，视图失效不影响已存结果。
+            std::string_view head(c->raw_.data(), hdr_end);
+            bool hs_ok = c->parse_handshake(head);
             c->raw_.erase(0, hdr_end + 4);
 
-            if (!c->parse_handshake(head)) {
+            if (!hs_ok) {
                 return s;
             }
             c->handshake_done_ = true;
@@ -1278,7 +1316,7 @@ private:
     }
 
     // 解析握手响应头，校验 Sec-WebSocket-Accept
-    bool parse_handshake(const std::string& head) {
+    bool parse_handshake(std::string_view head) {
         // 状态行
         size_t sp = head.find(' ');
         if (sp == std::string::npos) {
@@ -1302,7 +1340,9 @@ private:
         }
 
         if (handshake_status_ != 101) {
-            set_error("握手失败，HTTP 状态码 " + std::to_string(handshake_status_));
+            std::string msg = "握手失败，HTTP 状态码 ";
+            detail::append_int(msg, handshake_status_);
+            set_error(std::move(msg));
             return false;
         }
 
@@ -1321,11 +1361,11 @@ private:
             // 不能只去 '\r'，尾部的空格 / 制表符也是 OWS，
             // 必须一起去掉，否则 "upgrade: websocket " 会匹配失败。
             std::string v(hf.value);
-            std::string lk = mws::detail::to_lower(hf.name);
-            if (lk == "sec-websocket-accept") accept = v;
-            if (lk == "sec-websocket-protocol") proto_hdr = v;
-            if (lk == "sec-websocket-extensions") ext_hdr = v;
-            if (lk == "upgrade" && mws::detail::iequals(v, "websocket")) {
+            std::string_view lk = hf.name;
+            if (detail::iequals(lk, "sec-websocket-accept")) accept = v;
+            else if (detail::iequals(lk, "sec-websocket-protocol")) proto_hdr = v;
+            else if (detail::iequals(lk, "sec-websocket-extensions")) ext_hdr = v;
+            if (detail::iequals(lk, "upgrade") && detail::iequals(v, "websocket")) {
                 upgrade_ok = true;
             }
         }
@@ -1394,16 +1434,27 @@ private:
         deflate_client_no_context_ = false;   // 服务端解压不带上下文
 
         if (!ext_hdr.empty()) {
-            std::string lower = mws::detail::to_lower(ext_hdr);
-            if (lower.find("permessage-deflate") != std::string::npos) {
+            // 扩展参数名大小写不敏感：逐 token 用 iequals 比较，避免整串 to_lower 拷贝。
+            bool has_pm = false, has_srv = false, has_cli = false;
+            size_t pos = 0;
+            while (pos <= ext_hdr.size()) {
+                size_t semi = ext_hdr.find(';', pos);
+                if (semi == std::string::npos) semi = ext_hdr.size();
+                std::string_view tok = detail::trim(
+                    std::string_view(ext_hdr).substr(pos, semi - pos));
+                size_t eq = tok.find('=');
+                if (eq != std::string_view::npos) tok = tok.substr(0, eq);
+                tok = detail::trim(tok);
+                if (detail::iequals(tok, "permessage-deflate")) has_pm = true;
+                else if (detail::iequals(tok, "server_no_context_takeover")) has_srv = true;
+                else if (detail::iequals(tok, "client_no_context_takeover")) has_cli = true;
+                if (semi == ext_hdr.size()) break;
+                pos = semi + 1;
+            }
+            if (has_pm) {
                 deflate_active_ = true;
-
-                if (lower.find("server_no_context_takeover") != std::string::npos) {
-                    deflate_server_no_context_ = true;
-                }
-                if (lower.find("client_no_context_takeover") != std::string::npos) {
-                    deflate_client_no_context_ = true;
-                }
+                deflate_server_no_context_ = has_srv;
+                deflate_client_no_context_ = has_cli;
             }
         }
 
@@ -1462,8 +1513,11 @@ private:
     std::string host_;
     int port_ = 80;
     std::string path_ = "/";
-    std::map<std::string, std::string> extra_headers_;
+    std::map<std::string, std::string, std::less<>> extra_headers_;
     std::chrono::milliseconds timeout_{10000};
+    bool tcp_nodelay_ = false;
+    int socket_buffer_size_ = 0;
+    SocketOptionFn socket_option_;
 
     // ---- 子协议 ----
     std::vector<std::string> subprotocols_;      // 我方候选（按偏好顺序）

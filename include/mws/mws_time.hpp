@@ -70,6 +70,7 @@
 // ===========================================================================
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -816,7 +817,9 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
     auto emit = [&](uint64_t v, const char* unit) {
         if (v == 0) return;
         if (any) out += ' ';
-        out += std::to_string(v);
+        char buf[24];
+        auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+        out.append(buf, p);
         out += unit;
         any = true;
     };

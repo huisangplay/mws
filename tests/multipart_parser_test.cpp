@@ -320,6 +320,39 @@ int main() {
         }
     }
 
+    // =====================================================================
+    SECTION("12. 资源上限（部件数 / 总量）");
+    {
+        std::string body =
+            "--BOUND\r\n"
+            "Content-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n"
+            "--BOUND\r\n"
+            "Content-Disposition: form-data; name=\"b\"\r\n\r\n2\r\n"
+            "--BOUND--\r\n";
+        // 超大部件数 -> 报错
+        {
+            MultipartParser p("BOUND");
+            p.max_parts(1);
+            p.feed(body);
+            CHECK(!p.ok(), "超过 max_parts 报错");
+        }
+        // 超大总量 -> 报错
+        {
+            MultipartParser p("BOUND");
+            p.max_total_bytes(10);
+            p.feed(body);
+            CHECK(!p.ok(), "超过 max_total_bytes 报错");
+        }
+        // 限额内 -> 正常（且默认 0=不限）
+        {
+            MultipartParser p("BOUND");
+            p.max_parts(10).max_total_bytes(1 << 20);
+            p.feed(body);
+            CHECK(p.ok(), "限额内不报错");
+            CHECK(p.part_count() == 2, "限额内部件数正确");
+        }
+    }
+
     std::printf("\n通过 %d, 失败 %d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

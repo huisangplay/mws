@@ -1163,12 +1163,7 @@ public:
     //    实测尺寸：
     //        内嵌 unordered_map : 40 + 56 + 40(代理) = 144 字节
     //        unique_ptr 索引    : 40 +  8 + 40(代理) =  88 字节  ← 采纳
-    struct TransparentStringHash {
-        using is_transparent = void;
-        size_t operator()(std::string_view s) const noexcept {
-            return std::hash<std::string_view>{}(s);
-        }
-    };
+    using TransparentStringHash = detail::TransparentStringHash;
     using ObjectIndex = std::unordered_map<std::string_view, size_t,
                                            TransparentStringHash,
                                            std::equal_to<>>;
@@ -1907,9 +1902,10 @@ private:
                 const double d = static_cast<double>(v->number);
                 long long n = 0;
                 if (detail::double_to_ll(d, n) && static_cast<double>(n) == d) {
-                    return std::to_string(n);
+                    std::string s; s.reserve(24); detail::append_int(s, n);
+                    return s;
                 }
-                return std::to_string(d);
+                { std::string s; s.reserve(24); detail::append_double(s, d); return s; }
             }
             if (v->type() == Type::Bool) {
                 return static_cast<bool>(v->boolean) ? "true" : "false";
@@ -2520,7 +2516,14 @@ inline void json_read(const JsonValue& j, T& out) {
     if (j.type() == JsonValue::Type::String) {
         out = static_cast<const std::string&>(j.str);
     } else if (j.type() == JsonValue::Type::Number) {
-        out = std::to_string(static_cast<double>(j.number));
+        out.clear();
+        const double d = static_cast<double>(j.number);
+        long long n = 0;
+        if (detail::double_to_ll(d, n) && static_cast<double>(n) == d) {
+            append_int(out, n);
+        } else {
+            append_double(out, d);
+        }
     } else {
         throw std::runtime_error("JSON: expected string");
     }

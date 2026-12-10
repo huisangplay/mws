@@ -466,7 +466,7 @@ inline std::string build_error_envelope(const ApiError& e) {
     out += ",\"message\":";
     json_escape(out, e.message());
     out += ",\"status\":";
-    out += std::to_string(e.status());
+    append_int(out, e.status());
     if (e.has_details()) {
         out += ",\"details\":";
         out += e.details().dump();

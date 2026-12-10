@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.20)
 
 # ---------------------------------------------------------------------------
 # 项目信息
@@ -590,6 +590,7 @@ mws_add_test(next_test tests/next_test.cpp)
 mws_add_test(deferred_test tests/deferred_test.cpp)
   # 静态文件挂载优先级回归测试（通配路由不能顶掉兜底路由）
   mws_add_test(static_files_test tests/static_files_test.cpp)
+  mws_add_test(async_tuning_test tests/async_tuning_test.cpp)
   # 兜底路由与 HEAD 路由的冲突回归测试（fallback 不能覆盖用户的 head("/*")）
   mws_add_test(fallback_head_test tests/fallback_head_test.cpp)
 # HTTP 协议工具测试（Content-Type / Range / ETag / 数值解析）

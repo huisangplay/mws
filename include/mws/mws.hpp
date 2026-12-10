@@ -350,41 +350,61 @@ inline std::string status_line(int code) {
         // 原来这里直接返回 "200 OK"，等于**把状态码吞掉** ——
         // 比如 res.status(307) 会真的发出 200，客户端根本不会重定向。
         // 现在改成用标准的 "<code> Status" 形式（保留真实状态码）。
-        default: return std::to_string(code) + " Status";
+        default: {
+            std::string s;
+            s.reserve(16);
+            detail::append_int(s, code);
+            s += " Status";
+            return s;
+        }
     }
 }
 
 
 
-// MIME 推断（按扩展名）
+// MIME 推断（按扩展名）—— 零分配：扩展名视图 + iequals 大小写不敏感比较，
+// 不再 to_lower 构造临时 std::string（每次 file()/静态服务都走这里）。
 inline std::string_view mime_of(std::string_view path) {
-    auto dot = path.rfind('.');
-    if (dot == std::string_view::npos) return mime::OCTET;
-    std::string e(detail::to_lower(path.substr(dot + 1)));
-    if (e == "html" || e == "htm") return mime::HTML;
-    if (e == "txt" || e == "log") return mime::TEXT;
-    if (e == "json") return mime::JSON;
-    if (e == "xml") return mime::XML;
-    if (e == "csv") return mime::CSV;
-    if (e == "js" || e == "mjs") return mime::JAVASCRIPT;
-    if (e == "css") return "text/css; charset=utf-8";
-    if (e == "png") return "image/png";
-    if (e == "jpg" || e == "jpeg") return "image/jpeg";
-    if (e == "gif") return "image/gif";
-    if (e == "svg") return "image/svg+xml";
-    if (e == "ico") return "image/x-icon";
-    if (e == "webp") return "image/webp";
-    if (e == "woff") return "font/woff";
-    if (e == "woff2") return "font/woff2";
-    if (e == "ttf") return "font/ttf";
-    if (e == "mp4") return "video/mp4";
-    if (e == "webm") return "video/webm";
-    if (e == "mp3") return "audio/mpeg";
-    if (e == "pdf") return "application/pdf";
-    if (e == "zip") return "application/zip";
-    if (e == "gz") return "application/gzip";
-    if (e == "wasm") return "application/wasm";
+    // 只看文件名最后一段里的点：目录里的点不应误判（如 "/a.b/noext"）。
+    size_t slash = path.find_last_of("/\\");
+    std::string_view fname = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    auto fdot = fname.rfind('.');
+    if (fdot == std::string_view::npos || fdot == 0) return mime::OCTET;
+    std::string_view e = fname.substr(fdot + 1);
+    if (e.empty()) return mime::OCTET;
+    if (detail::iequals(e, "html") || detail::iequals(e, "htm")) return mime::HTML;
+    if (detail::iequals(e, "txt") || detail::iequals(e, "log")) return mime::TEXT;
+    if (detail::iequals(e, "json")) return mime::JSON;
+    if (detail::iequals(e, "xml")) return mime::XML;
+    if (detail::iequals(e, "csv")) return mime::CSV;
+    if (detail::iequals(e, "js") || detail::iequals(e, "mjs")) return mime::JAVASCRIPT;
+    if (detail::iequals(e, "css")) return "text/css; charset=utf-8";
+    if (detail::iequals(e, "png")) return "image/png";
+    if (detail::iequals(e, "jpg") || detail::iequals(e, "jpeg")) return "image/jpeg";
+    if (detail::iequals(e, "gif")) return "image/gif";
+    if (detail::iequals(e, "svg")) return "image/svg+xml";
+    if (detail::iequals(e, "ico")) return "image/x-icon";
+    if (detail::iequals(e, "webp")) return "image/webp";
+    if (detail::iequals(e, "woff")) return "font/woff";
+    if (detail::iequals(e, "woff2")) return "font/woff2";
+    if (detail::iequals(e, "ttf")) return "font/ttf";
+    if (detail::iequals(e, "mp4")) return "video/mp4";
+    if (detail::iequals(e, "webm")) return "video/webm";
+    if (detail::iequals(e, "mp3")) return "audio/mpeg";
+    if (detail::iequals(e, "pdf")) return "application/pdf";
+    if (detail::iequals(e, "zip")) return "application/zip";
+    if (detail::iequals(e, "gz")) return "application/gzip";
+    if (detail::iequals(e, "wasm")) return "application/wasm";
     return mime::OCTET;
+}
+
+// 按 filesystem::path 推断 MIME（内部转 string_view 走同一逻辑，避免调用点
+// 手写 .extension().string() 临时串）。
+inline std::string_view mime_of(const std::filesystem::path& p) {
+    // 返回值是内置字符串字面量视图（不指向下面的临时串），故临时串生命周期安全；
+    // string_view 版共用同一套扩展名逻辑。
+    std::string ext = p.extension().string();
+    return mime_of(std::string_view(ext));
 }
 
 // ===========================================================================
@@ -456,6 +476,16 @@ inline void write_error_envelope(ResPtr* res, int status, const ApiError& e,
     res->end(build_error_envelope(e));
 }
 
+// 413 / 408 unified senders (streaming multipart / body / collect_body shared)
+template <typename ResPtr>
+inline void write_payload_too_large(ResPtr* res) {
+    write_error_envelope(res, status::PAYLOAD_TOO_LARGE, ApiError(status::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", "payload too large"));
+}
+template <typename ResPtr>
+inline void write_request_timeout(ResPtr* res, const char* msg) {
+    write_error_envelope(res, status::REQUEST_TIMEOUT, ApiError(status::REQUEST_TIMEOUT, "REQUEST_TIMEOUT", msg));
+}
+
 // 416 Range Not Satisfiable
 //
 // ⚠️ 单独抽出来的原因：这个错误有**两个**发送路径
@@ -470,7 +500,11 @@ inline void write_range_not_satisfiable(ResPtr* res, uintmax_t total_size) {
         res, status::RANGE_NOT_SATISFIABLE,
         ApiError(status::RANGE_NOT_SATISFIABLE, "RANGE_NOT_SATISFIABLE",
                  "requested range not satisfiable"),
-        {{"Content-Range", "bytes */" + std::to_string(total_size)}});
+        {{"Content-Range", [total_size]{
+            std::string v = "bytes */";
+            detail::append_int(v, total_size);
+            return v;
+        }()}});
 }
 
 }  // namespace detail
@@ -1004,7 +1038,7 @@ public:
             // 不是 multipart —— 什么都不做（body 依然会被正常缓冲）
             return;
         }
-        auto boundary = extract_boundary(ct);
+        auto boundary = detail::content_type_boundary(ct);
         if (boundary.empty()) return;
 
         if (!mp_parser_) {
@@ -1031,7 +1065,7 @@ public:
             // on_field：部件内容收齐时
             mp_parser_->on_field([parts, on_field](multipart::MultipartPart& p) {
                 // 同步到 Req 里的部件列表（供 multipart_field() 等查询）
-                if (parts->size() > 1) {
+                if (!parts->empty()) {
                     // 找到刚加的那个（最后一个）并更新它的内容
                     auto& last = parts->back();
                     last->set_content(p.content());
@@ -1066,10 +1100,6 @@ public:
         return nullptr;
     }
 
-      // 从 Content-Type 里抽 boundary
-      static std::string extract_boundary(std::string_view ct) {
-          return detail::content_type_boundary(ct);
-      }
 
     // ---- Cookie ----
     //
@@ -1120,18 +1150,17 @@ public:
     // 但它们需要往请求上注入数据（这正是 AOP 的核心用途）。
     template <typename T>
     void set(std::string_view key, T value) const {
-        auto k = std::string(key);
-        if (auto* slot = find_slot(k)) {
+        if (auto* slot = find_slot(key)) {
             slot->value = std::make_shared<Holder<T>>(std::move(value));
             return;
         }
-        slots_.emplace_back(k, std::make_shared<Holder<T>>(std::move(value)));
+        slots_.emplace_back(std::string(key), std::make_shared<Holder<T>>(std::move(value)));
     }
 
     // 取一个值；类型不匹配或不存在时返回 nullptr
     template <typename T>
     [[nodiscard]] T* get(std::string_view key) {
-        auto* slot = find_slot(std::string(key));
+        auto* slot = find_slot(key);
         if (!slot) return nullptr;
         auto* h = dynamic_cast<Holder<T>*>(slot->value.get());
         return h ? &h->value : nullptr;
@@ -1139,7 +1168,7 @@ public:
 
     template <typename T>
     [[nodiscard]] const T* get(std::string_view key) const {
-        auto* slot = find_slot(std::string(key));
+        auto* slot = find_slot(key);
         if (!slot) return nullptr;
         auto* h = dynamic_cast<const Holder<T>*>(slot->value.get());
         return h ? &h->value : nullptr;
@@ -1153,14 +1182,13 @@ public:
     }
 
     [[nodiscard]] bool has(std::string_view key) const {
-        return find_slot(std::string(key)) != nullptr;
+        return find_slot(key) != nullptr;
     }
 
     // 移除
     [[nodiscard]] bool remove(std::string_view key) const {
-        auto k = std::string(key);
         auto it = std::find_if(slots_.begin(), slots_.end(),
-                               [&](const auto& s) { return s.key == k; });
+                               [&](const auto& s) { return s.key == key; });
         if (it == slots_.end()) return false;
         slots_.erase(it);
         return true;
@@ -1183,7 +1211,7 @@ private:
         std::shared_ptr<HolderBase> value;
     };
 
-    Slot* find_slot(const std::string& key) const {
+    Slot* find_slot(std::string_view key) const {
         for (auto& s : slots_) {
             if (s.key == key) return &s;
         }
@@ -1595,7 +1623,7 @@ public:
         std::string buf;
         buf.reserve(7 + 20 + 2);
         buf.append("retry: ");
-        buf.append(std::to_string(count));
+        detail::append_int(buf, count);
         buf.append("\n\n");
         write(buf);
     }
@@ -1606,7 +1634,9 @@ public:
     //   sse->comment("ping");
     void comment(std::string_view v) {
         // 注释里不能有换行，换成空格
-        std::string buf = ": ";
+        std::string buf;
+        buf.reserve(2 + v.size() + 2);
+        buf += ": ";
         for (char c : v) buf += (c == '\n' || c == '\r') ? ' ' : c;
         buf += "\n\n";
         write(buf);
@@ -3625,9 +3655,14 @@ class Res {
     //
     // ⚠️ 返回 false 表示「没发出去」（文件不存在 / 客户端已断开 / 已被发送过）。
     //    忽略返回值的话，调用方会以为文件已经发出去了。
+    // content_encoding 非空时作为 Content-Encoding 头发出（预压缩文件用，
+    //   如 .gz/.br 变体），content_type_override 非空时覆盖按扩展名推断的
+    //   Content-Type（预压缩文件的扩展名是 .gz/.br，真实类型在被压缩文件上）。
     [[nodiscard]] bool file(const std::filesystem::path& path,
               std::optional<size_t> offset = std::nullopt,
-              std::optional<size_t> length = std::nullopt) {
+              std::optional<size_t> length = std::nullopt,
+              std::string_view content_encoding = {},
+              std::string_view content_type_override = {}) {
         if (!r_) return false;
         if (aborted()) { sent_.store(true, std::memory_order_release); return false; }
 
@@ -3718,7 +3753,18 @@ class Res {
 
         raw->writeStatus(partial ? "206 Partial Content" : "200 OK");
         raw->writeHeader("Content-Type",
-                         std::string(detail::mime_of(path.extension().string())));
+                         content_type_override.empty()
+                             ? std::string(detail::mime_of(path))
+                             : std::string(content_type_override));
+        if (!content_encoding.empty())
+            raw->writeHeader("Content-Encoding", content_encoding);
+        // 用户在调用 file() 前设置的头（如 Cache-Control / Vary）也要发出：
+        // 以前 file() 直接写 raw 头，Res 里攒的头会被丢弃。
+        for (auto& [k, v] : headers_) {
+            if (!detail::iequals(k, "content-type") &&
+                !detail::iequals(k, "content-encoding"))
+                raw->writeHeader(k, v);
+        }
         if (!etag.empty()) raw->writeHeader("ETag", etag);
         raw->writeHeader("Accept-Ranges", "bytes");
         if (partial) {
@@ -3834,6 +3880,16 @@ class Res {
     // 把缓存的响应真正写出去
     void flush_deferred() {
         if (!deferred_.load(std::memory_order_acquire) || !r_) return;
+
+        // ---- 异步响应不能被 Server 收尾提前冲刷 ----
+        // handler 用 res.async() detach 后立即返回，Server 链退栈调用
+        // flush_deferred() 时后台任务可能还没写响应。此时直接发会把
+        // 空响应发给客户端、真响应被丢弃。detached 且尚无缓存内容时
+        // 跳过本次冲刷（保留 deferred 状态），等后台线程写完后由它
+        // 再次调用 flush_deferred() 时 deferred_sent_ 已为 true，
+        // 正常发出。非 detached 的「仅设头无 body」场景不受影响。
+        if (detached_.load(std::memory_order_acquire) &&
+            !deferred_sent_.load(std::memory_order_acquire)) return;
 
         // ---- 重要：响应已经写出去了（SSE / 流式）就别再 end() ----
         //
@@ -4258,12 +4314,7 @@ private:
     //
     // 用透明哈希（std::hash<std::string_view>），
     // 这样 find(string_view) 不用构造临时 std::string —— 不分配。
-    struct TransparentStringHash {
-        using is_transparent = void;
-        size_t operator()(std::string_view s) const noexcept {
-            return std::hash<std::string_view>{}(s);
-        }
-    };
+    using TransparentStringHash = detail::TransparentStringHash;
     std::unordered_map<std::string, size_t, TransparentStringHash,
                        std::equal_to<>> header_index_;
 };
@@ -5523,6 +5574,108 @@ public:
         keep_alive_timeout_ = seconds < 0 ? 0 : seconds;
         return *this;
     }
+    // 与 header_timeout/body_timeout/drain_timeout 一致的毫秒接口（推荐）。
+    Server& keep_alive_timeout(std::chrono::milliseconds ms) {
+        long long sec = ms.count() / 1000;
+        keep_alive_timeout_ = sec < 0 ? 0 : static_cast<int>(sec);
+        return *this;
+    }
+    [[nodiscard]] int keep_alive_timeout() const noexcept {
+        return keep_alive_timeout_;
+    }
+    [[nodiscard]] std::chrono::milliseconds keep_alive_timeout_ms() const noexcept {
+        return std::chrono::milliseconds(keep_alive_timeout_) * 1000;
+    }
+
+    // ---- 最大并发连接数（0 = 不限制）----
+    //
+    // 通过 uWS 的连接 filter 计数：accept 时登记，close 时注销。
+    // 超限的新连接被立即关掉（不进路由、不占线程池）。
+    // 这是挡住突发连接洪水（耗尽 fd）的第一道闸。
+    Server& max_connections(size_t n) {
+        max_connections_ = n;
+        return *this;
+    }
+    [[nodiscard]] size_t max_connections() const noexcept {
+        return max_connections_;
+    }
+    // 当前活跃连接数（原子计数，任意线程可安全读；map 本身仍只在事件循环线程用）
+    [[nodiscard]] size_t connection_count() const noexcept {
+        return static_cast<size_t>(conn_count_.load(std::memory_order_acquire));
+    }
+
+    // ---- 头部接收超时（毫秒，0 = 不限制）----
+    //
+    // 从 accept 到 dispatch 的墙钟时间：慢速发送请求头
+    // （Slowloris 经典手法：逐字节发完头再挂着）超过它就回 408。
+    // 在 dispatch 入口按 accept 时间戳检查；
+    // uWS 自身的 idle timeout（10s）管「收了头还没 body」，两者互补。
+    Server& header_timeout(std::chrono::milliseconds ms) {
+        header_timeout_ms_ = ms.count() < 0 ? 0 : ms.count();
+        return *this;
+    }
+    [[nodiscard]] std::chrono::milliseconds header_timeout() const noexcept {
+        return std::chrono::milliseconds(header_timeout_ms_);
+    }
+
+    // ---- body 接收超时 / 最小速率（毫秒 / 字节每秒，0 = 不限制）----
+    //
+    // body_timeout：从开始收 body 到收齐的总时长上限。
+    // body_min_rate：收满 2 秒后平均速率低于它即判定慢速攻击（408）。
+    // 只作用于缓冲式 collect_body 路径；流式(multipart)路径用 max_body_size。
+    Server& body_timeout(std::chrono::milliseconds ms) {
+        body_timeout_ms_ = ms.count() < 0 ? 0 : ms.count();
+        return *this;
+    }
+    [[nodiscard]] std::chrono::milliseconds body_timeout() const noexcept {
+        return std::chrono::milliseconds(body_timeout_ms_);
+    }
+    Server& body_min_rate(size_t bytes_per_second) {
+        body_min_rate_ = bytes_per_second;
+        return *this;
+    }
+    [[nodiscard]] size_t body_min_rate() const noexcept { return body_min_rate_; }
+
+    // ---- 单连接最大请求数（keep-alive 复用上限，0 = 不限制）----
+    //
+    // 超限的那个响应带 Connection: close 并在发完后关连接，
+    // 防止单个长连接无限复用、也限制慢速轮询拖住连接。
+    Server& keep_alive_requests(size_t n) {
+        keep_alive_requests_max_ = n;
+        return *this;
+    }
+    [[nodiscard]] size_t keep_alive_requests() const noexcept {
+        return keep_alive_requests_max_;
+    }
+
+    // ---- 优雅停机排空超时（毫秒，0 = 立即停，默认）----
+    //
+    // stop() 置位后：先关监听 socket 拒新连接，事件循环继续 pump，
+    // 等在途请求（Ctx 析构即归零）完成或超时后才关 app / 停线程池。
+    // 必须从非事件循环线程调用 stop() 才能真正排空（循环线程调用
+    // 会等到超时——它自己就是那个在途请求）。
+    Server& drain_timeout(std::chrono::milliseconds ms) {
+        drain_timeout_ms_ = ms.count() < 0 ? 0 : ms.count();
+        return *this;
+    }
+    [[nodiscard]] std::chrono::milliseconds drain_timeout() const noexcept {
+        return std::chrono::milliseconds(drain_timeout_ms_);
+    }
+    // 在途请求数（停机排空探针 / 监控用）
+    [[nodiscard]] long long in_flight_requests() const noexcept {
+        return in_flight_->load(std::memory_order_acquire);
+    }
+
+    // ---- 独占端口（LIBUS_LISTEN_EXCLUSIVE_PORT）----
+    //
+    // 默认 uSockets 在 Linux 上开 SO_REUSEPORT（允许多进程绑同端口
+    // 做负载均衡）、Windows 上 SO_REUSEADDR。exclusive_port(true) 后
+    // 绑第二个实例会直接失败——适合「只允许单实例」的守护进程部署。
+    Server& exclusive_port(bool v) {
+        exclusive_port_ = v;
+        return *this;
+    }
+    [[nodiscard]] bool exclusive_port() const noexcept { return exclusive_port_; }
 
     // ---- 自定义线程池注入 ----
     //
@@ -6343,8 +6496,10 @@ public:
 
     // 监听一个地址（内部用）
     void listen_one(std::string_view host, uint16_t port) {
-        app_->listen(std::string(host), int(port), [host, port](
+        int opts = exclusive_port_ ? LIBUS_LISTEN_EXCLUSIVE_PORT : LIBUS_LISTEN_DEFAULT;
+        app_->listen(std::string(host), int(port), opts, [this, host, port](
                                                   struct us_listen_socket_t* s) {
+            if (s) listen_socks_.push_back(s);
             if (!s) {
                 std::fprintf(stderr, "[mws] listen failed on %s:%u\n",
                              std::string(host).c_str(), unsigned(port));
@@ -6447,7 +6602,21 @@ public:
     //
     // 线程安全：可以从任意线程调用（包括信号处理线程）。
     void stop() {
-        // 先置标志 —— 让 run_loop() 在下一轮就退出。
+        // ---- 优雅停机排空（drain_timeout > 0 时）----
+        // 先拒新连接（关监听），事件循环继续跑，等在途请求完成或超时，
+        // 再置 stop_requested_ 让 run_loop() 退出。
+        for (auto* ls : listen_socks_) {
+            if (ls) us_listen_socket_close(0, ls);
+        }
+        listen_socks_.clear();
+        if (drain_timeout_ms_ > 0) {
+            auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(drain_timeout_ms_);
+            while (in_flight_->load(std::memory_order_acquire) > 0 &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
         stop_requested_.store(true, std::memory_order_release);
 
         if (app_) {
@@ -6766,6 +6935,22 @@ private:
     void setup_app() {
         app_ = std::make_unique<uWS::App>();
         setup_done_ = true;
+        listen_socks_.clear();
+        app_->filter([this](uWS::HttpResponse<false>* r, int ev) {
+            void* key = static_cast<void*>(r);
+            if (ev == 1) {
+                if (max_connections_ > 0 &&
+                    static_cast<size_t>(conn_count_.load(std::memory_order_acquire)) >= max_connections_) {
+                    us_socket_close(0, reinterpret_cast<us_socket_t*>(r), 0, nullptr);
+                    return;
+                }
+                conns_[key] = ConnInfo{std::chrono::steady_clock::now(), 0};
+                conn_count_.fetch_add(1, std::memory_order_acq_rel);
+            } else if (ev == -1) {
+                if (conns_.erase(key) > 0)
+                    conn_count_.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        });
 
         // ---- 预构建中间件链（热路径优化）----
         //
@@ -7103,6 +7288,13 @@ private:
     struct Ctx {
         Ctx(uWS::HttpRequest* r, uWS::HttpResponse<false>* s, RouteEntry* e)
             : req(r), res(s), entry(e) {}
+        ~Ctx() {
+            if (flight_)
+                flight_->fetch_sub(1, std::memory_order_acq_rel);
+        }
+        Ctx(const Ctx&) = delete;
+        Ctx& operator=(const Ctx&) = delete;
+        std::shared_ptr<std::atomic<long long>> flight_;
 
         Req req;
         Res res;
@@ -7184,72 +7376,92 @@ private:
         res.set_keep_alive_timeout(keep_alive_timeout_);
     }
 
-    void dispatch(RouteEntry* entry, bool want_body,
-                  uWS::HttpResponse<false>* res, uWS::HttpRequest* req) {
-        // ---- 连接拦截器（IP 黑名单 / 白名单）----
-        //
-        // 放在最前面：被拦截的请求连路由都不用查。
-        if (accept_filter_ || accept_filter2_) {
-            std::string_view ip = res->getRemoteAddressAsText();
-            bool allow = true;
-            if (accept_filter2_) {
-                std::string_view xff = req->getHeader("x-forwarded-for");
-                // X-Forwarded-For: client, proxy1, proxy2
-                // 取第一个（最原始的客户端）
-                if (use_xff_ && !xff.empty()) {
-                    auto comma = xff.find(',');
-                    ip = xff.substr(0, comma);
-                    // 去掉可能的空格
-                    while (!ip.empty() && (ip.front() == ' ' || ip.front() == '\t')) {
-                        ip.remove_prefix(1);
-                    }
-                }
-                allow = accept_filter2_(ip, xff);
-            } else {
-                allow = accept_filter_(ip);
-            }
-            if (!allow) {
-                detail::write_error_envelope(
-                    res, reject_status_,
-                    Err::make(reject_status_, "CONNECTION_REJECTED",
-                              "connection rejected"));
-                return;
+    // ---- 请求准入：头部超时 + keep-alive 请求数上限 ----
+    // 返回 false 表示已回错误响应，调用方应直接返回。
+    bool admit_request(uWS::HttpResponse<false>* res, Res& res_obj) {
+        void* key = static_cast<void*>(res);
+        auto it = conns_.find(key);
+        if (it == conns_.end()) return true;
+        auto now = std::chrono::steady_clock::now();
+        if (header_timeout_ms_ > 0 &&
+            now - it->second.accepted >
+                std::chrono::milliseconds(header_timeout_ms_)) {
+            res_obj.close_after_response();
+            detail::write_request_timeout(res, "header timeout");
+            return false;
+        }
+        if (keep_alive_requests_max_ > 0) {
+            ++it->second.requests;
+            if (it->second.requests > keep_alive_requests_max_) {
+                res_obj.header("Connection", "close");
+                res_obj.close_after_response();
             }
         }
+        return true;
+    }
 
-        // Req / Res 是轻量视图，用 shared_ptr 持有以便跨回调传递
+    // ---- 连接拦截器（IP 黑名单 / 白名单），普通与流式共用 ----
+    // 返回 false 表示已回拒绝响应，调用方应直接返回。
+    // （流式路径以前漏了这一关：黑名单 IP 能直达流式上传 handler。）
+    bool accept_client(uWS::HttpResponse<false>* res, uWS::HttpRequest* req) {
+        if (!accept_filter_ && !accept_filter2_) return true;
+        std::string_view ip = res->getRemoteAddressAsText();
+        bool allow = true;
+        if (accept_filter2_) {
+            std::string_view xff = req->getHeader("x-forwarded-for");
+            if (use_xff_ && !xff.empty()) {
+                auto comma = xff.find(',');
+                ip = xff.substr(0, comma);
+                while (!ip.empty() && (ip.front() == ' ' || ip.front() == '\t')) {
+                    ip.remove_prefix(1);
+                }
+            }
+            allow = accept_filter2_(ip, xff);
+        } else {
+            allow = accept_filter_(ip);
+        }
+        if (!allow) {
+            detail::write_error_envelope(
+                res, reject_status_,
+                Err::make(reject_status_, "CONNECTION_REJECTED",
+                          "connection rejected"));
+            return false;
+        }
+        return true;
+    }
+
+    // ---- 建请求上下文并做两条分发路径共用的前置步骤 ----
+    // 在途计数 + 准入 + 快照 + 路由参数 + 约束检查 + Res 钩子/请求头注入。
+    // 任一步拒绝都已回过响应，返回 nullptr，调用方直接返回。
+    std::shared_ptr<Ctx> begin_request(RouteEntry* entry, bool want_body,
+                                       bool streaming,
+                                       uWS::HttpResponse<false>* res,
+                                       uWS::HttpRequest* req) {
         auto ctx = std::make_shared<Ctx>(req, res, entry);
+        ctx->flight_ = in_flight_;
+        in_flight_->fetch_add(1, std::memory_order_acq_rel);
         ctx->want_body = want_body;
-
-        // 立刻快照请求元数据（method / path / query）。
-        //
-        // 带 body 的请求要等 body 收齐才跑链，那时 uWS 的请求头缓冲区
-        // 已经被回收，直接读 getMethod()/getUrl() 会拿到空。
-        // 快照之后，Req 的这些字段就一直有效了。
+        ctx->streaming = streaming;
+        if (!admit_request(res, ctx->res)) return nullptr;
         ctx->req.snapshot();
-
-        // 带约束的路由：参数由 mws 路由器提取（uWS 里没有这条路由）
         if (!pending_params_.empty()) {
             ctx->req.set_params(std::move(pending_params_));
             pending_params_.clear();
         }
-
-        // ---- 路由参数约束检查 ----
-        //
-        // "/users/:id<int>" 遇到 "/users/abc" 时，
-        // 请求不会进入 handler，直接回 400。
-        //
-        // 注意：这里放在 snapshot 之后，因为要读 param 值。
         if (!entry->constraints.empty() && !check_constraints(*entry, ctx->req)) {
             ctx->res.fail(status::BAD_REQUEST, "invalid path parameter");
-            return;
+            return nullptr;
         }
-
-        // 注入 Res 的运行时钩子（线程池 / 延迟执行 / SSE 探测 / keep-alive）
         inject_res_hooks(ctx->res);
-
         inject_request_headers(ctx->res, req);
+        return ctx;
+    }
 
+    void dispatch(RouteEntry* entry, bool want_body,
+                  uWS::HttpResponse<false>* res, uWS::HttpRequest* req) {
+        if (!accept_client(res, req)) return;
+        auto ctx = begin_request(entry, want_body, /*streaming=*/false, res, req);
+        if (!ctx) return;
         try {
             if (want_body) {
                 // ---- Expect: 100-continue 处理 ----
@@ -7394,30 +7606,14 @@ private:
         //    `size() >= 15 && compare(0, 15, "100-continue") == 0`：
         //    * starts_with 自带长度检查，短字符串安全 —— 不需要额外守卫
         //    * 原来那个 `15` 是手数的，和字面量长度重复 —— 改字面量就可能漏改
-        bool has_expect = expect_hdr.starts_with("100-continue");
+        bool has_expect = detail::expect_continue_value(expect_hdr);
         res.set_expect_continue(has_expect);
     }
     void dispatch_streaming(RouteEntry* entry, uWS::HttpResponse<false>* res,
                             uWS::HttpRequest* req) {
-        auto ctx = std::make_shared<Ctx>(req, res, entry);
-        ctx->want_body = true;
-        ctx->streaming = true;
-        ctx->req.snapshot();
-
-        if (!pending_params_.empty()) {
-            ctx->req.set_params(std::move(pending_params_));
-            pending_params_.clear();
-        }
-        if (!entry->constraints.empty() && !check_constraints(*entry, ctx->req)) {
-            ctx->res.fail(status::BAD_REQUEST, "invalid path parameter");
-            return;
-        }
-
-        // 注入 Res 的运行时钩子（和普通分发路径共用同一份实现）
-        inject_res_hooks(ctx->res);
-
-        inject_request_headers(ctx->res, req);
-
+        if (!accept_client(res, req)) return;
+        auto ctx = begin_request(entry, /*want_body=*/true, /*streaming=*/true, res, req);
+        if (!ctx) return;
         // ---- 挂 onAborted（必须在 handler 返回前挂，否则 uWS 会 terminate）----
         //
         // ⚠️ **不能**用 res->onAborted(...)：
@@ -7437,8 +7633,6 @@ private:
         //
         //   （Res 构造函数已经挂了 onAborted，所以 uWS 的 terminate 条件
         //     本来就满足了 —— 这里只是额外挂一个「客户端断了就别收了」的标记。）
-        auto aborted = std::make_shared<bool>(false);
-        ctx->res.on_abort([aborted]() { *aborted = true; });
 
         // 先跑链，让 handler 挂上流式回调
         run_chain(ctx);
@@ -7462,10 +7656,7 @@ private:
                 if (limit > 0 &&
                     parser->bytes_received() + chunk.size() > limit) {
                     *finished = true;
-                    detail::write_error_envelope(
-                        res, 413,
-                        Err::make(413, "PAYLOAD_TOO_LARGE",
-                                  "payload too large"));
+                    detail::write_payload_too_large(res);
                     return;
                 }
 
@@ -7510,10 +7701,7 @@ private:
 
             if (limit > 0 && stream->bytes_received() + chunk.size() > limit) {
                 *finished = true;
-                detail::write_error_envelope(
-                    res, 413,
-                    Err::make(413, "PAYLOAD_TOO_LARGE",
-                              "payload too large"));
+                detail::write_payload_too_large(res);
                 return;
             }
 
@@ -7603,30 +7791,49 @@ private:
                       std::function<void(std::string)> done) {
         auto buffer = std::make_shared<std::string>();
         auto finished = std::make_shared<bool>(false);
-        // 是否已经因为「超出大小限制」而失败
-        auto too_large = std::make_shared<bool>(false);
         size_t limit = max_body_;
+        // 按值捕获起始时刻（time_point 仅 8 字节），避免每请求一次堆分配；
+        // 两个上限都关时下面完全跳过时钟检查（热路径零开销）。
+        auto body_start = std::chrono::steady_clock::now();
+        long long body_timeout_ms = body_timeout_ms_;
+        size_t body_min_rate = body_min_rate_;
 
         // 客户端中途断开时，丢弃这次请求（避免往已关闭的 socket 写）
         //
         // ⚠️ 用 on_abort()（追加语义），不要用 res->onAborted()（单槽，会覆盖）。
         res_obj.on_abort([finished]() { *finished = true; });
 
-        res->onData([buffer, done, finished, too_large, limit, res](
+        res->onData([buffer, done, finished, limit, res, body_start,
+                     body_timeout_ms, body_min_rate](
                         std::string_view chunk, bool is_last) {
             if (*finished) return;  // 已被 abort
+            if (body_timeout_ms > 0 || body_min_rate > 0) {
+                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - body_start).count();
+                if (body_timeout_ms > 0 && elapsed > body_timeout_ms) {
+                    *finished = true;
+                    detail::write_request_timeout(res, "body timeout");
+                    return;
+                }
+                // 整数交叉相乘避免浮点与 -Wconversion：bytes/elapsed_ms*1000 < rate
+                if (body_min_rate > 0 && elapsed >= 2000 &&
+                    buffer->size() * 1000ull <
+                        static_cast<unsigned long long>(body_min_rate) *
+                            static_cast<unsigned long long>(elapsed)) {
+                    *finished = true;
+                    detail::write_request_timeout(res, "body too slow");
+                    return;
+                }
+            }
 
             // ---- 大小限制（防止超大 body 打爆内存）----
             //
             // 没有限制的话，一个 10GB 的 Content-Length 就能把内存吃光。
             // 这是最容易被利用的 DoS 手法之一，必须在框架层兜住。
             if (limit > 0 && buffer->size() + chunk.size() > limit) {
-                *too_large = true;
                 *finished = true;
                 // 直接回 413 并断开，不继续收数据
-                    detail::write_error_envelope(
-                        res, 413,
-                        Err::make(413, "PAYLOAD_TOO_LARGE", "payload too large"));
+                    detail::write_payload_too_large(res);
                 return;
             }
 
@@ -8034,6 +8241,22 @@ private:
     // 请求体大小上限（0 = 不限制），默认 8 MB
     size_t max_body_ = 8 * 1024 * 1024;
     int keep_alive_timeout_ = 10;
+    size_t max_connections_ = 0;
+    long long header_timeout_ms_ = 0;
+    long long body_timeout_ms_ = 0;
+    size_t body_min_rate_ = 0;
+    size_t keep_alive_requests_max_ = 0;
+    long long drain_timeout_ms_ = 0;
+    bool exclusive_port_ = false;
+    std::shared_ptr<std::atomic<long long>> in_flight_ =
+        std::make_shared<std::atomic<long long>>(0);
+    struct ConnInfo {
+        std::chrono::steady_clock::time_point accepted;
+        size_t requests = 0;
+    };
+    std::unordered_map<void*, ConnInfo> conns_;
+    std::atomic<long long> conn_count_{0};
+    std::vector<struct us_listen_socket_t*> listen_socks_;
 
     // ---- 连接拦截器 ----
     AcceptFilter accept_filter_;

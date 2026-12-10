@@ -190,11 +190,18 @@ struct ByteRange {
     // 长度为 0 的范围会产生 "bytes 0--1/0" 这种非法头。
     // 按 RFC 9110 §14.4，零长度范围本来就不可满足，
     // 上层应该回 416 而不是 206。这里做个防御。
+    std::string out = "bytes ";
     if (r.length == 0) {
-        return "bytes */" + std::to_string(total_size);
+        out += "*/";
+        append_int(out, total_size);
+        return out;
     }
-    return "bytes " + std::to_string(r.offset) + "-" +
-           std::to_string(r.offset + r.length - 1) + "/" + std::to_string(total_size);
+    append_int(out, r.offset);
+    out += '-';
+    append_int(out, r.offset + r.length - 1);
+    out += '/';
+    append_int(out, total_size);
+    return out;
 }
 
 // 归一化 ETag：去 W/ 前缀、去两端双引号
@@ -244,7 +251,12 @@ struct ByteRange {
     if (ec) return {};
     auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
                      mt.time_since_epoch()).count();
-    return "\"" + std::to_string(size_out) + "-" + std::to_string(stamp) + "\"";
+    std::string out = "\"";
+    append_int(out, size_out);
+    out += '-';
+    append_int(out, stamp);
+    out += '"';
+    return out;
 }
 
 // ===========================================================================
@@ -273,6 +285,24 @@ struct ByteRange {
     size_t semi = ct.find(';');
     if (semi == std::string_view::npos) return ct;
     return ct.substr(0, semi);
+}
+
+// Media type 大小写不敏感比较（自动去掉参数）—— 不分配、不拷贝。
+//   content_type_is("Application/JSON; charset=utf-8", "application/json") == true
+[[nodiscard]] inline bool content_type_is(std::string_view ct, std::string_view token) {
+    return iequals(content_type_media(ct), token);
+}
+
+// 是否 JSON 媒体类型：application/json | text/json | *+json（RFC 9110 §8.5.2）。
+[[nodiscard]] inline bool expect_continue_value(std::string_view v) {
+    return istarts_with(v, "100-continue");
+}
+
+[[nodiscard]] inline bool content_type_is_json(std::string_view ct) {
+    std::string_view mt = content_type_media(ct);
+    if (mt.size() < 5) return false;
+    if (iequals(mt, "application/json") || iequals(mt, "text/json")) return true;
+    return mt.size() > 5 && iequals(mt.substr(mt.size() - 5), "+json");
 }
 
 // 取 Content-Type 的某个参数值。
@@ -393,6 +423,55 @@ struct ByteRange {
 // ⚠️ 返回 std::string（不是 string_view）——
 //    原因见 content_type_param() 的说明：
 //    「去转义」那条路径需要分配，返回 view 会悬垂。
+[[nodiscard]] inline std::string header_param_value(std::string_view header,
+                                                    std::string_view param) {
+    std::string needle(param);
+    needle += '=';
+    size_t search_from = 0;
+    while (true) {
+        size_t pos = header.find(needle, search_from);
+        if (pos == std::string_view::npos) return {};
+        bool at_boundary = (pos == 0);
+        if (!at_boundary) {
+            char prev = header[pos - 1];
+            bool ident = (prev == '-' || prev == '_' || prev == '.' ||
+                          (prev >= '0' && prev <= '9') ||
+                          (prev >= 'a' && prev <= 'z') ||
+                          (prev >= 'A' && prev <= 'Z'));
+            at_boundary = !ident;
+        }
+        if (!at_boundary) { search_from = pos + 1; continue; }
+        pos += needle.size();
+        if (pos >= header.size()) return {};
+        if (header[pos] == '"') {
+            ++pos;
+            size_t val_start = pos;
+            size_t end = std::string_view::npos;
+            while (pos < header.size()) {
+                if (header[pos] == '\\' && pos + 1 < header.size()) { pos += 2; continue; }
+                if (header[pos] == '"') { end = pos; break; }
+                ++pos;
+            }
+            if (end == std::string_view::npos) return {};
+            std::string_view raw = header.substr(val_start, end - val_start);
+            if (raw.find('\\') == std::string_view::npos) return std::string(raw);
+            std::string un;
+            un.reserve(raw.size());
+            for (size_t k = 0; k < raw.size(); ++k) {
+                if (raw[k] == '\\' && k + 1 < raw.size()) ++k;
+                un += raw[k];
+            }
+            return un;
+        }
+        size_t end = header.find(';', pos);
+        if (end == std::string_view::npos) end = header.size();
+        return std::string(trim(header.substr(pos, end - pos)));
+    }
+}
+[[nodiscard]] inline bool is_redirect_status(int status) noexcept {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
 [[nodiscard]] inline std::string content_type_boundary(std::string_view ct) {
     return content_type_param(ct, "boundary");
 }

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #ifndef MWS_MOD_CONFIG
 #define MWS_MOD_CONFIG
@@ -101,47 +101,12 @@
 #include <string_view>
 #include <vector>
 
+#include "mws_json.hpp"
 #include "mws_str.hpp"
 
 namespace mws {
 namespace config {
 
-namespace detail {
-
-// JSON 字符串转义。
-//
-// ⚠️ 本文件**故意不依赖 mws_json.hpp** ——
-//    配置工具应该能单独用（纯脚本、CI 场景不想拖进整个 JSON 模块）。
-//    所以这里自带一份最小实现，行为和 mws_json.hpp 里的
-//    detail::json_escape 一致。
-inline void json_escape(std::string& out, std::string_view s) {
-    out += '"';
-    for (char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b";  break;
-            case '\f': out += "\\f";  break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) {
-                    // 控制字符 -> \u00XX
-                    static constexpr char kHex[] = "0123456789abcdef";
-                    out += "\\u00";
-                    out += kHex[(static_cast<unsigned char>(c) >> 4) & 0x0F];
-                    out += kHex[static_cast<unsigned char>(c) & 0x0F];
-                } else {
-                    out += c;
-                }
-                break;
-        }
-    }
-    out += '"';
-}
-
-}  // namespace detail
 
 // ===========================================================================
 // 类型别名
@@ -657,11 +622,17 @@ public:
                 return custom_or("不能为空");
             }
             if (has_min_len_ && value.size() < min_len_) {
-                return custom_or("长度不足 " + std::to_string(min_len_) +
-                                 "（当前 " + std::to_string(value.size()) + "）");
+                std::string m = "长度不足 ";
+                detail::append_int(m, min_len_);
+                m += "（当前 ";
+                detail::append_int(m, value.size());
+                m += "）";
+                return custom_or(std::move(m));
             }
             if (has_max_len_ && value.size() > max_len_) {
-                return custom_or("长度超过 " + std::to_string(max_len_));
+                std::string m = "长度超过 ";
+                detail::append_int(m, max_len_);
+                return custom_or(std::move(m));
             }
         }
 
@@ -683,8 +654,12 @@ public:
                 }
             }
             if (v < range_lo_ || v > range_hi_) {
-                return custom_or("超出范围 [" + std::to_string(range_lo_) + ", " +
-                                 std::to_string(range_hi_) + "]");
+                std::string m = "超出范围 [";
+                detail::append_double(m, range_lo_);
+                m += ", ";
+                detail::append_double(m, range_hi_);
+                m += ']';
+                return custom_or(std::move(m));
             }
         }
 
@@ -995,19 +970,23 @@ inline void add_missing_eq_error(std::vector<ConfigError>* errors_out,
                                  int line_no, std::string_view line,
                                  const char* what) {
     if (!errors_out) return;
-    errors_out->push_back(ConfigError{
-        "", "第 " + std::to_string(line_no) + " 行" + what + ": " +
-            std::string(line)
-    });
+    std::string msg = "第 ";
+    mws::detail::append_int(msg, line_no);
+    msg += " 行";
+    msg.append(what);
+    msg += ": ";
+    msg.append(line);
+    errors_out->push_back(ConfigError{"", std::move(msg)});
 }
 
 // 记录一条「键名为空」的错误。
 inline void add_empty_key_error(std::vector<ConfigError>* errors_out,
                                 int line_no) {
     if (!errors_out) return;
-    errors_out->push_back(ConfigError{
-        "", "第 " + std::to_string(line_no) + " 行键名为空"
-    });
+    std::string msg = "第 ";
+    mws::detail::append_int(msg, line_no);
+    msg += " 行键名为空";
+    errors_out->push_back(ConfigError{"", std::move(msg)});
 }
 
 // 解析一行 "key=value"
@@ -1269,7 +1248,18 @@ namespace env {
 
 // 取环境变量的原始值
 [[nodiscard]] inline std::optional<std::string> get(std::string_view key) {
-    const char* v = std::getenv(std::string(key).c_str());
+    char buf[256];
+    const char* kptr = key.data();
+    std::string tmp;
+    if (key.size() < sizeof(buf)) {
+        std::copy(key.begin(), key.end(), buf);
+        buf[key.size()] = '\0';
+        kptr = buf;
+    } else {
+        tmp.assign(key);
+        kptr = tmp.c_str();
+    }
+    const char* v = std::getenv(kptr);
     if (!v) return std::nullopt;
     return std::string(v);
 }

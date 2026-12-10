@@ -401,6 +401,22 @@ static void test_header_block() {
     }
 }
 
+static void test_case_helpers() {
+    SECTION("大小写不敏感前缀 / Expect");
+    CHECK(istarts_with("HTTP://example.com/", "http://"), "scheme 大小写不敏感 http");
+    CHECK(istarts_with("HtTpS://example.com/", "https://"), "scheme 大小写不敏感 https");
+    CHECK(!istarts_with("http:/x", "http://"), "scheme 前缀不完整不匹配");
+    CHECK(!istarts_with("xhttp://a", "http://"), "scheme 非前缀不匹配");
+    CHECK(content_type_is("Application/JSON; charset=utf-8", "application/json"),
+          "content_type_is 大小写不敏感且去参数");
+    CHECK(content_type_is_json("Application/Vnd.Api+JSON; charset=utf-8"),
+          "content_type_is_json +json 大小写不敏感");
+    CHECK(expect_continue_value("100-Continue"), "Expect 100-continue 大小写不敏感");
+    CHECK(expect_continue_value("100-continue; foo"), "Expect 带参数仍识别");
+    CHECK(!expect_continue_value("100-cont"), "Expect 短值不匹配");
+    CHECK(!expect_continue_value("x100-continue"), "Expect 非前缀不匹配");
+}
+
 int main() {
     std::printf("========== HTTP 协议工具测试 ==========\n");
 
@@ -411,6 +427,7 @@ int main() {
     test_bool();
     test_strings();
     test_header_block();
+    test_case_helpers();
 
     std::printf("\n==================================\n");
     std::printf("通过 %d, 失败 %d\n", g_pass, g_fail);

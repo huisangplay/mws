@@ -590,6 +590,7 @@ public:
         // 之前这里有一份自己的 escape_json，和 json_escape 重复，
         // 而且两边对控制字符的处理不完全一致，容易写出非法 JSON。
         std::string out;
+        out.reserve(256 + route_meta_.size() * 256);
         out += "{\n  \"routes\": [\n";
         bool first = true;
         for (auto& m : route_meta_) {
@@ -604,8 +605,9 @@ public:
             detail::json_escape(out, m.description);
             out += ",\n";
             out += "      \"version\": ";  detail::json_escape(out, m.version);  out += ",\n";
-            out += std::string("      \"deprecated\": ") +
-                   (m.deprecated ? "true" : "false") + ",\n";
+            out += "      \"deprecated\": ";
+            out += m.deprecated ? "true" : "false";
+            out += ",\n";
             out += "      \"params\": [";
             bool pfirst = true;
             for (auto& c : m.constraints) {

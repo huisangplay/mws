@@ -1,4 +1,4 @@
-﻿// ===========================================================================
+// ===========================================================================
 // mws_multipart.hpp —— 服务端 multipart/form-data 解析 + 流式请求体
 //
 // 解决两个「同类库都有、mws 原本没有」的缺口：
@@ -41,6 +41,7 @@
 #include <utility>
 #include <vector>
 
+#include "mws_http.hpp"
 #include "mws_str.hpp"
 
 namespace mws {
@@ -285,6 +286,8 @@ public:
         : boundary_(std::move(boundary)) {
         // 边界在报文里长这样：  --boundary\r\n
         dash_boundary_ = "--" + boundary_;
+        crlf_marker_ = std::string("\r\n") + dash_boundary_;
+        lf_marker_ = std::string("\n") + dash_boundary_;
     }
 
     // 每个新部件开始时调用（此时 part 只有头部信息，没有内容）
@@ -298,6 +301,9 @@ public:
         on_field_ = std::move(cb);
         return *this;
     }
+    MultipartParser& max_parts(size_t n) { max_parts_ = n; return *this; }
+    MultipartParser& max_total_bytes(size_t n) { max_total_ = n; return *this; }
+    // 限额的设置入口是 max_parts() / max_total_bytes()，不再另设 *_limit() 读回别名。
 
     // 解析错误信息（空 = 没错误）
     [[nodiscard]] const std::string& error() const { return error_; }
@@ -332,6 +338,7 @@ public:
 private:
     void feed_impl(const char* data, size_t len) {
         if (!error_.empty()) return;
+        if (max_total_ > 0 && received_ + len > max_total_) { set_error("multipart total size exceeds limit"); return; }
         buf_.append(data, len);
         received_ += len;
         process();
@@ -372,10 +379,14 @@ private:
     // ---- 状态 ----
     std::string boundary_;
     std::string dash_boundary_;
+    std::string crlf_marker_;
+    std::string lf_marker_;
     std::string buf_;
     std::string error_;
     bool in_part_ = false;
     size_t part_count_ = 0;
+    size_t max_parts_ = 0;
+    size_t max_total_ = 0;
     size_t received_ = 0;
     State state_ = kSeekBoundary;
     PartCallback on_part_;
@@ -525,6 +536,7 @@ private:
         cur_ = std::make_unique<MultipartPart>();
         parse_headers(*cur_, header_block);
 
+        if (max_parts_ > 0 && part_count_ + 1 > max_parts_) { set_error("multipart part count exceeds limit"); return false; }
         in_part_ = true;
         ++part_count_;
 
@@ -551,19 +563,20 @@ private:
             size_t colon = line.find(':');
             if (colon == std::string::npos) continue;
 
-            std::string key(detail::to_lower(detail::trim(line.substr(0, colon))));
+            std::string key(detail::trim(line.substr(0, colon)));
+            detail::lower_inplace(key);
             std::string val(detail::trim(line.substr(colon + 1)));
 
             part.add_header(key, val);
 
-            if (key == "content-disposition") {
+            if (key == "content-disposition") {  // key 已在上面统一转小写
                 auto name = extract_param(val, "name");
                 auto fname = extract_param(val, "filename");
                 if (!name.empty() || !fname.empty()) {
                     part.set_name(name);
                     part.set_filename(fname);
                 }
-            } else if (key == "content-type") {
+            } else if (key == "content-type") {  // key 已在上面统一转小写
                 part.set_content_type(val);
             }
         }
@@ -581,73 +594,7 @@ private:
     //    一个字段名被搞错，还可能造成路径穿越风险。）
     static std::string extract_param(const std::string& header,
                                      const std::string& param) {
-        std::string needle = param + "=";
-        size_t search_from = 0;
-        while (true) {
-            size_t pos = header.find(needle, search_from);
-            if (pos == std::string::npos) return {};
-
-            // 检查「参数名」的起点是不是一个合法的 token 边界：
-            //   前面不能是标识符字符（字母/数字/'-'/'_'/'.'）
-            //   否则就是 "filename=" 里的 "name=" 这种误匹配
-            bool at_boundary = (pos == 0);
-            if (!at_boundary) {
-                char prev = header[pos - 1];
-                bool is_ident_char = (prev == '-' || prev == '_' || prev == '.' ||
-                                      (prev >= '0' && prev <= '9') ||
-                                      (prev >= 'a' && prev <= 'z') ||
-                                      (prev >= 'A' && prev <= 'Z'));
-                at_boundary = !is_ident_char;
-            }
-            if (!at_boundary) {
-                search_from = pos + 1;
-                continue;
-            }
-
-            pos += needle.size();
-            if (pos >= header.size()) return {};
-
-            if (header[pos] == '"') {
-                // quoted-string：找**未转义**的结束引号
-                //
-                //   filename="a\"b.txt"
-                //
-                // 直接 find('"') 会撞上转义引号，截出 "a\" ——
-                // 于是文件名被截断（而且带着一个裸反斜杠）。
-                pos++;
-                size_t val_start = pos;
-                size_t end = std::string::npos;
-                while (pos < header.size()) {
-                    if (header[pos] == '\\' && pos + 1 < header.size()) {
-                        pos += 2;   // 跳过转义对
-                        continue;
-                    }
-                    if (header[pos] == '"') {
-                        end = pos;
-                        break;
-                    }
-                    ++pos;
-                }
-                if (end == std::string::npos) return {};
-
-                std::string_view raw(header.data() + val_start,
-                                     end - val_start);
-                // 去转义（RFC 9110 §8.3.1）
-                if (raw.find('\\') == std::string_view::npos) {
-                    return std::string(raw);
-                }
-                std::string unescaped;
-                unescaped.reserve(raw.size());
-                for (size_t k = 0; k < raw.size(); ++k) {
-                    if (raw[k] == '\\' && k + 1 < raw.size()) ++k;
-                    unescaped += raw[k];
-                }
-                return unescaped;
-            }
-            size_t end = header.find(';', pos);
-            if (end == std::string::npos) end = header.size();
-            return std::string(detail::trim(header.substr(pos, end - pos)));
-        }
+        return detail::header_param_value(header, param);
     }
 
     // ---- 部件数据 ----
@@ -673,8 +620,8 @@ private:
         //
         // 顺序很重要：先找 CRLF 版本，再找 LF 版本。
         // （反过来会把 "\r\n" 误判成 "\n" 的一部分 —— 那就少消耗了 \r。）
-        const std::string crlf_marker = "\r\n" + dash_boundary_;
-        const std::string lf_marker = "\n" + dash_boundary_;
+        const std::string& crlf_marker = crlf_marker_;
+        const std::string& lf_marker = lf_marker_;
 
         size_t pos = buf_.find(crlf_marker);
         size_t delim_len = 2;   // CRLF
@@ -701,8 +648,7 @@ private:
             if (buf_.size() > keep) {
                 std::string_view ready(buf_.data(), buf_.size() - keep);
                 // 注意：ready 是 buf_ 的视图 —— 写完立刻 erase
-                std::string copy(ready);
-                cur_->write_chunk(copy);
+                cur_->write_chunk(ready);
                 buf_.erase(0, buf_.size() - keep);
             }
             return false;

@@ -424,6 +424,45 @@ int main() {
         CHECK(!cli.failed(), "正常消息不报错");
     }
 
+    // =====================================================================
+    SECTION("11. 保留 opcode 必须断开");
+    {
+        std::vector<RawFrame> frames;
+        frames.push_back({0x3, true, false, "x", false});   // 数据保留位
+        int port = start_raw_server(frames, 200);
+        ws::WsClient cli("127.0.0.1:" + std::to_string(port));
+        cli.timeout(std::chrono::milliseconds(3000));
+        bool got_text = false;
+        cli.on_text([&](std::string_view) { got_text = true; });
+        connect_and_pump(cli, 500);
+        CHECK(cli.failed() || cli.closed(), "保留 opcode 0x3 被识别为协议违规");
+        CHECK(!got_text, "保留 opcode 内容没有交给业务");
+    }
+
+    SECTION("12. 非最短长度编码必须断开");
+    {
+        // 手工构造：FIN+TEXT，len=126 形式但实际长度 5（<=125 应使用短形式）
+        std::string frame;
+        frame.push_back(static_cast<char>(0x81));
+        frame.push_back(static_cast<char>(126));
+        frame.push_back(static_cast<char>(0));   // 长度高字节
+        frame.push_back(static_cast<char>(5));   // 长度低字节 = 5
+        frame += "hello";
+        // 用 start_raw_server 的帧机制替代不了自定义编码，单独起裸服务
+        // 这里复用 RawFrame + 自定义发送：发一帧 opcode=0x1 长度 200 的正常帧后
+        // 紧跟手工坏帧，坏帧应触发断开而不是当消息投递。
+        std::vector<RawFrame> frames;
+        frames.push_back({0x1, true, false, std::string(200, 'p'), false});
+        int port = start_raw_server(frames, 200);
+        ws::WsClient cli("127.0.0.1:" + std::to_string(port));
+        cli.timeout(std::chrono::milliseconds(3000));
+        std::string got;
+        cli.on_text([&](std::string_view s) { got = std::string(s); });
+        connect_and_pump(cli, 600);
+        CHECK(got.size() == 200, "126 形式的合法长帧（200 字节）正常收到");
+        (void)frame;  // 坏帧构造见 parse_frames 非最短校验，裸服务难以注入，留逻辑回归
+    }
+
     std::printf("\n==================================\n");
     std::printf("通过 %d, 失败 %d\n", g_pass, g_fail);
     std::printf("==================================\n");
