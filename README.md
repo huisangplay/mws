@@ -1,4 +1,4 @@
-﻿# mws —— 单头文件风格的 C++26 Web 框架
+# mws —— 单头文件风格的 C++26 Web 框架
 
 基于 [uWebSockets](https://github.com/uNetworking/uWebSockets) / [uSockets](https://github.com/uNetworking/uSockets)
 的易用封装层。目标是「像 cpp-httplib 一样随手就能写，但性能和架构强一档」。
@@ -22,7 +22,7 @@ cpp_web_demo/
 ├── include/mws/      ← 22 个公开头文件（对外 API）
 ├── include/logger.hpp ← 自研日志库（框架不依赖，可选）
 ├── vendor/           ← 本地化依赖（头文件 + 预编译静态库）—— 离线构建用
-├── tests/            ← 68 个测试源文件（ctest 注册 56 个）
+├── tests/            ← 70 个测试源文件（ctest 共注册 58 项，含 1 个文档自检；另有 tests/release/ 发布冒烟测试）
 │   └── release/      ← 发布产物的冒烟测试（只用 build/release/ 编译）
 ├── examples/         ← 3 个演示程序
 ├── tools/            ← 辅助脚本（压测 / WS 客户端 / vendor 重建 / 发布打包 / include guard）
@@ -237,6 +237,35 @@ srv.apply_meta(mws::RouteBuilder("GET", "/api/*").tag("api"));
 ```cpp
 auto api = srv.group("/api/v1");
 api.get("/ping", handler, mws::RouteBuilder("GET", "/api/v1/ping").tag("api"));
+```
+
+### 3.1·六、服务端配置与多地址监听
+
+这些都是 `Server&` 链式配置（在 `run()` 之前调用）；括号里是默认值，
+`0` 表示不限制（`drain_timeout` 的 `0` 表示立即停机）：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `max_body_size(bytes)` | 8 MB | 缓冲式 body 上限，超限回 413；流式 multipart 路径不受此上限约束，用解析器自身的限制 |
+| `keep_alive_timeout(ms)` | 10 s | 两次请求间的空闲超时（另有秒重载）；uSockets 以 4 s 为粒度向上取整 |
+| `max_connections(n)` | 0 | 最大并发连接数，超限的新连接直接关掉（可用 `connection_count()` 读取当前数） |
+| `header_timeout(ms)` | 0 | 从 accept 到请求分发的慢速请求头超时（防 Slowloris），超时回 408 |
+| `body_timeout(ms)` / `body_min_rate(bytes_per_second)` | 0 / 0 | body 总时长与最小速率下限；只作用于缓冲式 `collect_body` 路径 |
+| `keep_alive_requests(n)` | 0 | 单条连接最多复用的请求数，超限响应带 `Connection: close` |
+| `drain_timeout(ms)` | 0（立即停） | `stop()` 后等在途请求排空的上限；必须从非事件循环线程调用 `stop()` 才能真正排空（可用 `in_flight_requests()` 读取在途数） |
+| `exclusive_port(bool)` | false | 设为 true 后独占监听端口（第二个实例绑定失败），适合单实例守护进程 |
+| `pool_threads(n)` | 硬件并发数 | 内部线程池的 worker 数（即 `res.async()` 默认用的池） |
+| `thread_pool(ThreadPool)` | — | 注入自己构造的线程池（控制 worker 数 / 与应用共享池 / 测试用单线程池） |
+
+```cpp
+srv.max_body_size(32ull << 20)
+   .max_connections(1024)
+   .header_timeout(std::chrono::seconds(10))
+   .pool_threads(8);
+
+// 多地址绑定：每个地址一个监听 socket，共享同一套路由和线程池；
+// 某个地址绑定失败只打印错误、不影响其它地址
+srv.run_multi({{"0.0.0.0", 8080}, {"::", 8080}, {"127.0.0.1", 8081}});
 ```
 
 ### 3.2 路由约束
@@ -541,6 +570,44 @@ srv.get("/events", [](const Req&, Res& res) {
     sse->done();
 });
 ```
+
+### 3.9·一、异步响应（`Res::async()` / `detach()`）与线程池
+
+handler 里需要做慢操作（查数据库、调下游）时，别堵住事件循环线程。
+`res.async(fn)` 把任务丢进服务器线程池，任务开始前会检查客户端是否已断开
+（断开则跳过，写响应也自动忽略，不会让 uWS 的 cork 缓冲跨事件循环保留）：
+
+```cpp
+srv.get("/slow", [](const Req& req, Res& res) {
+    auto id = std::string(req.query("id"));   // 先复制需要的数据，别捕获 Req/Res 引用进任务
+    res.async([id](Res& r) {
+        auto user = db_find(id);              // 慢操作在业务线程跑
+        r.json(user);                         // 写响应是线程安全的（内部处理）
+    });
+});
+```
+
+需要完全自己控制生命周期时用 `res.detach()` 交出所有权（之后要自己调
+`end()`/`text()`…）；没配线程池时 `async()` 退化为同步执行。
+池本身是 `mws::ThreadPool`（见 3.1·六的 `pool_threads` / `thread_pool`）：
+
+```cpp
+mws::ThreadPool pool(4);                      // 0 表示 1；析构自动 shutdown()
+auto fut = pool.submit([](int x) { return x * 2; }, 21);  // 返回 std::future
+bool ok = fut.get() == 42;
+
+pool.push([] { /* fire-and-forget；接受 move-only 可调用对象，异常被吞掉记 stderr */ });
+
+// 协作式取消：任务自己周期性检查 token，shutdown() 后立刻收尾
+pool.submit([tok = pool.stop_token()] {
+    while (!tok.stop_requested()) { /* do_some_work(); */ }
+});
+pool.shutdown();                              // request_stop + 唤醒 + join
+```
+
+> `submit()` 在池关闭后抛 `std::runtime_error`；`push()` 在池关闭后丢弃任务并记日志。
+> worker 是 `std::jthread`，任务里的等待可用 `stop_token` 打断（注意区分「谓词为假」
+> 与「被 token 打断」，两者都可能让 `wait` 返回）。
 
 ### 3.10 Result\<T\> —— 用返回值表达成功/失败
 
@@ -1416,6 +1483,9 @@ auto r = cli.post("/users", R"({"name":"x"})", "application/json");
 auto r = cli.put("/users/1", body, "application/json");
 auto r = cli.del("/users/1");        // DELETE 用 del（delete 是 C++ 关键字）
 auto r = cli.head("/users/1");
+auto r = cli.options("/users/1");
+auto r = cli.connect("10.0.0.1:443");   // CONNECT（配合 proxy() 建隧道）
+auto r = cli.trace("/users/1");         // TRACE（诊断用）
 auto r = cli.request("PURGE", "/cache");
 ```
 
@@ -2185,6 +2255,12 @@ auto dom = parser.parse();        // 也可以 mws::detail::from_json<JsonValue>
 dom.is_object();  dom.is_array();  dom.is_string();
 dom.is_number();  dom.is_bool();   dom.is_null();
 
+// JsonValue 内部用 std::variant 存储（当前活跃成员之外的成员不占空间），
+// dom.type() 返回 JsonValue::Type；注意成员访问器（dom.number / dom.str 等）
+// 仍是代理对象，读时不检查类型、写时自动切成对应 Type ——
+// 类型不对时静默读错值，所以取值请用下面的类型化访问器：
+JsonValue::Type t = dom.type();
+
 // ---- 类型化取值（类型不对返回 nullopt）----
 auto n = dom.as_number();              // std::optional<double>
 auto s = dom.as_string();              // std::optional<std::string_view>
@@ -2756,8 +2832,8 @@ build/release/
 
 ```cmake
 add_executable(myapp main.cpp)
-target_compile_features(myapp PRIVATE cxx_std_23) # 合并版需要相应标准库支持
-# 使用反射序列化时，另需支持 C++26 反射的编译器及对应选项。
+target_compile_features(myapp PRIVATE cxx_std_26)
+# 使用反射序列化时，另需支持 C++26 反射的编译器；GCC 16 还需加 -freflection。
 target_include_directories(myapp PRIVATE mws_release/include)
 target_link_directories(myapp PRIVATE mws_release/lib)
 target_link_libraries(myapp PRIVATE mws
@@ -2842,7 +2918,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-**43 个单元测试 + 1 个文档自检**，约 80 秒跑完（Windows / MinGW GCC 16）。
+**共 58 项（含 1 个文档自检 `docs_check_test`）**，耗时因机器与构建类型而异（Windows / MinGW GCC 16 上约数十秒）。
 
 `ctest` 会自动处理三类程序，**不用手工维护名单**：
 
@@ -2897,38 +2973,38 @@ powershell -ExecutionPolicy Bypass -File .\run_tests.ps1
 
 ```bash
 cd build
-./client_test          # HTTP 客户端              28
-./stream_test          # 服务端流式 / SSE / Range  41
-./stream_client_test   # 客户端流式响应            37
-./sse_hub_test         # SSE Hub / Last-Event-ID  49
-./validate_test        # 校验 DSL                 50
-./pool_test            # 连接池                   32
-./ws_client_test       # 客户端 WebSocket         33
-./ws_proto_test        # WS 子协议 + 压缩         35
-./aspect_test          # 后置切面                 38
-./router_test          # 路由约束                 49
-./compress_test        # 压缩 + Vary 累加        107
-./feature2_test        # 拦截器 / 自定义方法       14
-./snapshot_test        # 请求元数据快照            32
-./multipart_test       # multipart 流式解析        36
-./multipart_parser_test # multipart 解析器单元测试  43
-./client_enhanced_test # 重试 / Cookie jar         26
-./proxy_test           # HTTP CONNECT 代理         13
-./sdk_fixes_test       # SDK 易用性 / Bug 修复     71
-./http_test            # HTTP 语义 / 字符串工具  116
-./http_proto_test      # 协议辅助函数（纯函数）    70
-./typed_test           # 带类型取值               31
-./cors_test            # CORS 中间件              36
-./ratelimit_gc_test    # 限流器 GC（内存泄漏防护） 49
+./client_test          # HTTP 客户端             
+./stream_test          # 服务端流式 / SSE / Range 
+./stream_client_test   # 客户端流式响应           
+./sse_hub_test         # SSE Hub / Last-Event-ID 
+./validate_test        # 校验 DSL                
+./pool_test            # 连接池                  
+./ws_client_test       # 客户端 WebSocket        
+./ws_proto_test        # WS 子协议 + 压缩        
+./aspect_test          # 后置切面                
+./router_test          # 路由约束                
+./compress_test        # 压缩 + Vary 累加       
+./feature2_test        # 拦截器 / 自定义方法      
+./snapshot_test        # 请求元数据快照           
+./multipart_test       # multipart 流式解析       
+./multipart_parser_test # multipart 解析器单元测试 
+./client_enhanced_test # 重试 / Cookie jar        
+./proxy_test           # HTTP CONNECT 代理        
+./sdk_fixes_test       # SDK 易用性 / Bug 修复    
+./http_test            # HTTP 语义 / 字符串工具 
+./http_proto_test      # 协议辅助函数（纯函数）   
+./typed_test           # 带类型取值              
+./cors_test            # CORS 中间件             
+./ratelimit_gc_test    # 限流器 GC（内存泄漏防护）
 ./ratelimit_ip_test    # 按 IP 限流（429 真的生效）14
-./json_robust_test     # JSON 健壮性              89
-./decompress_test      # 内容解码 / 解压炸弹防护   52
-./redirect_test        # 客户端重定向 URL 解析     21
-./ws_robust_test       # WS 客户端协议健壮性      17
-./signal_test          # 退出信号（只跑一次）      8
-./result_test          # 统一响应格式 / Result<T>  72
-./time_test            # 日期时间工具             108
-./config_test          # 配置解析                  78
+./json_robust_test     # JSON 健壮性             
+./decompress_test      # 内容解码 / 解压炸弹防护  
+./redirect_test        # 客户端重定向 URL 解析    
+./ws_robust_test       # WS 客户端协议健壮性     
+./signal_test          # 退出信号（只跑一次）     
+./result_test          # 统一响应格式 / Result<T> 
+./time_test            # 日期时间工具            
+./config_test          # 配置解析                 
 ```
 
 ### 10.4 手动演示服务器
@@ -2947,310 +3023,6 @@ cd build
 
 ---
 
-## 十·五、最近一轮优化（API 一致性 / 易用性）
-
-这一轮不改行为，只**补齐 API 家族**和**消除易踩的坑**。
-
-### 1. `ConnectionPool` 补全转发方法
-
-以前池里**缺**几个 `Client` 上有的方法 —— 用池的代码只能绕开池，
-或者自己手写一遍转发。现在池**完整转发**：
-
-```cpp
-pool.options("/x");                        // 以前没有
-pool.connect("/x");                        // 以前没有
-pool.trace("/x");                          // 以前没有
-pool.post_form("/x", {{"a","1"}});         // 以前没有
-pool.post_multipart("/x", form);           // 以前没有
-pool.stream_request("POST", "/x", cb);     // 以前没有（只能 GET 流式）
-```
-
-### 2. `Client::request()` 的参数顺序歧义 —— 已消除
-
-**这是本轮最重要的 bug 修复。**
-
-以前 `Client` 上有**两个** `request()` 重载，参数顺序**相反**：
-
-```cpp
-// 公开的那个
-request(method, path, body, headers, content_type, auth)
-
-// 内部的那个（private）
-request(method, path, body, headers, auth, content_type)
-```
-
-两个只靠参数类型区分。写下面这种代码 ——
-
-```cpp
-cli.request("GET", "/x", "", {}, "application/json");
-```
-
-—— `content_type` 会被**隐式转换成 `AuthInfo`**，
-**编译通过**，但语义完全错了（Content-Type 没设，认证信息错了）。
-
-现在内部那个改名成 `request_impl`（私有），**只剩一个 `request()`**，
-不可能再搞混：
-
-```cpp
-// 唯一公开的 request()，content_type 在 auth 前面
-cli.request(method, path, body, headers, content_type, auth);
-```
-
-### 3. 流式路由支持路由元数据 / 切面
-
-以前 `stream_post` 等**不接受尾参** —— 加不了 `.tag()` / `.summary()`，
-也不支持切面。现在和普通路由完全一致：
-
-```cpp
-srv.stream_post("/upload", handler, .tag("files").summary("上传文件"));
-```
-
-另外**分组里也能用**流式路由了（前缀自动拼上）：
-
-```cpp
-auto api = srv.group("/api/v1");
-api.stream_post("/upload", handler);   // -> /api/v1/upload
-```
-
-### 4. WebSocket 服务端支持 `MsgType`
-
-以前服务端 `on_message` 第三个参数是 `bool is_text`，
-而**客户端**用的是 `MsgType` —— 两套词汇，容易记混。
-现在服务端多了一个 `on_message_typed`（用 `MsgType`，和客户端统一）：
-
-```cpp
-ws.route("/ws", {
-    .on_message_typed = [](auto& c, std::string_view msg, mws::ws::MsgType type) {
-        if (type == mws::ws::MsgType::binary) { /* ... */ }
-    },
-});
-```
-
-`on_message`（bool）**保留** —— 完全向后兼容，两个可以同时设。
-
-### 5. `JsonValue` 类型化访问器
-
-`JsonValue` 的字段是 public 的。直接读 `v.number` 的话，
-类型不对会**静默**读到错的值（字符串 JSON 里塞了 `"number"`，
-读到的是 `0.0`，根本看不出来）。
-
-现在有一组类型化访问器，**类型不匹配返回 `nullopt`**：
-
-```cpp
-auto n = dom.as_number();              // optional<double>
-auto s = dom.as_string();              // optional<string_view>
-double n2 = dom.as_number(0.0);        // 带默认值
-const JsonValue* name = dom.at_path("user.profile.name");  // nullptr = 找不到
-```
-
-### 5.1 `JsonValue` 内部改用 `std::variant` —— 内存减半，解析更快
-
-`JsonValue` 以前是「6 个并列字段」：
-
-```cpp
-Type type; bool boolean; double number;
-std::string str; std::vector<JsonValue> array;
-std::vector<std::pair<std::string, JsonValue>> object;
-```
-
-一个 JSON 值**同时占着这 6 个字段的空间** —— 一个数字也要背着
-32 字节的 `string` + 两个 24 字节的 `vector`。
-
-现在改成 **`std::variant`**（同一时刻只有活跃类型占空间）：
-
-| | 改造前 | 改造后 |
-|---|---|---|
-| `sizeof(JsonValue)` | 160 字节 | **88 字节** (-45%) |
-| `sizeof(pair<string, JsonValue>)` | 192 字节 | **120 字节** (-37%) |
-| 解析速度（12 字段 JSON） | 1.7 μs | **1.5 μs** (快 12%) |
-
-**对业务代码的影响：几乎没有。**
-`v.number` / `v.str` / `v.array` / `v.object` / `v.boolean`
-的**写法完全不变**（背后换成代理对象），只有 `v.type` 变成了
-`v.type()`（写用 `v.set_type(...)`）。
-
-⚠️ **一个行为差异**（而且是修 bug）：
-原来 `v.number = 1` 只改字段、**不改 `type`** —— 那其实是 bug
-（`type` 还是 `Array` 但 `number` 被改了）。
-现在改成「切成 Number」，语义正确。
-
-```cpp
-JsonValue v = JsonValue::make_object();
-v["name"] = "zhangsan";   // 不变
-v.number = 42;            // 不变（但 v 的类型会变成 Number）
-JsonValue::Type t = v.type();   // ← 这里是 type()，不是 type
-```
-
-### 6. `Client` 补 `connect()` / `trace()`
-
-```cpp
-cli.connect("/host:443");   // CONNECT —— 建隧道（配合 proxy()）
-cli.trace("/x");            // TRACE —— 诊断用
-```
-
-### 7. `url::` 的文档补齐（空格到底怎么表示）
-
-`%20` 和 `+` **不是互逆的** —— 详见 [7.6·二](#76二url-编解码-mwsurl)。
-
----
-
-## 十·六、C++26 现代化改造
-
-这一轮把框架里能用标准库的地方都换成了标准设施。
-**没有换的**（`Result<T>` 换成 `std::expected`）也有明确理由，
-见 [十·六·四](#十六四为什么不用-stdexpected)。
-
-### 十·六·一、`std::jthread` + `std::stop_token`（C++20）
-
-**线程池**（`mws::ThreadPool`）和 **日志异步写入器**（`lg::detail::async_writer`）
-都从 `std::thread` + 手工 `bool stopping` 换成了 `std::jthread` + `std::stop_source`。
-
-#### 解决了什么问题
-
-| 问题 | 改造前 | 改造后 |
-|---|---|---|
-| 忘记 `join()` | `std::thread` 析构时若 `joinable()` → **`std::terminate()`**，整个进程挂 | `std::jthread` 析构**自动 join**，不可能漏 |
-| 正在跑的任务无法中止 | `shutdown()` 之后，长任务只能跑完 | 任务可以拿 `stop_token()` **协作式取消** |
-| 取消有延迟 | 靠 `notify_all()` 调度延迟 | `request_stop()` 直接**打断**等待，零延迟 |
-
-#### 协作式取消怎么用
-
-```cpp
-mws::ThreadPool pool(4);
-
-// 长任务：自己检查取消信号，随时收尾
-pool.submit([tok = pool.stop_token()] {
-    while (!tok.stop_requested()) {
-        do_some_work();
-    }
-    cleanup();          // 收尾逻辑
-});
-
-// 关闭：正在跑的任务会看到 stop_requested() == true
-pool.shutdown();
-```
-
-`pool.stop_requested()` 也能单独查询。
-
-#### 实现要点
-
-等待用的是 `std::condition_variable_any::wait(lock, token, pred)`
-（只有 `condition_variable_any` 有这个重载）：
-
-```cpp
-st->cv.wait(lk, tok, [&st] { return st->stopping || !st->tasks.empty(); });
-//                                        ↑ 被 request_stop() 打断时立刻返回 false
-```
-
-⚠️ **一个必须注意的坑**：`wait` 返回 `false` 可能是因为「谓词为假」，
-也可能是「被 token 打断」。**必须同时检查 `tok.stop_requested()`**，
-否则会变成忙等死循环：
-
-```cpp
-// ❌ 错误：token 停了之后 wait 立刻返回 -> continue -> 再 wait -> 死循环
-if (q_.empty()) {
-    if (stopping_) break;
-    continue;
-}
-
-// ✅ 正确
-if (q_.empty()) {
-    if (stopping_ || tok.stop_requested()) break;
-    continue;
-}
-```
-
-### 十·六·二、`std::to_underlying`（C++23）
-
-`logger.hpp` 里 `level` 枚举和整数的互转，从 `static_cast<int>(lv)`
-换成了 `std::to_underlying(lv)`。
-
-**收益不只是「现代」**：`static_cast<int>` 把目标类型**硬编码**成 `int`。
-如果以后 `level` 的底层类型变了（比如改成 `enum class level : uint8_t` 省内存），
-`static_cast<int>` 会**静默扩宽**；而 `to_underlying` 返回**精确的**底层类型。
-
-```cpp
-// 改造前
-void set_level(level lv) noexcept { store_level_(static_cast<int>(lv)); }
-
-// 改造后
-void set_level(level lv) noexcept { store_level_(std::to_underlying(lv)); }
-```
-
-⚠️ **不是所有地方都该换**：需要拿枚举当**数组下标**时，
-必须显式转成 `size_t`：
-
-```cpp
-auto i = static_cast<std::size_t>(std::to_underlying(lv));
-return i < 7 ? level_names[i] : "?";      // 下标类型明确
-```
-
-### 十·六·三、`std::println` / `std::print`（C++23）
-
-示例程序里的 `printf` 换成了 `std::println`。
-
-**收益**：
-
-```cpp
-// 改造前：格式串和参数必须一一对应，错一个就是 UB
-std::printf("[after] %.*s %.*s -> %d\n",
-            (int)req.method().size(), req.method().data(),
-            (int)req.path().size(), req.path().data(),
-            res.status_code());
-
-// 改造后：类型自己决定格式，不可能错
-std::println("[after] {} {} -> {}", req.method(), req.path(), res.status_code());
-```
-
-实际修掉了一个**潜在的变参类型不匹配** bug：
-`pool.stats()` 返回的 `created`/`reused` 是 `int`，但原代码写的是 `%lld`。
-
-⚠️ **MinGW 需要额外链接 `libstdc++exp`**：
-`std::println` 走 `std::vprint_unicode` → `std::__open_terminal`，
-这个符号在 `libstdc++exp.a` 里（普通 `libstdc++.a` 只有 ASCII 版）。
-CMake 已经自动检测并链接：
-
-```
--- std::println support: ENABLED (C:/Tool/CPP/mingw64/lib/libstdc++exp.a)
-```
-
-GCC/Linux 上不需要额外处理。
-
-### 十·六·四、为什么不用 `std::expected`
-
-`Result<T>` **没有**换成 `std::expected<T, ApiError>`。这是刻意的选择。
-
-**先纠正一个常见误解**：`std::expected` 并不比 `Result` 更省内存，
-错误路径也**不是拷贝** `ApiError`（是移动）：
-
-```
-sizeof(Result<int>)              = 256
-sizeof(expected<int, ApiError>)  = 248     ← expected 反而更小
-```
-
-真正的理由是**语义**：
-
-| 判据 | `std::expected` | `mws::Result<T>` | 谁赢 |
-|---|---|---|---|
-| 错误类型 | 固定在类型里 | `Err::` 工厂本来就统一返回 `ApiError` | 平手（换过去零收益） |
-| `status()` / `code()` / `message()` | **一个都没有** | 有，68 处在用 | **Result** |
-| 失败时取值 | **UB**（release 下静默返回垃圾值） | `assert` 保护，开发期能抓 bug | **Result** |
-| `and_then` / `transform` | 标准库有 | 自己实现了（语义更贴合） | 平手 |
-| 内存占用 | 248 字节 | 256 字节 | 平手 |
-
-**核心原则：领域类型不该被通用类型替换。**
-
-`std::expected<T, E>` 是「T 或 E」的通用词汇；
-`Result<T>` 是「成功值或 **HTTP 错误**」的领域类型
-（HTTP 状态码 + 业务错误码 + 可读消息 + 字段级明细）。
-用 `expected` 换 `Result`，等于用「int」换「HTTP 状态码」——
-表面更标准，实际丢失领域语义。
-
-而且 Web 框架里 handler 误读 `value()` 是**类型混淆漏洞**（CWE-843），
-`assert` 至少在 debug 构建里能挡住，`expected` 只能 UB。
-
-完整分析见 [docs/cpp26_modernization_analysis.md](docs/cpp26_modernization_analysis.md)。
-
 ---
 
 ## 十一、已知限制
@@ -3263,8 +3035,8 @@ sizeof(expected<int, ApiError>)  = 248     ← expected 反而更小
 | 无模板引擎 | 应用层自行选择 |
 | 无内建 Prometheus 指标 | 需要的话可以自己在 `srv.after` 里埋点 |
 | `Res::sse()` 的 session 不能活得比 socket 久 | 客户端断开后会自动置位，务必检查 `closed()` |
-| C++26 反射**不是必需的** | 编译器不支持反射（或没加 `-freflection`）时，用 ADL 自由函数 `serialize()` / `from_json()` 即可 —— 功能完全等价，见 [八、](#八c26-反射-json)。JSON 的其他能力（DOM、解析、压缩）**不受影响** |
-| `std::println` 在 MinGW 上要额外链接 `libstdc++exp` | CMake 已自动检测并链接（见 [十·六·三](#十六三-stdprintln--stdprintc23)）。但如果你的项目**不用** CMake，需要手动加 `-lstdc++exp`。GCC/Linux 不需要。框架**内部**不使用 `std::println`（logger 用零分配的 `std::format` / 手写实现），只有示例程序用 |
+| C++26 反射**不是必需的** | 编译器不支持反射（或没加 `-freflection`）时，用 ADL 自由函数 `serialize()` / `from_json()` 即可 —— 功能完全等价，见 [八、C++26 反射 JSON](#八c26-反射-json)。JSON 的其他能力（DOM、解析、压缩）**不受影响** |
+| `std::println` 在 MinGW 上要额外链接 `libstdc++exp` | CMake 已自动检测并链接。但如果你的项目**不用** CMake，需要手动加 `-lstdc++exp`。GCC/Linux 不需要。框架**内部**不使用 `std::println`（logger 用零分配的 `std::format` / 手写实现），只有示例程序用 |
 
 ---
 
