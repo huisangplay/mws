@@ -403,8 +403,11 @@ inline std::string_view mime_of(std::string_view path) {
 inline std::string_view mime_of(const std::filesystem::path& p) {
     // 返回值是内置字符串字面量视图（不指向下面的临时串），故临时串生命周期安全；
     // string_view 版共用同一套扩展名逻辑。
-    std::string ext = p.extension().string();
-    return mime_of(std::string_view(ext));
+    // 注意：string_view 版按“最后一个点”切扩展名，且 fdot==0（隐藏文件）会
+    // 直接返回 octet-stream，所以这里必须传完整路径（或完整文件名），
+    // 不能把 extension() 的 ".html" 单独传进去。
+    std::string full = p.string();
+    return mime_of(std::string_view(full));
 }
 
 // ===========================================================================
