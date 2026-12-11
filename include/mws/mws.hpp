@@ -2227,6 +2227,7 @@ class Res {
           owned_mime_(std::move(other.owned_mime_)),
           deferred_(other.deferred_.load(std::memory_order_acquire)),
           deferred_sent_(other.deferred_sent_.load(std::memory_order_acquire)),
+          async_finished_(other.async_finished_.load(std::memory_order_acquire)),
           deferred_body_(std::move(other.deferred_body_)),
           headers_(std::move(other.headers_)),
           owned_headers_(std::move(other.owned_headers_)),
@@ -2283,6 +2284,7 @@ class Res {
             }
             deferred_.store(other.deferred_.load(std::memory_order_acquire), std::memory_order_release);
             deferred_sent_.store(other.deferred_sent_.load(std::memory_order_acquire), std::memory_order_release);
+            async_finished_.store(other.async_finished_.load(std::memory_order_acquire), std::memory_order_release);
             deferred_body_ = std::move(other.deferred_body_);
             headers_ = std::move(other.headers_);
             owned_headers_ = std::move(other.owned_headers_);
@@ -3764,8 +3766,13 @@ class Res {
         // 用户在调用 file() 前设置的头（如 Cache-Control / Vary）也要发出：
         // 以前 file() 直接写 raw 头，Res 里攒的头会被丢弃。
         for (auto& [k, v] : headers_) {
+            // 框架自己要写的头不能让用户先设的版本重复发出（重复 ETag 等会让缓存判定出错）
             if (!detail::iequals(k, "content-type") &&
-                !detail::iequals(k, "content-encoding"))
+                !detail::iequals(k, "content-encoding") &&
+                !detail::iequals(k, "etag") &&
+                !detail::iequals(k, "accept-ranges") &&
+                !detail::iequals(k, "content-range") &&
+                !detail::iequals(k, "content-length"))
                 raw->writeHeader(k, v);
         }
         if (!etag.empty()) raw->writeHeader("ETag", etag);
@@ -3892,7 +3899,9 @@ class Res {
         // 再次调用 flush_deferred() 时 deferred_sent_ 已为 true，
         // 正常发出。非 detached 的「仅设头无 body」场景不受影响。
         if (detached_.load(std::memory_order_acquire) &&
-            !deferred_sent_.load(std::memory_order_acquire)) return;
+            !async_finished_.load(std::memory_order_acquire) &&
+            !deferred_sent_.load(std::memory_order_acquire) &&
+            !sent_.load(std::memory_order_acquire)) return;
 
         // ---- 重要：响应已经写出去了（SSE / 流式）就别再 end() ----
         //
@@ -4295,6 +4304,10 @@ private:
     //    事件循环线程也可能同时读这些标志。
     std::atomic<bool> deferred_{false};
     std::atomic<bool> deferred_sent_{false};
+    // res.async() 的后台任务是否已跑完（跑完后由它把延迟响应排回事件循环冲刷）。
+    // Server 收尾时若任务还没完、又没写任何内容，flush 必须跳过——
+    // 否则会发出空响应且把真响应吞掉（连接挂死或误回 200 空 body）。
+    std::atomic<bool> async_finished_{false};
     // 延迟模式下缓存的响应体。
     //
     // ⚠️ 这个 string **不是线程安全的**。
@@ -5153,18 +5166,29 @@ private:
 // Res::async —— 定义在这里（因为要用到完整的 ThreadPool 类型）
 // ===========================================================================
 inline void Res::async(std::function<void(Res&)> fn, ThreadPool* pool) {
-    auto a = detach();
-    if (!a || !fn) return;
+    auto owned = detach();
+    if (!owned || !fn) return;
+    // finish 按值持有 Res 的 shared_ptr 副本：排回事件循环的冲刷任务执行前，
+    // 即使调用方已释放引用，Res 也不会被销毁（裸指针捕获会悬垂）。
+    std::shared_ptr<Res> a(std::move(owned));
+    auto finish = [a]() {
+        a->async_finished_.store(true, std::memory_order_release);
+        // 延迟模式下任务写的内容只缓存在 Res 里，必须排回事件循环冲刷，
+        // 否则连接永远等不到 end()。没有 defer 钩子时就地冲刷——
+        // 此时发送路径已用锁串行化，且 Server 收尾已跳过本次冲刷。
+        a->run_on_loop([a]() { a->flush_deferred(); });
+    };
     auto* p = pool ? pool : default_pool_;
     if (!p) {
         // 没有线程池：退化成同步执行
         fn(*a);
+        finish();
         return;
     }
-    p->push([a = std::move(a), fn = std::move(fn)]() mutable {
+    p->push([a = std::move(a), fn = std::move(fn), finish = std::move(finish)]() mutable {
         // 客户端已经断开了就别写了（写了会让 uWS 的 cork 缓冲区跨循环保留 -> 崩溃）
-        if (a->aborted()) return;
-        fn(*a);
+        if (!a->aborted()) fn(*a);
+        finish();
     });
 }
 
@@ -6462,6 +6486,10 @@ public:
 
     // ---- 运行 ----
     void run(std::string_view host = "0.0.0.0", uint16_t port = 8080) {
+        if (setup_done_) {
+            std::fprintf(stderr, "[mws] 警告：该 Server 已启动过，重复 run() 已忽略\n");
+            return;
+        }
         setup_app();
         listen_one(host, port);
         run_loop();
@@ -6490,6 +6518,10 @@ public:
     };
 
     void run_multi(const std::vector<BindAddr>& addrs) {
+        if (setup_done_) {
+            std::fprintf(stderr, "[mws] 警告：该 Server 已启动过，重复 run_multi() 已忽略\n");
+            return;
+        }
         setup_app();
         for (const auto& a : addrs) {
             listen_one(a.host, a.port);
@@ -6936,6 +6968,9 @@ private:
     }
 
     void setup_app() {
+        // 重复 run()/run_multi() 时 setup_done_ 已为 true：再次构建会重复注册
+        // 路由、重复 push 兜底条目并泄漏旧 App。直接返回，由 run() 的守卫拦截。
+        if (setup_done_) return;
         app_ = std::make_unique<uWS::App>();
         setup_done_ = true;
         listen_socks_.clear();
@@ -7203,9 +7238,7 @@ private:
                     // HEAD 请求也匹配 GET 路由（HTTP 规范要求）
                     if (ce && (ce->method == upper || ce->method == "*" ||
                                (is_head && ce->method == "GET"))) {
-                        pending_params_ = std::move(params);
-                        dispatch(ce, ce->wants_body, res, req);
-                        pending_params_.clear();
+                        dispatch(ce, ce->wants_body, res, req, std::move(params));
                         return;
                     }
                     if (constraint_failed) {
@@ -7386,19 +7419,24 @@ private:
         auto it = conns_.find(key);
         if (it == conns_.end()) return true;
         auto now = std::chrono::steady_clock::now();
-        if (header_timeout_ms_ > 0 &&
+        // header_timeout 只量「建连 → 首个请求头到达」：keep-alive 的后续请求
+        // 在连接空闲多久之后才发不该算慢速头部（那是 keep-alive 空闲超时管的）。
+        bool first_request = (it->second.requests == 0);
+        ++it->second.requests;
+        if (first_request && header_timeout_ms_ > 0 &&
             now - it->second.accepted >
                 std::chrono::milliseconds(header_timeout_ms_)) {
             res_obj.close_after_response();
+            // write_request_timeout 直接对 raw 写响应，Res 自己的 sent_ 不知情；
+            // 不标记的话 Ctx 析构时 finalize() 会再 end() 一次（双响应）。
+            res_obj.mark_sent();
             detail::write_request_timeout(res, "header timeout");
             return false;
         }
-        if (keep_alive_requests_max_ > 0) {
-            ++it->second.requests;
-            if (it->second.requests > keep_alive_requests_max_) {
-                res_obj.header("Connection", "close");
-                res_obj.close_after_response();
-            }
+        if (keep_alive_requests_max_ > 0 &&
+            it->second.requests > keep_alive_requests_max_) {
+            res_obj.header("Connection", "close");
+            res_obj.close_after_response();
         }
         return true;
     }
@@ -7439,7 +7477,8 @@ private:
     std::shared_ptr<Ctx> begin_request(RouteEntry* entry, bool want_body,
                                        bool streaming,
                                        uWS::HttpResponse<false>* res,
-                                       uWS::HttpRequest* req) {
+                                       uWS::HttpRequest* req,
+                                       std::vector<std::pair<std::string, std::string>> route_params = {}) {
         auto ctx = std::make_shared<Ctx>(req, res, entry);
         ctx->flight_ = in_flight_;
         in_flight_->fetch_add(1, std::memory_order_acq_rel);
@@ -7447,9 +7486,8 @@ private:
         ctx->streaming = streaming;
         if (!admit_request(res, ctx->res)) return nullptr;
         ctx->req.snapshot();
-        if (!pending_params_.empty()) {
-            ctx->req.set_params(std::move(pending_params_));
-            pending_params_.clear();
+        if (!route_params.empty()) {
+            ctx->req.set_params(std::move(route_params));
         }
         if (!entry->constraints.empty() && !check_constraints(*entry, ctx->req)) {
             ctx->res.fail(status::BAD_REQUEST, "invalid path parameter");
@@ -7461,9 +7499,10 @@ private:
     }
 
     void dispatch(RouteEntry* entry, bool want_body,
-                  uWS::HttpResponse<false>* res, uWS::HttpRequest* req) {
+                  uWS::HttpResponse<false>* res, uWS::HttpRequest* req,
+                  std::vector<std::pair<std::string, std::string>> route_params = {}) {
         if (!accept_client(res, req)) return;
-        auto ctx = begin_request(entry, want_body, /*streaming=*/false, res, req);
+        auto ctx = begin_request(entry, want_body, /*streaming=*/false, res, req, std::move(route_params));
         if (!ctx) return;
         try {
             if (want_body) {
@@ -8195,14 +8234,6 @@ private:
     std::deque<RouteEntry> routes_;
     // 带约束的路由（走 mws 自己的路由器）
     RouteMatcher matcher_;
-    // 约束路由器提取的参数（dispatch 时消费）
-    //
-    // 为什么用成员变量而不是传参：
-    //   dispatch() 的签名是 uWS 回调要求的，不能随便改。
-    //   这个变量只在「catch-all -> dispatch」这条同步路径上用，
-    //   赋值和使用之间没有 await 点，不会有并发问题
-    //   （每个事件循环线程有自己的 Server 状态 —— uWS 是每线程一个 App）。
-    std::vector<std::pair<std::string, std::string>> pending_params_;
     // WebSocket 路由注册器（type-erased，move-only）
     std::vector<MoveOnlyFn<void(uWS::App&)>> ws_registrars_;
     std::vector<MwEntry> mws_;   // 全部中间件 / 切面（按优先级排序执行）
@@ -8244,11 +8275,12 @@ private:
     // 请求体大小上限（0 = 不限制），默认 8 MB
     size_t max_body_ = 8 * 1024 * 1024;
     int keep_alive_timeout_ = 10;
-    size_t max_connections_ = 0;
-    long long header_timeout_ms_ = 0;
-    long long body_timeout_ms_ = 0;
+    // 安全默认：有界连接/超时/复用上限（显式传 0 可恢复“不限制”）
+    size_t max_connections_ = 1024;
+    long long header_timeout_ms_ = 10000;
+    long long body_timeout_ms_ = 30000;
     size_t body_min_rate_ = 0;
-    size_t keep_alive_requests_max_ = 0;
+    size_t keep_alive_requests_max_ = 1000;
     long long drain_timeout_ms_ = 0;
     bool exclusive_port_ = false;
     std::shared_ptr<std::atomic<long long>> in_flight_ =

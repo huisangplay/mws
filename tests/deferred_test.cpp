@@ -58,8 +58,22 @@ int main() {
 
     srv.get("/aspect-only", [](const Req&, Res& res) { res.text("ok"); }, around);
 
+    // res.async() + 延迟模式（切面开启）：后台任务写的内容必须在任务完成后
+    // 被排回事件循环冲刷。回归点：此前只有“跳过提前冲刷”而无补冲刷，
+    // 响应永远发不出去，客户端只能等到超时。
+    srv.get("/async-aspect", [](const Req&, Res& res) {
+        res.async([](Res& r) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            r.text("async-ok");
+        });
+    }, around);
+
     // 普通路由（无切面）—— 不应该被延迟模式影响
     srv.get("/plain", [](const Req&, Res& res) { res.text("plain"); });
+
+    // 头部超时只量“建连 → 首个请求头”。下面用 keep-alive 连接验证：
+    // 复用连接空闲超过该时限后再发请求，不应误判为慢速头部攻击（408）。
+    srv.header_timeout(std::chrono::milliseconds(300));
 
     std::thread th([&srv]() { srv.run("127.0.0.1", 18193); });
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
@@ -88,6 +102,24 @@ int main() {
         auto r2 = cli.get("/plain");
         check(r2 && r2->status == 200, "/plain -> 200");
         check(r2 && r2->body == "plain", "/plain body 正确");
+
+        // ---- res.async() + 延迟模式 ----
+        auto ra = cli.get("/async-aspect");
+        check(ra && ra->status == 200, "/async-aspect -> 200（任务完成后已冲刷）",
+              ra ? ("status=" + std::to_string(ra->status)) : "no response");
+        check(ra && ra->body == "async-ok", "/async-aspect body 正确",
+              ra ? ("body=" + ra->body) : "no response");
+
+        // ---- keep-alive 后续请求不被误判为慢速头部 ----
+        Client ka(kBase);
+        ka.timeout(std::chrono::seconds(5)).keep_alive(2);
+        auto k1 = ka.get("/plain");
+        check(k1 && k1->status == 200, "keep-alive 首请求 200",
+              k1 ? ("status=" + std::to_string(k1->status)) : "no response");
+        std::this_thread::sleep_for(std::chrono::milliseconds(450));  // > header_timeout(300ms)
+        auto k2 = ka.get("/plain");
+        check(k2 && k2->status == 200, "keep-alive 空闲后复用不误报 408",
+              k2 ? ("status=" + std::to_string(k2->status)) : "no response");
     }
 
     srv.stop();

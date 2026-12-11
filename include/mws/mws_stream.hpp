@@ -545,7 +545,7 @@ private:
     std::string root_;
     std::string index_ = "index.html";
     std::string cache_control_ = "public, max-age=3600";
-    bool dir_listing_ = true;
+    bool dir_listing_ = false;  // 安全默认：不暴露目录结构，显式 directory_listing(true) 才开
     bool precompressed_ = true;
 };
 

@@ -385,8 +385,9 @@ private:
     std::string error_;
     bool in_part_ = false;
     size_t part_count_ = 0;
-    size_t max_parts_ = 0;
-    size_t max_total_ = 0;
+    // 安全默认：有界部件数/总量（显式传 0 可恢复“不限制”）
+    size_t max_parts_ = 100;
+    size_t max_total_ = 8 * 1024 * 1024;
     size_t received_ = 0;
     State state_ = kSeekBoundary;
     PartCallback on_part_;

@@ -425,11 +425,14 @@ struct ByteRange {
 //    「去转义」那条路径需要分配，返回 view 会悬垂。
 [[nodiscard]] inline std::string header_param_value(std::string_view header,
                                                     std::string_view param) {
-    std::string needle(param);
-    needle += '=';
+    // 参数名大小写不敏感（旧实现与 content_type_param 一致），且允许
+    // `name = value` 这种 '=' 两侧带 OWS 的写法 —— 不能只找字面 "name="。
     size_t search_from = 0;
     while (true) {
-        size_t pos = header.find(needle, search_from);
+        size_t pos = std::string_view::npos;
+        for (size_t i = search_from; i + param.size() <= header.size(); ++i) {
+            if (iequals(header.substr(i, param.size()), param)) { pos = i; break; }
+        }
         if (pos == std::string_view::npos) return {};
         bool at_boundary = (pos == 0);
         if (!at_boundary) {
@@ -441,7 +444,14 @@ struct ByteRange {
             at_boundary = !ident;
         }
         if (!at_boundary) { search_from = pos + 1; continue; }
-        pos += needle.size();
+        pos += param.size();
+        while (pos < header.size() && (header[pos] == ' ' || header[pos] == '\t')) ++pos;
+        if (pos >= header.size() || header[pos] != '=') {
+            search_from = pos;
+            continue;
+        }
+        ++pos;  // 跳过 '='
+        while (pos < header.size() && (header[pos] == ' ' || header[pos] == '\t')) ++pos;
         if (pos >= header.size()) return {};
         if (header[pos] == '"') {
             ++pos;

@@ -101,11 +101,42 @@
 #include <string_view>
 #include <vector>
 
-#include "mws_json.hpp"
 #include "mws_str.hpp"
 
 namespace mws {
 namespace config {
+
+namespace detail {
+
+// JSON 字符串转义（本文件故意不依赖 mws_json.hpp，保持零依赖独立可用）。
+inline void json_escape(std::string& out, std::string_view s) {
+    out += '"';
+    for (char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    out += "\\u00";
+                    out += kHex[(c >> 4) & 0x0F];
+                    out += kHex[c & 0x0F];
+                } else {
+                    out += static_cast<char>(c);
+                }
+                break;
+        }
+    }
+    out += '"';
+}
+
+}  // namespace detail
 
 
 // ===========================================================================
@@ -623,15 +654,15 @@ public:
             }
             if (has_min_len_ && value.size() < min_len_) {
                 std::string m = "长度不足 ";
-                detail::append_int(m, min_len_);
+                mws::detail::append_int(m, min_len_);
                 m += "（当前 ";
-                detail::append_int(m, value.size());
+                mws::detail::append_int(m, value.size());
                 m += "）";
                 return custom_or(std::move(m));
             }
             if (has_max_len_ && value.size() > max_len_) {
                 std::string m = "长度超过 ";
-                detail::append_int(m, max_len_);
+                mws::detail::append_int(m, max_len_);
                 return custom_or(std::move(m));
             }
         }
@@ -655,9 +686,9 @@ public:
             }
             if (v < range_lo_ || v > range_hi_) {
                 std::string m = "超出范围 [";
-                detail::append_double(m, range_lo_);
+                mws::detail::append_double(m, range_lo_);
                 m += ", ";
-                detail::append_double(m, range_hi_);
+                mws::detail::append_double(m, range_hi_);
                 m += ']';
                 return custom_or(std::move(m));
             }

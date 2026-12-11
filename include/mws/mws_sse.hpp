@@ -993,8 +993,15 @@ inline void SseHub::prune_empty_topics() {
     if (still_empty.empty()) return;
 
     {
+        // ⚠️ 最后一道检查必须真正原子化：同时持有 hub 锁 + topic 锁再确认
+        // 订阅数仍为 0 才删。此前只确认到 still_empty 那一轮，两轮之间
+        // 新订阅者可能已在 add_subscriber()（hub->topic 锁序）里挂上，
+        // 删除就会让它变成孤儿。此处锁序 hub->topic 与 add_subscriber 一致，
+        // 无反转风险（全仓没有“持 topic 锁再拿 hub 锁”的路径）。
         std::lock_guard<std::mutex> lk(mtx_);
         for (auto& t : still_empty) {
+            std::lock_guard<std::mutex> tlk(t->mtx_);
+            if (!t->subs_.empty()) continue;
             for (auto it = topics_.begin(); it != topics_.end(); ++it) {
                 if (it->second != t) continue;
                 topics_.erase(it);
