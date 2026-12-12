@@ -65,6 +65,7 @@
 #include <sys/socket.h>
 #endif
 #include <atomic>
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
@@ -1333,14 +1334,40 @@ public:
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
+    // 从空闲池摘除一个已被服务端关闭的连接（由 on_close 调用）
+    //
+    // ⚠️ on_close 可能在 us_socket_close() 内部**同步**触发，
+    //   而调用 us_socket_close 的地方（复用失败 / 池满 / 析构）
+    //   可能正持有 pool_mtx_ —— 直接加锁会自死锁或重入崩溃。
+    //   这里用 try_lock：拿不到说明池正在被操作，那个 socket
+    //   要么刚被取出、要么马上会被清理，跳过即可。
+    void reap_pooled(struct us_socket_t* s) {
+        std::unique_lock<std::mutex> lk(pool_mtx_, std::try_to_lock);
+        if (!lk.owns_lock()) return;
+        auto it = std::find(free_socks_.begin(), free_socks_.end(), s);
+        if (it != free_socks_.end()) free_socks_.erase(it);
+    }
+
     ~Client() {
         // 关掉所有闲置的 keep-alive 连接
         if (pool_mode_) {
-            std::lock_guard<std::mutex> lk(pool_mtx_);
-            for (auto* s : free_socks_) {
+            std::vector<struct us_socket_t*> to_close;
+            {
+                std::lock_guard<std::mutex> lk(pool_mtx_);
+                to_close.swap(free_socks_);
+                // 先清掉池标记 —— 下面 us_socket_close 会触发 on_close，
+                // 若还标着 in_pool 会重入 reap_pooled 拿已持有的 pool_mtx_（死锁）。
+                for (auto* s : to_close) {
+                    if (!s) continue;
+                    if (auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s))) {
+                        slot->in_pool = false;
+                        slot->owner = nullptr;
+                    }
+                }
+            }
+            for (auto* s : to_close) {
                 if (s) us_socket_close(0, s, 0, nullptr);
             }
-            free_socks_.clear();
         }
         if (loop_ctx_) us_socket_context_free(0, loop_ctx_);
         if (loop_) us_loop_free(loop_);
@@ -1614,7 +1641,7 @@ private:
         std::string connect_request;
     };
 
-    struct SocketSlot { ConnState* st = nullptr; };
+    struct SocketSlot { ConnState* st = nullptr; Client* owner = nullptr; bool in_pool = false; };
 
     // ---- 安全写 socket ----
     //
@@ -1950,6 +1977,15 @@ private:
     static struct us_socket_t* on_close(struct us_socket_t* s, int code, void* reason) {
         (void)reason;
         auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
+        // 归还到空闲池的连接：服务端可能主动关闭（keep-alive 超时）。
+        //
+        // 此时 slot->st 已经被置空（收尾时），如果不管，这个裸指针会
+        // 一直留在 free_socks_ 里 —— 复用时会解引用已释放的 socket（UAF）。
+        // 所以在 close 回调里把它从池子里摘掉。
+        if (slot && slot->in_pool && slot->owner) {
+            slot->in_pool = false;
+            slot->owner->reap_pooled(s);
+        }
         if (slot && slot->st) {
             ConnState* st = slot->st;
             if (!st->done) {
@@ -2956,6 +2992,10 @@ private:
                 sock = cand;
                 reused = true;
                 ++reused_;
+                // 从池中取出：清掉池标记，避免 on_close 再去找池子
+                if (auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, cand))) {
+                    slot->in_pool = false;
+                }
                 break;
             }
         }
@@ -3044,6 +3084,12 @@ private:
         // 所以：slot->st = st 只是让 socket 的回调能找到 st，
         // 真正的所有权始终在 st_holder 手里，直到函数结束。
         slot->st = st;
+        // ⚠️ us_socket_ext 返回的是**未构造的原始内存**：
+        //   SocketSlot 的默认成员初始值不会生效，owner/in_pool 是垃圾值。
+        //   on_close 会读 in_pool/owner 决定是否从连接池摘除 ——
+        //   不初始化的话会拿垃圾指针去调 reap_pooled（SegFault）。
+        slot->owner = this;
+        slot->in_pool = false;
 
         // ---- socket 的异常安全 ----
         //
@@ -3268,6 +3314,11 @@ private:
                 if (static_cast<int>(free_socks_.size()) >= max_idle_) {
                     full = true;
                 } else {
+                    // 标记为「在池中」—— on_close 靠它把被服务端关闭的连接摘除
+                    if (auto* pslot = static_cast<SocketSlot*>(us_socket_ext(0, sock))) {
+                        pslot->owner = this;
+                        pslot->in_pool = true;
+                    }
                     free_socks_.push_back(sock);
                 }
             }

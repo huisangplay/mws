@@ -1435,6 +1435,13 @@ public:
         // 会丢掉当前批剩下的几条 —— 但这是"回调里销毁 logger"这种
         // 极端用法的代价，总比挂死进程或 UAF 好。
         if (suicide) {
+            // ⚠️ 必须先清空 handler，再移交。
+            //   handler 捕获的是 `this`；~logger() 返回后对象就没了，
+            //   回收线程 drain() 队列里剩余消息时若有 handler，
+            //   write_now_ 会解引用已销毁的 this（UAF）。
+            //   后台线程里不会并发复制 handler（只有当前这条 drain 线程在跑），
+            //   所以这里清掉就是彻底的 —— 后续消息直接丢弃。
+            aw->set_handler({});
             std::thread([w = std::move(aw)]() mutable {
                 w->drain();
                 w->stop_();

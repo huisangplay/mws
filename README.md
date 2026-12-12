@@ -242,16 +242,16 @@ api.get("/ping", handler, mws::RouteBuilder("GET", "/api/v1/ping").tag("api"));
 ### 3.1·六、服务端配置与多地址监听
 
 这些都是 `Server&` 链式配置（在 `run()` 之前调用）；括号里是默认值，
-`0` 表示不限制（`drain_timeout` 的 `0` 表示立即停机）：
+默认是**有界的安全值**，显式传 `0` 才会关闭对应限制（`drain_timeout` 的 `0` 表示立即停机）：
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `max_body_size(bytes)` | 8 MB | 缓冲式 body 上限，超限回 413；流式 multipart 路径不受此上限约束，用解析器自身的限制 |
+| `max_body_size(bytes)` | 8 MB | 缓冲式 body 上限，超限回 413；流式 multipart 路径同样受此上限约束（另有解析器自身的 part 数 / 总字节限制） |
 | `keep_alive_timeout(ms)` | 10 s | 两次请求间的空闲超时（另有秒重载）；uSockets 以 4 s 为粒度向上取整 |
-| `max_connections(n)` | 0 | 最大并发连接数，超限的新连接直接关掉（可用 `connection_count()` 读取当前数） |
-| `header_timeout(ms)` | 0 | 从 accept 到请求分发的慢速请求头超时（防 Slowloris），超时回 408 |
-| `body_timeout(ms)` / `body_min_rate(bytes_per_second)` | 0 / 0 | body 总时长与最小速率下限；只作用于缓冲式 `collect_body` 路径 |
-| `keep_alive_requests(n)` | 0 | 单条连接最多复用的请求数，超限响应带 `Connection: close` |
+| `max_connections(n)` | 1024 | 最大并发连接数，超限的新连接直接关掉（传 `0` 表示不限制；可用 `connection_count()` 读取当前数） |
+| `header_timeout(ms)` | 10000 | 从 accept 到**首个**请求头的慢速请求头超时（防 Slowloris），超时回 408；keep-alive 后续请求不计入（那是 `keep_alive_timeout` 的职责） |
+| `body_timeout(ms)` / `body_min_rate(bytes_per_second)` | 30000 / 0 | body 总时长与最小速率下限；只作用于缓冲式 `collect_body` 路径 |
+| `keep_alive_requests(n)` | 1000 | 单条连接最多复用的请求数，超限响应带 `Connection: close`（传 `0` 表示不限制） |
 | `drain_timeout(ms)` | 0（立即停） | `stop()` 后等在途请求排空的上限；必须从非事件循环线程调用 `stop()` 才能真正排空（可用 `in_flight_requests()` 读取在途数） |
 | `exclusive_port(bool)` | false | 设为 true 后独占监听端口（第二个实例绑定失败），适合单实例守护进程 |
 | `pool_threads(n)` | 硬件并发数 | 内部线程池的 worker 数（即 `res.async()` 默认用的池） |
@@ -342,7 +342,8 @@ bool cached    = resp->header_bool("x-cache-hit", false);
 > **每个类型都有两个重载** —— `optional` 版（可能为空）
 > 和「带默认值」版（失败用兜底值）。
 > 覆盖 `int` / `ll` / `uint` / `double` / `bool` × `param_` / `query_` / `header_`
-> 共 **20 个组合**，客户端 `header_*` 同样齐全 —— 不用再写 `.value_or(...)`。
+> × 上述两个版本，服务端共 **30 个重载**；客户端另有 5 类型 × 2 版 = 10 个
+> `header_*` 重载 —— 不用再写 `.value_or(...)`。
 
 ### 3.3 路由元数据 + OpenAPI
 
@@ -861,6 +862,11 @@ std::cout << "parts: " << parser.part_count()
 | `.error()` | 失败原因 |
 | `.part_count()` | 解析出多少个 part |
 | `.bytes_received()` | 总共喂进去多少字节 |
+| `.max_parts(n)` | 最多允许多少个 part（默认 **100**，`0` 表示不限制；超限 `feed()` 报错） |
+| `.max_total_bytes(n)` | 总字节上限（默认 **8 MB**，`0` 表示不限制；超限 `feed()` 报错） |
+
+> ⚠️ 默认上限意味着：一次上传超过 8 MB 或超过 100 个 part 会直接解析失败。
+> 需要更大时，显式调用 `.max_total_bytes(n)` / `.max_parts(n)` 放宽。
 
 > **`feed()` 可以喂任意多次** —— 这正是它能流式的原因。
 > 一个 HTTP 请求体可能被 TCP 切成任意多块，解析器内部有状态机，
@@ -919,7 +925,7 @@ srv.get("/events", [&](const Req& req, Res& res) {
 });
 
 // 广播给该主题的所有人
-hub->topic("room:42").broadcast("chat", "hi everyone");
+hub->topic("room:42")->broadcast("chat", "hi everyone");
 
 // 只发给一个人
 hub->send_to("room:42", user_id, "private", "psst");
@@ -1138,15 +1144,15 @@ health->set_draining();   // 下线时 readyz 返回 503，LB 会把流量切走
 
 mws::staticfiles::StaticFiles files{"./public"};
 files.index("index.html");        // 目录默认首页
-files.directory_listing(true);    // 没有首页时列出目录内容
+files.directory_listing(false);   // 默认 false：没有首页时直接 404；改成 true 才列目录
+files.precompressed(true);        // 默认 true：自动协商 .br / .gz
 files.cache_control("max-age=3600");
 files.serve(srv, "/static");       // /static/app.js 对应 ./public/app.js
 ```
 
 `files` 必须存活到服务结束：注册的 handler 捕获它的 `this`。
-当前 `serve()` 会注册 GET / HEAD 的 `/*`，前缀外请求或文件未命中直接返回
-404，不会继续调用 `srv.fallback()`。多个挂载会竞争相同的 catch-all 路由；
-需要多个目录时应自行分派，不能简单多次调用 `serve()`。
+`serve()` 为非根前缀注册独立路由（`prefix + "/*"`），前缀外请求由 handler
+自己回 404，**多个 StaticFiles 可以共存**，各自管理自己的前缀。
 
 ---
 
@@ -1574,7 +1580,7 @@ auto r = cli.post_multipart("/upload", {
 
 ```cpp
 mws::Client cli("http://api.example.com");
-cli.cookie_jar(true);              // 开启（默认开）
+cli.cookie_jar(true);              // 开启（默认关，需显式开启）
 cli.set_cookie("session", "abc");   // 手动塞一个
 cli.clear_cookies();                // 清空
 

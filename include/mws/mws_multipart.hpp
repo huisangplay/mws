@@ -208,6 +208,11 @@ public:
     void flush_to_stream() {
         if (file_.is_open() && !content_.empty()) {
             file_.write(content_.data(), static_cast<std::streamsize>(content_.size()));
+            if (!file_) {
+                // 写盘失败（磁盘满 / 配额 / 权限 / 单文件大小上限）：
+                // 必须上报，否则业务拿到一个 bytes_ 正确但内容残缺的文件。
+                write_failed_ = true;
+            }
             content_.clear();
         }
     }
@@ -216,6 +221,10 @@ public:
     void write_chunk(std::string_view data) {
         if (file_.is_open()) {
             file_.write(data.data(), static_cast<std::streamsize>(data.size()));
+            if (!file_) {
+                write_failed_ = true;
+                return;
+            }
             bytes_ += data.size();
             return;
         }
@@ -242,7 +251,7 @@ public:
         : name_(o.name_), filename_(o.filename_),
           content_type_(o.content_type_), headers_(o.headers_),
           content_(o.content_), bytes_(o.bytes_),
-          temp_path_(o.temp_path_) {}
+          temp_path_(o.temp_path_), write_failed_(o.write_failed_) {}
 
     MultipartPart& operator=(const MultipartPart&) = delete;
     MultipartPart(MultipartPart&&) = default;
@@ -257,6 +266,13 @@ private:
     size_t bytes_ = 0;
     std::ofstream file_;
     std::string temp_path_;
+    // 流式写盘失败标记（磁盘满 / 配额 / 权限等）。
+    // 由 flush_to_stream / write_chunk 置位，最后由 parser 检查并上报。
+    bool write_failed_ = false;
+
+public:
+    // 写入是否失败过（供 parser 判定整个上传是否成功）
+    [[nodiscard]] bool write_failed() const { return write_failed_; }
 };
 
 // ===========================================================================
@@ -670,6 +686,15 @@ private:
         if (!cur_) { in_part_ = false; return; }
 
         cur_->finish();
+
+        // 流式落盘失败（磁盘满 / 配额 / 权限）—— 整个上传判失败，
+        // 不能让业务拿到一个 bytes_ 正确但内容残缺的文件。
+        if (cur_->write_failed()) {
+            set_error("multipart: 写入文件失败");
+            cur_.reset();
+            in_part_ = false;
+            return;
+        }
 
         // 文件部件：如果用户开了流式落盘，这里内容已经在文件里
         // 字段部件：走 on_field 回调

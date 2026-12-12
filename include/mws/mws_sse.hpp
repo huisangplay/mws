@@ -607,7 +607,11 @@ inline bool SseTopic::send_to(std::string_view subscriber_id,
             ev.id = id_prefix_;
             detail::append_int(ev.id, seq_);
         }
-        remember(ev);
+        // ⚠️ **不要** remember(ev)：
+        //   定向私信只应给目标订阅者。写进 topic 级的重连补发缓冲后，
+        //   任何其他订阅者带 Last-Event-ID 重连时 replay() 都会把这条
+        //   私信补发给他 —— 数据越权泄漏，还会挤掉真正的广播事件。
+        //   这里只推进 seq_（保证 id 单调），不入缓冲。
 
         for (auto& s : subs_) {
             if (s->subscriber_id() == subscriber_id) {

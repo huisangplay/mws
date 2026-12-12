@@ -1288,6 +1288,14 @@ public:
         entry.last = now;
 
         Result r;
+        if (limit_ == 0) {
+            // limit = 0 表示「禁止所有请求」；此时 hits 一定是空的，
+            // 绝不能走到下面 hits.front()（空 deque 取 front 是 UB）。
+            r.allowed = false;
+            r.remaining = 0;
+            r.retry_after = 1;
+            return r;
+        }
         if (hits.size() < limit_) {
             hits.push_back(now);
             r.allowed = true;

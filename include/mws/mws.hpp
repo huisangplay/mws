@@ -6104,8 +6104,7 @@ public:
         if (!fn) return;
         {
             std::lock_guard<std::mutex> lk(defer_mtx_);
-            if (stop_requested_.load(std::memory_order_acquire)) return;
-            // ⚠️ 队列**必须有上限**。
+            if (stop_requested_.load(std::memory_order_acquire)) return;            // ⚠️ 队列**必须有上限**。
             //
             // 如果生产者比消费者快（死循环广播、或者事件循环被卡住），
             // 队列会无限增长 -> 内存被撑爆（每个 std::function 几十字节，
@@ -6120,9 +6119,7 @@ public:
         }
         // 唤醒事件循环，让任务尽快被执行
         // （否则要等最多 1ms 的轮询间隔）。
-        if (uWS::Loop::get()) {
-            us_wakeup_loop(reinterpret_cast<us_loop_t*>(uWS::Loop::get()));
-        }
+        wake_loop();
     }
 
     // 排一个**不可丢弃**的任务（关键任务）
@@ -6148,9 +6145,18 @@ public:
             }
             defer_q_.push_back(DeferTask{std::move(fn), true});
         }
-        if (uWS::Loop::get()) {
-            us_wakeup_loop(reinterpret_cast<us_loop_t*>(uWS::Loop::get()));
-        }
+        wake_loop();
+    }
+
+    // 唤醒事件循环（从任意线程调用）。
+    //
+    // ⚠️ 不能直接用 uWS::Loop::get()：它是 thread_local 的，
+    //   在非事件循环线程上调用会**惰性新建**一个没人 run 的 loop
+    //   （泄漏一套 fd/定时器），而且唤醒的是那个假 loop，真正的
+    //   事件循环根本没被唤醒。所以用 run_loop() 里存下的指针。
+    void wake_loop() {
+        us_loop_t* raw = loop_ptr_.load(std::memory_order_acquire);
+        if (raw) us_wakeup_loop(raw);
     }
 
     // 丢掉队列里**最旧的、且可丢弃的**任务（调用方必须持有 defer_mtx_）
@@ -6574,6 +6580,7 @@ public:
 
         uWS::Loop* loop = uWS::Loop::get();
         us_loop_t* raw = reinterpret_cast<us_loop_t*>(loop);
+        loop_ptr_.store(raw, std::memory_order_release);
 
         // SSE 探测的计时器
         auto last_probe = std::chrono::steady_clock::now();
@@ -6629,6 +6636,9 @@ public:
             // 所以最坏情况延迟就是 1ms。
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        // 循环已退出 —— 清掉指针，避免 stop() 之后（App 正被销毁时）
+        // 还有线程来唤醒一个即将失效的 loop。
+        loop_ptr_.store(nullptr, std::memory_order_release);
     }
 
     // ---- 优雅停机 ----
@@ -6662,9 +6672,7 @@ public:
 
         // 唤醒事件循环（如果它正阻塞在 poll 里）。
         // 没有 app_ 的时候（还没 setup_app 就 stop），忽略即可。
-        if (uWS::Loop::get()) {
-            us_wakeup_loop(reinterpret_cast<us_loop_t*>(uWS::Loop::get()));
-        }
+        wake_loop();
     }
 
 private:
@@ -7698,6 +7706,11 @@ private:
                 if (limit > 0 &&
                     parser->bytes_received() + chunk.size() > limit) {
                     *finished = true;
+                    // 直接对 raw 写响应，Res 的 sent_ 不知情；不标记的话
+                    // Ctx 析构时 finalize() 会再写一次（双响应 / 协议错乱）。
+                    // 同时关连接，否则客户端会继续上传、连接一直挂在 Established。
+                    ctx->res.mark_sent();
+                    ctx->res.close_after_response();
                     detail::write_payload_too_large(res);
                     return;
                 }
@@ -7706,6 +7719,8 @@ private:
                 if (!parser->ok()) {
                     // 解析出错（或者用户中止了）
                     *finished = true;
+                    ctx->res.mark_sent();
+                    ctx->res.close_after_response();
                     detail::write_error_envelope(
                         res, 400,
                         Err::bad_request("INVALID_BODY", parser->error()));
@@ -7743,6 +7758,8 @@ private:
 
             if (limit > 0 && stream->bytes_received() + chunk.size() > limit) {
                 *finished = true;
+                ctx->res.mark_sent();
+                ctx->res.close_after_response();
                 detail::write_payload_too_large(res);
                 return;
             }
@@ -7751,6 +7768,8 @@ private:
             if (!cont) {
                 // 回调返回 false —— 用户要中止
                 *finished = true;
+                ctx->res.mark_sent();
+                ctx->res.close_after_response();
                 detail::write_error_envelope(
                     res, 499,
                     Err::make(499, "CLIENT_ABORTED", "client aborted"));
@@ -7846,7 +7865,7 @@ private:
         res_obj.on_abort([finished]() { *finished = true; });
 
         res->onData([buffer, done, finished, limit, res, body_start,
-                     body_timeout_ms, body_min_rate](
+                     body_timeout_ms, body_min_rate, &res_obj](
                         std::string_view chunk, bool is_last) {
             if (*finished) return;  // 已被 abort
             if (body_timeout_ms > 0 || body_min_rate > 0) {
@@ -7854,6 +7873,8 @@ private:
                     std::chrono::steady_clock::now() - body_start).count();
                 if (body_timeout_ms > 0 && elapsed > body_timeout_ms) {
                     *finished = true;
+                    res_obj.mark_sent();
+                    res_obj.close_after_response();
                     detail::write_request_timeout(res, "body timeout");
                     return;
                 }
@@ -7863,6 +7884,8 @@ private:
                         static_cast<unsigned long long>(body_min_rate) *
                             static_cast<unsigned long long>(elapsed)) {
                     *finished = true;
+                    res_obj.mark_sent();
+                    res_obj.close_after_response();
                     detail::write_request_timeout(res, "body too slow");
                     return;
                 }
@@ -7875,7 +7898,9 @@ private:
             if (limit > 0 && buffer->size() + chunk.size() > limit) {
                 *finished = true;
                 // 直接回 413 并断开，不继续收数据
-                    detail::write_payload_too_large(res);
+                res_obj.mark_sent();
+                res_obj.close_after_response();
+                detail::write_payload_too_large(res);
                 return;
             }
 
@@ -8166,6 +8191,13 @@ private:
     }
 
     std::unique_ptr<uWS::App> app_;
+    // 事件循环的裸指针（run_loop() 启动时写入）。
+    //
+    // 跨线程 defer() / stop() 需要唤醒它。不能每次调 uWS::Loop::get()：
+    // 那是 thread_local 的，在别的线程上会**新建**一个假 loop（泄漏资源，
+    // 且唤醒的是假 loop）。所以存下来，只对真正的那个唤醒。
+    // 生命周期：run_loop() 运行期间有效；stop 之后停用即忽略唤醒。
+    std::atomic<us_loop_t*> loop_ptr_{nullptr};
     // 停机标志：stop() 置位，run_loop() 每轮检查。
     //
     // 必须是 atomic —— stop() 可能在另一个线程调用（比如信号处理线程）。

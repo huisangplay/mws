@@ -273,5 +273,5 @@ if (!p) {
 |---|---|
 | `tests/result_combinator_test.cpp`（新增，20 条断言） | `transform` / `and_then` 的成功、失败、短路、类型变换；两个特化的默认态 |
 | `tests/fallback_head_test.cpp`（上一轮，7 条断言） | 兜底路由与 HEAD 路由的三种组合 |
-| 全量 `ctest` | 46/46 通过 |
-| `tools/check_docs.ps1` | README 150 个代码块全部通过 |
+| 全量 `ctest` | 当时 46/46 通过（当前 58/58） |
+| `tools/check_docs.ps1` | README 150 个代码块全部通过（当时；当前数量见 README 顶部声明） |

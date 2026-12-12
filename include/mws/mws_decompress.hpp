@@ -254,6 +254,7 @@ struct ZstdDCtxHolder {
     out.clear();
 
     char buf[16384];
+    size_t last_ret = 1;
     while (avail_in > 0) {
         ZSTD_inBuffer in{next_in, avail_in, 0};
         ZSTD_outBuffer ob{buf, sizeof(buf), 0};
@@ -262,6 +263,7 @@ struct ZstdDCtxHolder {
             // 注意：**不**释放 ds —— 它是 thread_local 复用的上下文
             return false;
         }
+        last_ret = ret;
         out.append(buf, ob.pos);
         next_in += in.pos;
         avail_in -= in.pos;
@@ -269,9 +271,12 @@ struct ZstdDCtxHolder {
         if (max_output > 0 && out.size() > max_output) {
             return false;
         }
+        // ret == 0 表示当前帧完整结束（多帧时还有 avail_in 会继续下一轮）
+        if (ret == 0 && avail_in == 0) break;
         if (in.pos == 0 && ob.pos < sizeof(buf)) break;   // 没进展了
     }
-    return true;
+    // 帧未结束（输入被截断）不能当成功 —— 否则半截 body 会被当作完整响应。
+    return last_ret == 0;
 }
 #endif
 
