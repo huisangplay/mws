@@ -1,26 +1,15 @@
 // ===========================================================================
-// mws_http.hpp —— HTTP 协议头语义（Range / ETag / 条件请求）
+// mws_http.hpp -- HTTP 协议头语义（Range / ETag / 条件请求）
 //
 //   #include "mws.hpp"     // 已经自动包含本文件
 //
-// 为什么独立：
-//   这些是**纯 HTTP 协议规则**（RFC 9110 / RFC 7233），不依赖 uWS、
-//   不依赖服务端的任何类型。
-//   拆出来之后：
-//     * 客户端如果要处理 Range / ETag，可以直接复用（行为和服务端一致）
-//     * 协议逻辑集中在一处，不会出现两份实现漂移
-//     * 单元测试不需要起服务器
+// 纯 HTTP 协议规则（RFC 9110 / RFC 7233），不依赖 uWS 或服务端类型，
+// 客户端和单元测试都可以直接复用。
 //
-// 提供：
-//   mws::detail::ByteRange          解析后的字节范围
-//   mws::detail::parse_range()      解析 Range 头
-//   mws::detail::make_content_range()  生成 Content-Range 头
-//   mws::detail::normalize_etag()   归一化 ETag
-//   mws::detail::if_none_match()    If-None-Match 匹配
-//   mws::detail::if_range_ok()      If-Range 匹配
-//   mws::detail::file_etag()        计算文件 ETag
-//   mws::detail::content_type_param()  取 Content-Type 的参数
-//   mws::detail::content_type_boundary()  取 multipart 的 boundary
+// 提供（均在 mws::detail）：
+//   ByteRange / parse_range() / make_content_range()
+//   normalize_etag() / if_none_match() / if_range_ok() / file_etag()
+//   content_type_param() / content_type_boundary()
 // ===========================================================================
 #pragma once
 
@@ -61,11 +50,8 @@ struct ByteRange {
 
 // 把 unsigned long long 收窄成 size_t。
 //
-// ⚠️ 为什么需要这个辅助函数：
-//    64 位下 size_t 与 unsigned long long 同宽，
-//    直接写 static_cast<size_t>(x) 是恒等转换 —— GCC 会报 -Wuseless-cast；
-//    32 位下才是真实收窄。用 if constexpr 把两种宽度分开处理，
-//    编译器就只会看到「当前平台真正需要」的那一条分支。
+// 64 位下两者同宽，static_cast 是恒等转换（GCC 会报 -Wuseless-cast）；
+// 32 位下才是真实收窄。if constexpr 让编译器只看到当前平台需要的分支。
 [[nodiscard]] constexpr size_t narrow_size(unsigned long long v) noexcept {
     if constexpr (sizeof(size_t) < sizeof(unsigned long long)) {
         return static_cast<size_t>(v);
@@ -108,14 +94,9 @@ struct ByteRange {
 
     // 把「纯数字」的 string_view 解析成 unsigned long long。
     //
-    // 用 from_chars 而不是 strtoull：
-    //   * 不需要构造临时 std::string（省一次堆分配）
-    //   * 溢出时可显式区分（strtoull 返回 ULLONG_MAX，
-    //     分不清是「真的这么大」还是「溢出了」）
-    //
-   // 返回值：ok 表示解析成功；overflow 表示数字太大（当成 ULLONG_MAX）。
-    //
-    // 调用方已经用 all_digits 校验过，所以不会有 invalid_argument。
+    // 用 from_chars（不构造临时 string；溢出可与真实值区分）。
+    // 返回值：ok 表示解析成功；overflow 表示数字太大（当成 ULLONG_MAX）。
+    // 调用方已用 all_digits 校验过，不会有 invalid_argument。
     enum class NumParse { ok, overflow };
     auto parse_u64 = [](std::string_view s) -> std::pair<NumParse, unsigned long long> {
         unsigned long long v = 0;
@@ -136,12 +117,10 @@ struct ByteRange {
         // 溢出的 N 语义上「大于文件大小」-> 取整个文件，
         // 所以用 total_size 作为上界就够了（下面会夹紧）。
         unsigned long long n = (ns == NumParse::overflow) ? ~0ULL : n_raw;
-        // 文件是空的 -> 没有字节可给 -> 不可满足
+        // 文件是空的 -> 不可满足
         //
-        // 注意：下面 n 会被夹到 total_size，如果 total_size == 0，
-        // n 就变成 0 了 —— 此时不能再返回 valid，
-        // 否则会得到一个「长度 0 的合法范围」，
-        // 上层会发一个 Content-Range: bytes 0--1/0 这种非法响应。
+        // n 会被夹到 total_size；若 total_size == 0，n 变成 0，
+        // 此时返回 valid 会让上层发出非法的 Content-Range: bytes 0--1/0。
         if (total_size == 0) return out;
         if (n > total_size) n = total_size;
         out.offset = total_size - static_cast<size_t>(n);
@@ -171,15 +150,8 @@ struct ByteRange {
     }
 
     out.offset = static_cast<size_t>(start);
-    // end - start + 1 是 unsigned long long。
-    //
-    // ⚠️ 不能直接写 static_cast<size_t>(...)：
-    //    64 位下 size_t 与 unsigned long long 同宽，转换是恒等的，
-    //    GCC 会报 -Wuseless-cast；
-    //    32 位下才是真实收窄（那时才需要检查溢出）。
-    //
-    // 用一个 constexpr 辅助函数把两个宽度都覆盖掉：
-    // 64 位走恒等赋值（无转换），32 位走真实收窄。
+    // end - start + 1 是 unsigned long long：64 位下用 narrow_size 走恒等赋值
+    // （避免 -Wuseless-cast），32 位下才真实收窄。
     out.length = narrow_size(end - start + 1);
     out.valid = true;
     return out;
@@ -187,9 +159,8 @@ struct ByteRange {
 
 // 生成 Content-Range 的值：bytes START-END/TOTAL
 [[nodiscard]] inline std::string make_content_range(const ByteRange& r, size_t total_size) {
-    // 长度为 0 的范围会产生 "bytes 0--1/0" 这种非法头。
-    // 按 RFC 9110 §14.4，零长度范围本来就不可满足，
-    // 上层应该回 416 而不是 206。这里做个防御。
+    // 零长度范围不可满足（RFC 9110 §14.4），上层应回 416；
+    // 这里防御性地输出 "bytes */TOTAL"。
     std::string out = "bytes ";
     if (r.length == 0) {
         out += "*/";
@@ -219,7 +190,7 @@ struct ByteRange {
 }
 
 // If-None-Match 匹配（支持 * 和逗号分隔的列表）
-[[nodiscard]] inline bool if_none_match(std::string_view header, const std::string& etag) {
+[[nodiscard]] inline bool if_none_match(std::string_view header, std::string_view etag) {
     if (header.empty()) return false;
     if (header == "*") return true;
     std::string needle = normalize_etag(etag);
@@ -234,7 +205,7 @@ struct ByteRange {
 }
 
 // If-Range 匹配（只有强 ETag 精确匹配时才按 Range 处理）
-[[nodiscard]] inline bool if_range_ok(std::string_view header, const std::string& etag) {
+[[nodiscard]] inline bool if_range_ok(std::string_view header, std::string_view etag) {
     if (header.empty()) return true;
     // If-Range 必须是强 ETag（不能是 W/ 前缀）
     if (header.size() >= 2 && (header[0] == 'W' || header[0] == 'w')) return false;
@@ -263,24 +234,21 @@ struct ByteRange {
 // Content-Type 参数解析
 //
 // Content-Type 的结构（RFC 9110 §8.3）：
-//
 //   type "/" subtype *( OWS ";" OWS parameter )
 //   parameter = token "=" ( token / quoted-string )
 //
 // 例如：
 //   multipart/form-data; boundary=----WebKitFormBoundaryXYZ
 //   text/plain; charset="utf-8"
-//   application/json; charset=utf-8; foo=bar
 //
-// quoted-string 里的 ";" 不算分隔符 —— 所以不能简单地按 ';' 切。
+// quoted-string 里的 ";" 不算分隔符，不能简单按 ';' 切。
 // ===========================================================================
 
 // 取 Content-Type 的 media type（去掉所有参数）。
 //
 //   "text/plain; charset=utf-8"  ->  "text/plain"
 //
-// 大小写保留 —— media type 本来就大小写不敏感，
-// 需要比较时请用 iequals()。
+// media type 大小写不敏感，需要比较时请用 iequals()。
 [[nodiscard]] inline std::string_view content_type_media(std::string_view ct) {
     size_t semi = ct.find(';');
     if (semi == std::string_view::npos) return ct;
@@ -293,11 +261,12 @@ struct ByteRange {
     return iequals(content_type_media(ct), token);
 }
 
-// 是否 JSON 媒体类型：application/json | text/json | *+json（RFC 9110 §8.5.2）。
+// Expect: 100-continue 的值判断（大小写不敏感）。
 [[nodiscard]] inline bool expect_continue_value(std::string_view v) {
     return istarts_with(v, "100-continue");
 }
 
+// 是否 JSON 媒体类型：application/json | text/json | *+json（RFC 9110 §8.5.2）。
 [[nodiscard]] inline bool content_type_is_json(std::string_view ct) {
     std::string_view mt = content_type_media(ct);
     if (mt.size() < 5) return false;
@@ -305,29 +274,29 @@ struct ByteRange {
     return mt.size() > 5 && iequals(mt.substr(mt.size() - 5), "+json");
 }
 
-// 取 Content-Type 的某个参数值。
+// 取 Content-Type 的某个参数值（参数名大小写不敏感）。
 //
 //   content_type_param("text/plain; charset=utf-8", "charset")  ->  "utf-8"
 //   content_type_param("multipart/form-data; boundary=\"a;b\"", "boundary")
 //                                                              ->  "a;b"
 //
-// 参数名**大小写不敏感**（RFC 9110 §8.3.1）。
 // 找不到返回空字符串。
 //
-// ⚠️ **返回类型是 std::string，不是 std::string_view** ——
-//
-//   原因是「quoted-string 去转义」这条路径需要**分配**：
-//     boundary="a\"b"  ->  a"b   （反斜杠要去掉）
-//
-//   如果返回 string_view，就只能返回指向**局部 std::string** 的 view ——
-//   函数返回后那个 string 立刻析构，view 悬垂（UB）。
-//
-//   这不是理论问题：GCC 优化下可能「看起来正常」，
-//   但换编译器/分配器（Clang + ASan）就会读到垃圾数据。
-//   tests/dangling_view_test.cpp 就是专门锁这个的。
-//
-//   不含转义符时（「绝大多数情况」）std::string 是 SSO 的，
-//   没有堆分配 —— 性能影响可以忽略。
+// 返回 std::string 而不是 string_view：quoted-string 去转义需要分配，
+// 返回 view 会指向局部 string（悬垂）。
+// 不含转义符时 std::string 走 SSO，无堆分配。
+// quoted-string 去转义：无反斜杠时零额外分配（SSO），有则分配新串。
+[[nodiscard]] inline std::string unescape_quoted_value(std::string_view value) {
+    if (value.find('\\') == std::string_view::npos) return std::string(value);
+    std::string out;
+    out.reserve(value.size());
+    for (size_t k = 0; k < value.size(); ++k) {
+        if (value[k] == '\\' && k + 1 < value.size()) ++k;
+        out += value[k];
+    }
+    return out;
+}
+
 [[nodiscard]] inline std::string content_type_param(std::string_view ct,
                                            std::string_view name) {
     // 跳过 media type 和它后面的 ';'（如果第一个 ';' 之前就是 name，不匹配）
@@ -383,27 +352,10 @@ struct ByteRange {
         }
 
         if (key.size() == name.size() && iequals(key, name)) {
-            // quoted-string 要**去掉转义**（RFC 9110 §8.3.1）
-            //
-            //   quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
-            //   quoted-pair   = "\" ( HTAB / SP / VCHAR / obs-text )
-            //
-            // 之前只是跳过反斜杠，返回的值里还留着 "\" ——
-            //   boundary="a\"b"  ->  返回 a\"b（应该是 a"b）
-            //
-            // 只有含反斜杠时才需要额外分配（绝大多数情况不用）。
-            if (value.find('\\') == std::string_view::npos) {
-                return std::string(value);
-            }
-            std::string unescaped;
-            unescaped.reserve(value.size());
-            for (size_t k = 0; k < value.size(); ++k) {
-                if (value[k] == '\\' && k + 1 < value.size()) {
-                    ++k;   // 跳过转义符，取下一个字符的字面值
-                }
-                unescaped += value[k];
-            }
-            return unescaped;
+            // quoted-string 要去掉转义（RFC 9110 §8.3.1）：
+            //   quoted-pair = "\" ( HTAB / SP / VCHAR / obs-text )
+            // boundary="a\"b" 应返回 a"b，而不是 a\"b。
+            return unescape_quoted_value(value);
         }
 
         // 找下一个 ';'
@@ -419,14 +371,10 @@ struct ByteRange {
 //   content_type_boundary("multipart/form-data; boundary=XYZ")  ->  "XYZ"
 //
 // 找不到 / 没给 boundary 时返回空字符串。
-//
-// ⚠️ 返回 std::string（不是 string_view）——
-//    原因见 content_type_param() 的说明：
-//    「去转义」那条路径需要分配，返回 view 会悬垂。
+// 返回 std::string 的原因见 content_type_param()。
 [[nodiscard]] inline std::string header_param_value(std::string_view header,
                                                     std::string_view param) {
-    // 参数名大小写不敏感（旧实现与 content_type_param 一致），且允许
-    // `name = value` 这种 '=' 两侧带 OWS 的写法 —— 不能只找字面 "name="。
+    // 参数名大小写不敏感，且允许 `name = value`（'=' 两侧带 OWS）的写法。
     size_t search_from = 0;
     while (true) {
         size_t pos = std::string_view::npos;
@@ -463,15 +411,7 @@ struct ByteRange {
                 ++pos;
             }
             if (end == std::string_view::npos) return {};
-            std::string_view raw = header.substr(val_start, end - val_start);
-            if (raw.find('\\') == std::string_view::npos) return std::string(raw);
-            std::string un;
-            un.reserve(raw.size());
-            for (size_t k = 0; k < raw.size(); ++k) {
-                if (raw[k] == '\\' && k + 1 < raw.size()) ++k;
-                un += raw[k];
-            }
-            return un;
+            return unescape_quoted_value(header.substr(val_start, end - val_start));
         }
         size_t end = header.find(';', pos);
         if (end == std::string_view::npos) end = header.size();
@@ -490,26 +430,21 @@ struct ByteRange {
 //
 //   content_type_charset("text/plain; charset=UTF-8")  ->  "UTF-8"
 //
-// ⚠️ 返回 std::string（不是 string_view）——
-//    原因见 content_type_param() 的说明：
-//    「去转义」那条路径需要分配，返回 view 会悬垂。
+// 返回 std::string 的原因见 content_type_param()。
 [[nodiscard]] inline std::string content_type_charset(std::string_view ct) {
     return content_type_param(ct, "charset");
 }
 
 // ===========================================================================
 // Content-Encoding（RFC 9110 §8.4）
-//
 // ===========================================================================
 
-// Content-Encoding 可以是**编码列表**（从外到内）：
+// Content-Encoding 可以是编码列表（从外到内）：
 //
 //   Content-Encoding: gzip
 //   Content-Encoding: gzip, br      <- 先 gzip 再 br
 //
-// 解压顺序是**逆序**：先解 br，再解 gzip。
-//
-// 解析结果：
+// 解压顺序是逆序：先解 br，再解 gzip。
 struct ContentEncodings {
     // 从外到内（比如 {"gzip", "br"} 表示先 gzip 后 br）
     std::vector<std::string_view> codings;
@@ -526,17 +461,14 @@ struct ContentEncodings {
     }
 };
 
-// 解析 Content-Encoding 头。
+// 解析 Content-Encoding 头（逗号分隔，每项前后可有 OWS）。
 //
 //   parse_content_encoding("gzip, br")  ->  {"gzip", "br"}
-//   parse_content_encoding("GZIP")      ->  {"GZIP"}（原样保留大小写）
+//   parse_content_encoding("GZIP")      ->  {"GZIP"}（保留原大小写）
 //   parse_content_encoding("identity")  ->  {"identity"}
 //   parse_content_encoding("")          ->  {}
 //
-// 解析规则（RFC 9110 §8.4.1）：
-//   * 用逗号分隔
-//   * 每项前后可以有 OWS（可选空白）
-//   * 重复的编码项保留（不合并）—— 因为「gzip, gzip」是合法的两层
+// 重复的编码项保留（"gzip, gzip" 是合法的两层）。
 [[nodiscard]] inline ContentEncodings parse_content_encoding(std::string_view ce) {
     ContentEncodings out;
     size_t i = 0;

@@ -3,31 +3,14 @@
 #ifndef MWS_MOD_LOGGER
 #define MWS_MOD_LOGGER
 // ===========================================================================
-// logger.hpp —— 一个参考 spdlog 的极简单文件 C++20 日志库
+// logger.hpp —— header-only C++20 日志库（基于 std::format）
 //
-// 设计目标：
-//   * 单文件 header-only，只依赖 C++20 标准库（std::format）
-//   * 用法尽量短：lg::init("app.log"); LOG_INFO("x={}", x);
-//   * 不追求高性能，全程加锁，简单可读
+//   lg::init("logs/app.log");   // 控制台 + 文件（默认 5MB x 3 滚动）
+//   LOG_INFO("hello {}", "world");
 //
-// 功能：
-//   * 日志等级：trace / debug / info / warn / error / critical / off
-//   * sink：控制台（彩色）/ stderr / 文件（追加）/ 按大小滚动 / 按天 / 按小时
-//   * 每个 sink 可单独设置等级过滤
-//   * 可配置 pattern（时间 / 等级 / logger 名 / 源码位置 / 线程 / 消息）
-//   * 多个具名 logger + 一个默认 logger
-//   * 线程安全；宏会自动带上 __FILE__ / __LINE__ / __func__
-//   * 格式化失败不会让业务崩溃
-//
-// 快速上手：
-//   #include "logger.hpp"
-//
-//   int main() {
-//       lg::init("logs/app.log");          // 控制台 + 文件（默认 5MB x 3 滚动）
-//       LOG_INFO("hello {}", "world");
-//       LOG_ERROR("open {} failed", "a.conf");
-//       lg::flush();
-//   }
+// 等级 trace/debug/info/warn/error/critical/off；sink 支持控制台（彩色）、
+// stderr、文件（按大小/按天/按小时滚动），每个 sink 可单独过滤等级；
+// pattern 可配置；宏自动带上 __FILE__ / __LINE__ / __func__。
 // ===========================================================================
 
 #include <algorithm>
@@ -89,10 +72,7 @@ inline constexpr std::string_view level_short_names[] = {"T", "D", "I", "W", "E"
 }  // namespace detail
 
 inline std::string_view to_string(level lv) noexcept {
-    // ⭐ std::to_underlying 给出**精确的**底层类型（level : int -> int），
-    //    再隐式转成 size_t 做下标。
-    //    原来写 static_cast<std::size_t>(lv) 把「下标类型」硬编码进转换里，
-    //    读起来像是「level 本来就是 size_t」，容易误解。
+    // to_underlying 保留 level 的精确底层类型，再转 size_t 作下标。
     auto i = static_cast<std::size_t>(std::to_underlying(lv));
     return i < 7 ? detail::level_names[i] : std::string_view{"?"};
 }
@@ -127,44 +107,14 @@ inline level level_from_string(std::string_view s, level fallback = level::info)
 
 // ---------------------------------------------------------------------------
 // 源码位置（宏会自动填充）
-//
-// 生命期约定：source_loc 存的是 string_view，不拥有内存。
-// 同步模式下写完即返回，怎么传都安全；
-// **异步模式下消息会先在队列里排队**，loc 引用的内存必须活到队列排空。
-// LOG_* 系列宏用 __FILE__ / __func__（静态存储期）填充，永远安全；
-// 只有手写 source_loc 且引用了局部变量 + 开了异步，才需要自己保证生命期.
-//
-// ⚠️ 为什么用 std::source_location 而不是自己写结构体：
-//
-//    C++20 的 std::source_location 就是干这个的（file_name / line /
-//    function_name），而且是**标准**类型 ——
-//    用户可以传它、可以从自己的库里拿它、可以和别的框架互通。
-//
-//    以前这里自己写了一个一模一样的 struct，
-//    等于在标准库之外又造了一个轮子：
-//      * function_name() 返回的是**完整签名**（"void f()"），
-//        而 __func__ 返回的是**短名**（"f"）—— 两者输出不一样。
-//        这里保留短名（和旧行为一致），见 function_name()。
-//
-//    现在 source_loc 直接就是 std::source_location 的别名，
-//    生命期语义（指向静态存储期）也完全一致 —— 都是不拥有内存的视图。
 // ---------------------------------------------------------------------------
 
-// 源码位置 —— 直接用标准类型。
-//
-// ⚠️ 生命期：std::source_location 持有的是**静态存储期**的字符串
-//    （编译器生成的 __FILE__ 常量等），所以它和旧版一样是「不拥有内存」的视图，
-//    可以安全地跨线程传递、放进队列。
+// 不拥有内存的视图：异步模式下消息会排队，loc 引用的内存必须活到队列排空。
+// LOG_* 宏用静态存储期的 __FILE__ / __func__ 填充，永远安全。
 using source_loc = std::source_location;
 
-// 取「短函数名」（"f" 而不是 "void f()"）。
-//
-// std::source_location::function_name() 返回完整签名，
-// 但日志里通常只想要函数名 —— 所以这里截取到第一个 '(' 之前。
-//
-// 顶层函数 "main" -> "main"
-// 成员函数 "Foo::bar" -> "Foo::bar"
-// 模板 "void f<int>(int)" -> "f<int>"
+// 取短函数名：function_name() 返回完整签名，日志只要 "f" / "Foo::bar" /
+// "f<int>"，截到第一个 '(' 之前。
 [[nodiscard]] inline std::string_view short_function_name(std::string_view full) noexcept {
     auto paren = full.find('(');
     if (paren == std::string_view::npos) return full;
@@ -194,26 +144,17 @@ struct time_fields {
     int year, mon, day, hour, min, sec, ms;
 };
 
-// 时间戳是否有效。
-//
-// 用 year == 0 作为"无效"哨兵，而不是加一个 bool 字段。
-// 原因：time_fields 会被整体拷贝（同步路径传参、异步路径塞进 log_msg），
-// 多一个 bool 会把结构体从 28 字节撑到 32 字节，热路径上实测差 ~19ns。
-// 而合法年份永远不是 0，用它当哨兵既省字节又不会误判。
+// 时间戳是否有效：year == 0 是"无效"哨兵（合法年份不会是 0），
+// 比额外的 bool 字段更省空间。
 inline bool time_valid(const time_fields& t) noexcept { return t.year != 0; }
 
-// localtime_s/localtime_r 是纯函数：同一个 time_t 永远得到同样的 tm。
-// 但它并不便宜（要读时区、处理夏令时），实测占 now_fields() 的一半耗时。
+// localtime 不便宜（读时区、夏令时），而高频日志大量落在同一秒内，
+// 所以按秒缓存结果。
 //
-// 高频日志时大量消息落在同一秒内，所以把上次的结果缓存起来，
-// 只有跨秒时才真正调用一次 localtime。
-//
-// 实现要点：**缓存必须是命名空间作用域的 inline thread_local**。
-// 写成函数内的 "static thread_local" 会有一次线程安全初始化守卫检查
-// （每次调用都要走一遍原子/锁），实测反而比重算还慢（51ns -> 143ns）。
-// 放到命名空间作用域后没有守卫，实测 51ns -> 33ns。
+// 缓存必须是命名空间作用域的 inline thread_local：函数内的
+// static thread_local 每次调用都要过一遍初始化守卫，反而更慢。
 struct time_cache {
-    // 哨兵值 -1：合法的时间戳不会是 -1，所以绝不会误判成"命中缓存"
+    // -1 哨兵：合法时间戳不会是 -1
     std::time_t sec = static_cast<std::time_t>(-1);
     int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
 };
@@ -249,34 +190,28 @@ inline std::string_view basename(std::string_view path) {
     return pos == std::string_view::npos ? path : path.substr(pos + 1);
 }
 
-// Windows 的路径长度限制（MAX_PATH = 260）。
-//
-// 超过之后普通的 Win32 API 就会失败（错误码 206 = ERROR_FILENAME_EXCED_RANGE）。
-// 解法是给绝对路径加上 "\\?\" 前缀，它会绕过长度检查（路径必须是绝对路径、
-// 且不能含 ".." 等相对成分）。
-//
-// 这里只在**确实超长**时才加前缀 —— 否则会改变路径语义，
-// 而且 "\\?\" 路径不能被相对路径解析。
-inline std::string apply_long_path_prefix(const std::string& path) {
+// Windows MAX_PATH = 260：超长路径要加 "\\?\" 前缀才能被 Win32 API 接受
+// （必须是绝对路径、不含 ".."）。只在确实超长时才加，避免改变路径语义。
+inline std::string apply_long_path_prefix(std::string_view path) {
 #ifdef _WIN32
     constexpr std::size_t kMaxPath = 260;
-    if (path.size() < kMaxPath) return path;
-    if (path.rfind("\\\\?\\", 0) == 0) return path;   // 已经加过了
+    if (path.size() < kMaxPath) return std::string(path);
+    if (path.rfind("\\\\?\\", 0) == 0) return std::string(path);   // 已经加过了
 
     std::error_code ec;
     auto abs = std::filesystem::absolute(std::filesystem::path(path), ec);
-    if (ec) return path;
+    if (ec) return std::string(path);
     std::string s = abs.string();
     if (s.rfind("\\\\?\\", 0) == 0) return s;
     // "\\?\C:\..." —— 去掉路径分隔符的归一化由 absolute 完成
     return "\\\\?\\" + s;
 #else
     (void)path;
-    return path;
+    return std::string(path);
 #endif
 }
 
-inline void ensure_parent_dir(const std::string& path) {
+inline void ensure_parent_dir(std::string_view path) {
     std::filesystem::path p(path);
     if (!p.has_parent_path()) return;
     std::error_code ec;
@@ -285,19 +220,16 @@ inline void ensure_parent_dir(const std::string& path) {
         std::filesystem::path(apply_long_path_prefix(p.parent_path().string())), ec);
 }
 
-// 生成一个**不与已有文件冲突**的归档名。
-//
-// 场景：进程重启后跨越了同一个周期，归档名 a.log.2026-10-27 已经存在。
-// 直接 rename 会覆盖旧归档（丢掉上一轮的数据），所以要追加序号：
-//   a.log.2026-10-27 -> a.log.2026-10-27.1 -> a.log.2026-10-27.2 ...
-inline std::string unique_archive_name(const std::string& path, const std::string& tag) {
-    std::string candidate = path + "." + tag;
+// 生成不与已有文件冲突的归档名（a.log.TAG -> a.log.TAG.1 -> ...）：
+// 进程重启跨越同一周期时，直接 rename 会覆盖旧归档丢掉数据。
+inline std::string unique_archive_name(std::string_view path, std::string_view tag) {
+    std::string candidate = std::string(path) + "." + std::string(tag);
     // 存在性检查也要用长路径形式，否则超长路径下永远认为"不存在"
     if (!std::filesystem::exists(
             std::filesystem::path(apply_long_path_prefix(candidate))))
         return candidate;
     for (int i = 1; i <= 1000; ++i) {
-        candidate = path + "." + tag + "." + std::to_string(i);
+        candidate = std::string(path) + "." + std::string(tag) + "." + std::to_string(i);
         if (!std::filesystem::exists(
                 std::filesystem::path(apply_long_path_prefix(candidate))))
             return candidate;
@@ -321,18 +253,12 @@ inline bool stderr_is_tty() noexcept {
 #endif
 }
 
-// 抓取当前的操作系统的错误码。
+// 当前系统错误码。
 //
-// **必须在失败的那一行之后立刻调用** —— GetLastError()/errno
-// 是「最后一次失败的系统调用」留下的值，
-// 中间任何一次系统调用（fprintf、字符串分配、文件操作……）
-// 都可能把它覆盖掉。
-//
-// 之前 file_sink 报告打开失败时是在 fprintf 之后才取错误码，
-// 拿到的经常是毫不相干的值（比如 0，或者「文件不存在」）。
+// 必须在失败的那一行之后立刻调用：GetLastError()/errno 是「最后一次失败」
+// 的残留值，中间任何系统调用（fprintf、分配、文件操作）都可能覆盖它。
 inline unsigned long last_os_error() noexcept {
 #ifdef _WIN32
-    // GetLastError() 返回 DWORD（在 Windows 上就是 unsigned long），无需转换。
     return ::GetLastError();
 #else
     return static_cast<unsigned long>(errno);
@@ -351,14 +277,8 @@ inline const char* ansi_color(level lv) noexcept {
     }
 }
 
-// 拼成一次 write 调用，减少对 FILE 内部锁的争用
-//
-// 关键点：整行必须**一次 fwrite 写完**。
-// FILE* 的内部锁只保护单次 fwrite 调用，如果正文和换行分两次写，
-// 两个线程并发写 stdout 时就会出现"消息A + 消息B + 换行A + 换行B"的交错。
-//
-// 常见日志行（<= 512 字节）用**栈上缓冲**拼好再一次写出，零堆分配；
-// 只有超长行才落到堆上。
+// 把整行（含换行）拼好后一次 fwrite 写出：FILE* 的内部锁只保护单次调用，
+// 分两次写会让并发输出交错。常见行（< 512 字节）走栈上缓冲，零堆分配。
 inline void write_line(std::FILE* f, std::string_view msg) {
     constexpr std::size_t kStackBuf = 512;
 
@@ -377,7 +297,7 @@ inline void write_line(std::FILE* f, std::string_view msg) {
         return;
     }
 
-    // 慢路径：超长行，拼到堆上再一次写出（保持整行原子性）
+    // 慢路径：超长行拼到堆上，同样一次写出
     std::string line;
     line.reserve(msg.size() + 1);
     line += msg;
@@ -447,21 +367,13 @@ inline std::vector<segment> parse_pattern(std::string_view p) {
         if (p[i] == '-') {
             left = true;
             if (++i >= p.size()) {
-                // 结尾孤立的 "%-"：当作字面量保留。
-                // 注意与上面的"结尾孤立 %"保持一致（都是保留），
-                // 否则用户打错一个字符，输出就悄悄少一块，很难排查。
+                // 结尾孤立的 "%-"：保留为字面量，与孤立 "%" 的行为一致。
                 lit += "%-";
                 break;
             }
         }
-        // 宽度累加要防两件事：
-        //   1. 有符号溢出（"%" + 20 位数字 + "v"）—— 那是 UB，
-        //      -O2 下编译器可以基于"不会溢出"做任意假设；
-        //   2. 巨额分配 —— "%2147483647v" 会让 out 预留 2GB。
-        //
-        // 日志的 pattern 是写死的常量，宽度超过几百毫无意义。
-        // 这里把上限压到 kMaxWidth，超出的部分直接忽略（不报错、不崩溃），
-        // 既消除 UB，也避免一个打错的 pattern 把进程内存吃光。
+        // 宽度封顶 kMaxWidth：防止有符号溢出（UB）和巨额分配，
+        // 超出部分直接忽略，不报错。
         constexpr int kMaxWidth = 4096;
         while (i < p.size() && p[i] >= '0' && p[i] <= '9') {
             if (width <= kMaxWidth) width = width * 10 + (p[i] - '0');
@@ -469,8 +381,7 @@ inline std::vector<segment> parse_pattern(std::string_view p) {
         }
         if (width > kMaxWidth) width = kMaxWidth;
         if (i >= p.size()) {
-            // "%" + 宽度修饰消化到了字符串结尾（例如 "abc%5"）：
-            // 同样当字面量保留，与上面的"结尾孤立 %"、"结尾孤立 %-"一致。
+            // "abc%5"：宽度修饰吞到结尾，同样保留为字面量。
             lit += '%';
             lit.append(p.substr(width_begin, i - width_begin));
             break;
@@ -498,9 +409,7 @@ inline std::vector<segment> parse_pattern(std::string_view p) {
             case '$': k = tok::color_end;  break;
             case '%': lit += '%'; continue;
             default:
-                // 未知占位符：原样保留（包括宽度修饰）。
-                // 例如 "%5Q" 输出 "%5Q"，而不是静默吞掉 "%5" 只剩 "%Q"。
-                // 宁可输出怪东西，也不要悄悄吃掉用户的内容 ——
+                // 未知占位符原样保留（含宽度修饰）："%5Q" 输出 "%5Q"，
                 // 静默丢失比明显错误更难排查。
                 lit += '%';
                 lit.append(p.substr(width_begin, i - width_begin));
@@ -548,12 +457,8 @@ inline void append_number(std::string& out, long long v, int min_width, char fil
 
 inline void append_two(std::string& out, int v) { append_number(out, v, 2); }
 
-// 线程编号：给每个线程分配一个递增的小整数（1, 2, 3...）。
-//
-// 比 std::hash<std::thread::id> 好在：
-//   * 是正数，负的 hash 值看起来像错误码
-//   * 短，日志更紧凑
-//   * 同一进程内稳定（跨进程可能重复，但日志本来就只在单进程内有意义）
+// 线程编号：每线程一个递增的小整数（1, 2, 3...），比 hash<thread::id>
+// 更短且恒为正。仅在同一进程内稳定。
 inline unsigned long thread_number() {
     thread_local unsigned long n = 0;
     static std::atomic<unsigned long> counter{0};
@@ -561,30 +466,19 @@ inline unsigned long thread_number() {
     return n;
 }
 
-// 把 pattern 渲染的结果**追加到 out 末尾**。
-//
-// 为什么是"追加"而不是"返回新字符串"：
-// 热路径上每条日志都要渲染一次，如果每次都新建 std::string，
-// 就要付一次堆分配（实测 ~42ns，占同步热路径 135ns 的三成）。
-// 改成往调用方提供的缓冲里追加，调用方可以复用同一块内存
-// （clear() 不释放已分配的容量），分配成本就摊薄到接近 0。
-//
-// out 会被先 clear() 再写入 —— 传入的缓冲只当 scratch 用。
+// 把 pattern 渲染结果写入 out（先 clear()，只当 scratch 用）。
+// 用调用方复用的缓冲而不是返回新 string，是为了在热路径上避免堆分配。
 inline void format_pattern_into(std::string& out, const std::vector<segment>& segs,
                                 const time_fields& t, level lv,
                                 std::string_view name, std::string_view file,
                                 int line, std::string_view func,
                                 std::string_view msg, bool color) {
     out.clear();
-    // 预留一点空间，避免 append 时反复扩容。
-    // 但别预留太多：短消息本来能放进 SSO（15 字节），
-    // 强行 reserve 会把本来零分配的短消息变成一次堆分配。
+    // 只按需预留：reserve 太多会把本可走 SSO 的短消息变成一次堆分配。
     const std::size_t want = msg.size() + 64;
     if (out.capacity() < want) out.reserve(want);
 
-    // 多个宽占位符会叠加（"%4096v%4096v%4096v..."），
-    // 极端 pattern 仍可能拼出很大的字符串。这里设一个总长度上限，
-    // 超出就停止追加 —— 日志行被截断总好过把进程内存吃光。
+    // 总长度上限：多个宽占位符叠加仍可能拼出巨大字符串，截断好过吃光内存。
     constexpr std::size_t kMaxLine = 1u << 20;  // 1MB
     auto full = [&] { return out.size() >= kMaxLine; };
 
@@ -611,11 +505,8 @@ inline void format_pattern_into(std::string& out, const std::vector<segment>& se
             case tok::name:      append_padded(out, name, s.left_pad, s.width); break;
             case tok::msg:       append_padded(out, msg, s.left_pad, s.width); break;
             case tok::file:      append_padded(out, file, s.left_pad, s.width); break;
-            // 行号为 0 表示"没有源码位置"（直接调 logger 方法时）：
-            // 用 "-" 占位，避免出现 ":0" 这种误导性输出。
-            // 注意与 write_locked_ 里 file 的 "-" 占位保持一致。
-            // 宽度同样生效（例如 "%5!" 无位置时输出 "    -"），
-            // 与其他占位符的宽度语义统一。
+            // 行号 <= 0 表示没有源码位置：用 "-" 占位（与 file 的占位一致），
+            // 宽度语义与其他占位符相同。
             case tok::line:
                 if (line <= 0) {
                     append_padded(out, "-", s.left_pad, s.width);
@@ -666,7 +557,7 @@ inline const std::string& dash() {
 //   bool ok = std::filesystem::exists(std::filesystem::path(lg::long_path(p)));
 //
 // 非 Windows 平台原样返回。
-inline std::string long_path(const std::string& path) {
+inline std::string long_path(std::string_view path) {
     return detail::apply_long_path_prefix(path);
 }
 
@@ -677,11 +568,8 @@ class pattern_formatter {
 public:
     explicit pattern_formatter(std::string_view pattern)
         : pattern_(pattern), segs_(detail::parse_pattern(pattern)) {
-        // pattern 里有没有时间占位符？没有的话就不必采集时间戳。
-        //
-        // now_fields() 要调 system_clock::now() + 时区换算，
-        // 哪怕 pattern 只有 "%v"（纯消息），这笔开销也要照付。
-        // 统计一次，之后每条日志都能省掉。
+        // 统计一次 pattern 里有没有时间占位符，之后每条日志都能省掉
+        // now_fields() 的时钟读取 + 时区换算。
         for (const auto& s : segs_) {
             switch (s.kind) {
                 case detail::tok::year:
@@ -734,13 +622,8 @@ class sink {
 public:
     virtual ~sink() = default;
 
-    // 该 sink 的等级过滤（低于此等级不写入）；默认全部接收
-    //
-    // ⭐ 用 std::to_underlying 而不是 static_cast<int>：
-    //    to_underlying 返回**精确的** underlying type（这里是 int），
-    //    而 static_cast<int> 把目标类型硬编码成 int ——
-    //    万一以后 level 的底层类型变了（比如改成 uint8_t 省内存），
-    //    static_cast<int> 会静默截断/扩宽，to_underlying 不会。
+    // 该 sink 的等级过滤（低于此等级不写入）；默认全部接收。
+    // 用 to_underlying 而非 static_cast<int>：底层类型变化时不会静默截断。
     void set_level(level lv) noexcept {
         store_level_(std::to_underlying(lv));
     }
@@ -764,22 +647,14 @@ public:
 protected:
     // 子类构造时直接给出等级。
     //
-    // 注意：不要在外部通过基类指针调用 set_level()——GCC 16.x 在 -O2/-O3 下
-    // 会把 make_shared 出来的多态对象内联进调用点，随后错误地认为 atomic
-    // store 的目标地址为 0，报 -Wstringop-overflow 误报
-    // （"destination object is likely at address zero"）。
-    // 在构造期设好等级即可完全避开这个问题。
+    // 不要在外部通过基类指针调用 set_level()：GCC 16.x 在 -O2/-O3 下会
+    // 误报 -Wstringop-overflow（atomic store 目标被推断为地址 0）。
     explicit sink(level lv = level::trace) noexcept
         : level_(std::to_underlying(lv)) {}
 
-    // 写锁：保护 sink 内部的可变状态（文件句柄、字节计数等）。
-    //
-    // 为什么需要：logger 各自有锁，但**同一个 sink 可能被多个 logger 共享**
-    // （比如给两个模块共用一个文件）。这时两个 logger 的锁互不相关，
-    // 底层 ofstream 会被并发写入，导致行内容交错、甚至崩溃。
-    // 所以 sink 内部必须自己再上一把锁。
-    //
-    // 用 std::recursive_mutex 是为了容忍"写入过程中回调 flush"之类的嵌套调用。
+    // 写锁：同一个 sink 可能被多个 logger 共享，各自的锁互不相关，
+    // 所以 sink 内部必须自己加锁保护文件句柄、字节计数等状态。
+    // 用递归锁以容忍写入过程中回调 flush 之类的嵌套调用。
     mutable std::recursive_mutex write_mtx_;
 
 private:
@@ -810,15 +685,8 @@ public:
     std::string_view name() const override { return "console"; }
 
     void log(level, std::string_view msg) override {
-        // 必须加锁：
-        //   stdout/stderr 是**进程级共享**的 FILE*。
-        //   即使每个 logger 各有自己的锁，
-        //   两个 logger 同时写 stdout 仍然会交错
-        //   （表现为一行的前半段和另一行的前半段拼在一起）。
-        //
-        //   FILE* 内部的锁只保证**单次 fwrite 调用**不被撕裂，
-        //   不保证「不同 logger 的两次 fwrite 之间不穿插」。
-        //   所以这里用 sink 自带的 write_mtx_ 把整行写入包起来。
+        // stdout 是进程级共享的 FILE*：内部锁只保证单次 fwrite 不撕裂，
+        // 不保证不同 logger 的写入不穿插，所以整行写入要包在 write_mtx_ 里。
         std::lock_guard<std::recursive_mutex> lk(write_mtx_);
         detail::write_line(stdout, msg);
     }
@@ -847,7 +715,7 @@ public:
     std::string_view name() const override { return "stderr"; }
 
     void log(level, std::string_view msg) override {
-        // 同 console_sink：stderr 也是进程级共享的 FILE*，必须加锁。
+        // 同 console_sink：stderr 也是进程级共享的 FILE*。
         std::lock_guard<std::recursive_mutex> lk(write_mtx_);
         detail::write_line(stderr, msg);
     }
@@ -872,23 +740,19 @@ public:
     std::string_view name() const override { return "file"; }
 
     void log(level, std::string_view msg) override {
-        // 锁住整个"写 + 计数 + 滚动"过程：
-        // 同一个 sink 被多个 logger 共享时，这把锁保证不会写交错。
+        // 锁住整个"写 + 计数 + 滚动"过程，防止共享 sink 的并发写交错。
         std::lock_guard<std::recursive_mutex> lk(write_mtx_);
         if (!file_.is_open()) {
-            // 文件没打开（打开时失败，或滚动后没能重开）。
-            // 错误码在**这里**抓已经晚了（open_() 里那次失败早过去了），
-            // 但 open_warned_ 会保证只报一次 ——
-            // 真正有用的错误码在 open_() 失败时就报掉了。
+            // 文件没打开（打开失败或滚动后未能重开）。这里抓到的错误码
+            // 已不可靠，但 open_warned_ 保证只报一次；真正有用的错误码
+            // 在 open_() 失败时已经报过。
             report_open_failure_(detail::last_os_error());
             return;
         }
         file_.write(msg.data(), static_cast<std::streamsize>(msg.size()));
         file_.put('\n');
         if (!file_) {  // 磁盘满 / 句柄失效等
-            // **先抓错误码，再做别的**：
-            // file_.clear() 只是重置流状态，不会改错误码，
-            // 但保险起见先把码抓住（fprintf 可能覆盖）。
+            // 先抓错误码再做别的：后续操作可能覆盖它。
             const unsigned long os_error = detail::last_os_error();
             file_.clear();
             report_write_failure_(os_error);
@@ -916,20 +780,14 @@ protected:
         size_ = 0;
         if (truncate || !file_.is_open()) {
             if (!file_.is_open()) {
-                // **立刻**抓取错误码 —— 不能等到 report_open_failure_ 里再取。
-                //
-                // 原因：GetLastError()/errno 是「最后一次失败」的残留值，
-                // 中间任何一次系统调用（甚至一次 fprintf）都会把它冲掉。
-                // 这里 report_open_failure_() 内部还要先 fprintf 路径，
-                // 等跑到取错误码那行时，拿到的已经是不相干的值了 ——
-                // 排障时看到 "(error=0)" 或者 "(error=2)"（文件不存在）
-                // 会把人带偏。
+                // 必须在失败现场立刻抓错误码：report_open_failure_ 内部的
+                // fprintf 会覆盖 GetLastError()/errno。
                 report_open_failure_(detail::last_os_error());
             }
             return;
         }
-        // 追加模式：size_ 必须反映已存在的文件大小，否则滚动阈值会算错
-        // 注意：也要用长路径形式，否则超长路径下 file_size 会失败
+        // 追加模式：size_ 必须反映已有文件大小，否则滚动阈值会算错
+        // （用长路径形式，否则超长路径下 file_size 会失败）
         std::error_code ec;
         auto sz = std::filesystem::file_size(open_path, ec);
         if (!ec) size_ = static_cast<std::size_t>(sz);
@@ -945,17 +803,13 @@ protected:
 private:
     // 报告打开失败。
     //
-    // os_error 由调用方**在失败现场**抓取 —— 不能在这里再取 GetLastError()：
-    // 中间的 fprintf / 字符串操作都可能覆盖它。
+    // os_error 必须由调用方在失败现场抓取（这里的 fprintf 会覆盖
+    // GetLastError()/errno）。
     void report_open_failure_(unsigned long os_error) {
         if (open_warned_) return;
         open_warned_ = true;
-        // 带上系统错误码，方便区分原因：
-        //   2  = 文件不存在（父目录创建失败）
-        //   5  = 拒绝访问（权限不足）
-        //   3  = 路径未找到
-        //   206 = 路径过长（Windows MAX_PATH）
-        //   39  = 目录不是空目录
+        // 常见错误码：2 文件不存在 / 3 路径未找到 / 5 拒绝访问 /
+        //             39 不是目录 / 206 路径过长
         std::fprintf(stderr, "[logger] cannot open log file: %s", path_.c_str());
         std::fprintf(stderr, " (error=%lu)", os_error);
         std::fprintf(stderr, "\n");
@@ -1000,13 +854,11 @@ private:
             return;
         }
 
-        // 从最旧的开始腾位置：删除 .N-1，其余依次后移，最后 a.log -> a.log.1
+        // 从最旧的开始腾位置，最后 a.log -> a.log.1。
         //
-        // 注意：Windows 的 std::filesystem::rename **不会覆盖已存在的目标**
-        // （POSIX 的 rename 会）。所以每次后移前必须先删掉目标文件，
-        // 否则 rename 失败会导致归档顺序错乱、日志内容颠倒。
-        //
-        // 所有路径操作都要用长路径形式，否则超长路径下会失败。
+        // Windows 的 rename 不会覆盖已存在的目标（POSIX 会），
+        // 所以每次后移前必须先删除目标，否则归档顺序会错乱。
+        // 所有路径操作都用长路径形式。
         auto lp = [](const std::string& p) { return detail::apply_long_path_prefix(p); };
 
         std::error_code ec;
@@ -1056,11 +908,8 @@ public:
 
 protected:
     void on_write_() override {
-        // 不要每写一条日志就算一次时间戳 —— localtime_s 是一次系统调用，
-        // 高频日志下开销明显。改成按固定间隔检查一次是否跨周期。
-        //
-        // 检查间隔必须 < 最小周期（1 小时），否则可能跨周期后迟迟不滚动。
-        // 这里用 1 分钟，足够精确，又能把系统调用摊薄 1000 倍以上。
+        // 按固定间隔（1 分钟）检查是否跨周期，避免每条日志都算时间戳。
+        // 间隔必须小于最小周期（1 小时）。
         using namespace std::chrono;
         auto now = steady_clock::now();
         if (now - last_check_ < std::chrono::seconds(60)) return;
@@ -1073,11 +922,9 @@ protected:
         file_.close();
         std::error_code ec;
 
-        // 目标名已存在时（进程重启跨越了同一个周期）不能覆盖，
-        // 否则会丢掉上一轮归档的数据 —— 改为追加序号生成唯一名。
+        // 目标名已存在时追加序号，不能覆盖上一轮归档
         std::string archive = detail::unique_archive_name(path_, tag);
 
-        // 路径操作要用长路径形式，否则超长路径下会失败
         std::filesystem::rename(detail::apply_long_path_prefix(path_),
                                 detail::apply_long_path_prefix(archive), ec);
         // 归档失败（例如文件被占用）时退回追加写当前文件，不丢数据
@@ -1111,10 +958,6 @@ private:
 namespace detail {
 
 // 当前线程是不是某个 logger 的后台写线程。
-//
-// 用函数包一层返回 thread_local 引用 —— 命名空间作用域的
-// inline thread_local 变量，每个 TU 有独立实例，header-only 下没问题
-// （thread_local 的 inline 变量在所有 TU 间共享，与普通 inline 变量一致）。
 inline bool& in_worker_thread() {
     thread_local bool flag = false;
     return flag;
@@ -1125,9 +968,8 @@ struct log_msg {
     level lv;
     source_loc loc;
     std::string text;
-    // 时间戳在**入队时**采集（也就是调用 LOG_* 的时刻）。
-    // 如果等到后台线程写盘时才取时间，队列积压时日志的时序会失真，
-    // 几百毫秒前的日志会显示成"现在"的时间，排障时非常误导。
+    // 时间戳在入队时（调用 LOG_* 的时刻）采集：若等后台线程写盘时才取，
+    // 队列积压会让日志时序失真。
     time_fields time;
 };
 
@@ -1138,13 +980,9 @@ enum class overflow_policy {
     drop_oldest,  // 丢弃最旧的消息，保留最新的
 };
 
-// 异步写入器。
-//
-// 语义：
-//   * 业务线程调用 push() 把消息放进有界队列
-//   * 后台线程取出消息并真正写进 sink
-//   * 队列满时按 overflow_policy 处理（默认 block，保证不丢日志）
-//   * 析构 / flush() 会等待队列排空，保证最后几条不丢
+// 异步写入器：业务线程 push() 进有界队列，后台线程取出写进 sink。
+// 队列满时按 overflow_policy 处理（默认 block，不丢日志）；
+// 析构 / drain() 会等待队列排空。
 class async_writer {
 public:
     // sink 列表由调用方（logger）负责同步，writer 只借用
@@ -1152,9 +990,7 @@ public:
                           overflow_policy policy = overflow_policy::block)
         : capacity_(queue_size ? queue_size : 1024),
           policy_(policy) {
-        // ⭐ std::jthread：析构时自动 join。
-        //   改造前用 std::thread，如果 stop_() 因为异常没跑到 join，
-        //   析构时 joinable() 为真 -> std::terminate() -> 整个进程挂掉。
+        // jthread 析构时自动 join，漏 join 也不会 std::terminate()
         worker_ = std::jthread([this, tok = stop_source_.get_token()] { run_(tok); });
     }
 
@@ -1176,13 +1012,8 @@ public:
             switch (policy_) {
                 case overflow_policy::block:
                     // 等待空位，保证不丢日志。
-                    // buffered_() 要把"已被消费者取走但还没写完"的消息也算进去，
-                    // 否则整体 swap 之后队列看起来是空的，实际占用却远超上限。
-                    //
-                    // ⚠️ 谓词里必须同时看 stop_requested()：
-                    //    消费者可能因为「取消请求」先退出（队列非空时不会，
-                    //    但理论上存在 stop_source_ 与 stopping_ 不同步的窗口）。
-                    //    如果只看 stopping_，生产者会永远等在这里 -> 死锁。
+                    // 谓词必须同时看 stop_requested()：两个标志不同步的窗口里
+                    // 只看 stopping_ 会让生产者永远等下去（死锁）。
                     cv_space_.wait(lk, [this] {
                         return stopping_ || stop_source_.stop_requested() ||
                                buffered_() < capacity_;
@@ -1200,8 +1031,7 @@ public:
                     break;
 
                 case overflow_policy::drop_oldest:
-                    // 只有还在队列里的消息才能丢：消费者已经取走的那些正在写，丢不掉。
-                    // 所以这里只看 q_。
+                    // 只能丢还在队列里的消息（消费者已取走的正在写），所以只看 q_。
                     if (q_.size() >= capacity_) {
                         q_.pop_front();
                         ++dropped_;
@@ -1209,9 +1039,8 @@ public:
                     break;
             }
             q_.push_back(std::move(m));
-            // 只有消费者**正在等待**时才需要通知。
-            // 每次 push 都 notify_one() 会白白触发线程唤醒，
-            // 实测会让入队吞吐从 ~9M/s 掉到 ~3M/s。
+            // 只在消费者正在等待时通知：每次 push 都 notify_one()
+            // 会让入队吞吐显著下降。
             notify = waiting_;
         }
         if (notify) cv_work_.notify_one();
@@ -1221,8 +1050,7 @@ public:
     // 等待队列排空且当前消息写完（不停止线程）
     void drain() {
         std::unique_lock<std::mutex> lk(mtx_);
-        // 注意：光看 q_.empty() 不够 —— 消息可能已被消费者取走但仍在写入中。
-        // 必须同时等 in_flight_ 归零，才能保证"已写完"。
+        // 光看 q_.empty() 不够：消息可能已被取走但仍在写入，须等 in_flight_ 归零。
         cv_drain_.wait(lk, [this] { return (q_.empty() && in_flight_ == 0) || stopping_; });
     }
 
@@ -1231,21 +1059,15 @@ public:
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (stopping_) return;
-            // ⚠️ 顺序很重要：**先**把 stopping_ 置真，**再** request_stop()。
-            //    因为消费者的退出条件是 `stopping_ || tok.stop_requested()`，
-            //    如果先 request_stop()，消费者可能先看到 token 停了、
-            //    但 stopping_ 还是 false —— 虽然现在两个都检查，功能上没问题，
-            //    但保持「状态标志先落地」的顺序更符合直觉，也更容易推理。
+            // 先把 stopping_ 置真，再 request_stop()，保证状态标志先落地
             stopping_ = true;
         }
-        // ⭐ 协作式取消：让消费者立刻从 cv_work_ 醒来
-        //   （不用等 notify 的调度延迟）
+        // 协作式取消：让消费者立刻从 cv_work_ 醒来
         stop_source_.request_stop();
         cv_work_.notify_all();
         cv_drain_.notify_all();
         cv_space_.notify_all();
-        // ⭐ jthread 析构自动 join（std::thread 需要手写 joinable() 检查）
-        //   注意：这里用「赋值一个空 jthread」来触发旧 jthread 的析构 -> join。
+        // 赋值空 jthread 触发旧 jthread 析构 -> join
         worker_ = std::jthread{};
     }
 
@@ -1260,15 +1082,8 @@ public:
     }
 
 private:
-    // 当前已缓存但还没写完的消息数。
-    //
-    // 包含两部分：
-    //   q_      —— 还在队列里，生产者能看见
-    //   spare_  —— 已被消费者取走，正在写盘（in_flight_）
-    //
-    // 消费者用"整队 swap"取消息后，q_ 会瞬间变空，
-    // 但实际占用并没有减少。所以算容量时必须把两部分都算上，
-    // 否则队列上限就形同虚设了。
+    // 已缓存但还没写完的消息数：还在队列里的 + 已被取走正在写的。
+    // 整队 swap 后 q_ 会瞬间变空但占用没减少，必须两部分都算，否则上限形同虚设。
     std::size_t buffered_() const {
         return q_.size() + in_flight_;
     }
@@ -1287,41 +1102,26 @@ private:
 
     void run_(std::stop_token tok) {
         for (;;) {
-            // 复制 handler 后再解锁调用，避免持锁做 IO。
-            // 在下面持锁取消息时顺手复制，省掉一次额外的加锁。
+            // handler 在持锁取消息时顺手复制，解锁后再调用，避免持锁做 IO。
             std::function<void(const log_msg&)> h;
 
-            // 批量取：一次最多取 kBatch 条，摊薄锁和唤醒开销。
-            // 批处理不会丢消息，只是让后台线程少被唤醒几次。
+            // 一次最多取 kBatch 条，摊薄锁和唤醒开销
             {
                 std::unique_lock<std::mutex> lk(mtx_);
                 waiting_ = true;
-                // ⭐ cv_work_ 是 condition_variable_any，
-                //   wait(lock, token, pred) 支持被 request_stop() 打断。
+                // cv_work_ 是 condition_variable_any，可被 request_stop() 打断。
                 //
-                // ⚠️ 重要：wait 返回 false 只说明「谓词为假」，可能是被
-                //    stop_token 打断的。此时**必须**检查 tok.stop_requested()
-                //    并退出 —— 否则会变成**忙等死循环**：
-                //    token 已经停了 -> wait 立刻返回 -> continue -> 再 wait
-                //    -> 立刻返回 -> ... CPU 100% 占用，死循环。
-                //
-                //    这种情况在 stop_() 里 request_stop() 先于 stopping_=true
-                //    被观察到时会发生（两个标志不是一个原子操作）。
+                // wait 返回后必须检查 tok.stop_requested() 并退出，
+                // 否则 token 已停时 wait 立刻返回会变成忙等死循环。
                 cv_work_.wait(lk, tok, [this] { return !q_.empty() || stopping_; });
                 waiting_ = false;
                 if (q_.empty()) {
-                    // ⭐ 取消请求 -> 收尾退出（队列已空，没什么可写的了）
                     if (stopping_ || tok.stop_requested()) break;
                     continue;
                 }
 
-                // 把整队 swap 到 spare_（O(1)），锁内不搬任何消息。
-                //
-                // 锁内逐条 move 会让消费者持锁时间正比于批大小，生产者只能等。
-                // 整队 swap 把锁持有时间压到最短。
-                //
-                // swap 出去的队列头部是最旧的消息，而 drop_oldest 要丢的正是它。
-                // 所以 drop_oldest 退回到逐条取。
+                // 整队 swap 到 spare_（O(1)），锁持有时间最短。
+                // drop_oldest 要丢的是队头最旧的消息，所以退回逐条取。
                 if (policy_ == overflow_policy::drop_oldest) {
                     const std::size_t n = std::min(q_.size(), std::size_t(kBatch));
                     spare_.clear();
@@ -1333,18 +1133,10 @@ private:
                     q_.swap(spare_);
                 }
                 in_flight_ += spare_.size();
-                // 顺手把 handler 也复制出来（此时已经持锁）。
-                //
-                // handler 与队列在同一把锁内复制，消费者每批只取一次锁。
                 h = handler_;
             }
-            // 注意：这里**不能**通知 cv_space_。
-            //
-            // 整队 swap 之后，q_ 变空了但 in_flight_ 变大了 ——
-            // 实际占用的位置并没有减少（buffered_ = q_.size() + in_flight_）。
-            // 现在就通知，醒来发现还是满的，又得继续等，纯属白唤醒。
-            //
-            // 真正腾出位置是在**这批写完**之后（in_flight_ 减少），那时候才通知。
+            // 这里不能通知 cv_space_：swap 后只是 q_ 空了、in_flight_ 变大，
+            // buffered_ 总数没变。真正腾出位置是在这批写完之后。
 
             if (h) {
                 for (const auto& m : spare_) {
@@ -1359,9 +1151,7 @@ private:
                 // 本批已写完，通知可能在等待排空的人
                 std::lock_guard<std::mutex> lk(mtx_);
                 in_flight_ -= spare_.size();
-                // 清空备用队列，但**保留它已分配的内存** ——
-                // std::deque::clear() 不会释放内部块的内存，
-                // 所以下一轮 swap 回来时可以直接复用。
+                // deque::clear() 不释放内部块，下一轮 swap 可直接复用内存
                 spare_.clear();
             }
             // 现在真正腾出了位置（in_flight_ 减少了），唤醒等待空位的生产者
@@ -1372,12 +1162,8 @@ private:
     }
 
     mutable std::mutex mtx_;
-    // ⭐ cv_work_ 是 condition_variable_any（不是 condition_variable）
-    //   —— 只有它支持 wait(lock, stop_token, pred) 重载，
-    //      能被 request_stop() 立刻打断。
-    //   cv_drain_ / cv_space_ 保持 condition_variable：
-    //   它们等的是「队列状态变化」，不需要 stop_token 打断
-    //   （stopping_ 已经在谓词里，而且 stop_() 会 notify_all）。
+    // cv_work_ 用 condition_variable_any：只有它支持 wait(lock, stop_token, pred)，
+    // 能被 request_stop() 打断。其余两个只需普通 condition_variable。
     std::condition_variable_any cv_work_;   // 有新消息 / 停止信号
     std::condition_variable cv_drain_;  // 队列排空 / 停止信号
     std::condition_variable cv_space_;  // 队列有空位（block 策略用）
@@ -1390,10 +1176,8 @@ private:
     bool stopping_ = false;
     bool waiting_ = false;        // 消费者是否正阻塞在 cv_work_ 上
     overflow_policy policy_ = overflow_policy::block;
-    // ⭐ std::jthread：析构自动 join（std::thread 漏 join -> std::terminate）
-    std::jthread worker_;
-    // ⭐ 协作式取消源
-    std::stop_source stop_source_;
+    std::jthread worker_;         // 析构自动 join
+    std::stop_source stop_source_;  // 协作式取消
 };
 
 }  // namespace detail
@@ -1414,33 +1198,19 @@ public:
     logger& operator=(const logger&) = delete;
 
     ~logger() {
-        // 析构时必须先停掉后台线程，否则它会访问已析构的 this
+        // 先停后台线程，否则它会访问已析构的 this
         async_on_.store(false, std::memory_order_release);
-        // "缴械"只在后台线程里析构时才需要：
-        // 正常析构（业务线程）时成员在 drain+stop 完成前都有效，
-        // 后台线程必须把队列写完，一个都不能跳过。
-        //
-        // 只有 sink 在 log() 回调里释放最后一个引用时，
-        // ~logger() 才会在后台线程里执行。这时当前这批剩下没写的消息
-        // 不能再碰成员（马上就要被销毁了），只能丢弃。
-        // 详见 disarmed_ 和 write_now_ 的说明。
+        // 只有在后台线程里析构（sink 回调释放了最后一个引用）时才"缴械"：
+        // 剩下的消息不能再碰即将销毁的成员，只能丢弃。
         const bool suicide = detail::in_worker_thread();
         if (suicide) disarmed_.store(true, std::memory_order_release);
         auto aw = async_.exchange(nullptr, std::memory_order_acq_rel);
         if (!aw) return;
         dropped_total_.fetch_add(aw->dropped(), std::memory_order_relaxed);
-        // 后台线程里不能 drain/stop 自己（死锁自己）。
-        // writer 移交给一个临时的回收线程去排空和停止。
-        // 剩余没写的消息会被 disarmed_ 跳过（不再碰 this），数据上
-        // 会丢掉当前批剩下的几条 —— 但这是"回调里销毁 logger"这种
-        // 极端用法的代价，总比挂死进程或 UAF 好。
+        // 后台线程不能 drain/stop 自己（会死锁），交给临时回收线程。
         if (suicide) {
-            // ⚠️ 必须先清空 handler，再移交。
-            //   handler 捕获的是 `this`；~logger() 返回后对象就没了，
-            //   回收线程 drain() 队列里剩余消息时若有 handler，
-            //   write_now_ 会解引用已销毁的 this（UAF）。
-            //   后台线程里不会并发复制 handler（只有当前这条 drain 线程在跑），
-            //   所以这里清掉就是彻底的 —— 后续消息直接丢弃。
+            // 必须先清空 handler：它捕获了 this，回收线程 drain 剩余消息时
+            // 会解引用已销毁的对象（UAF）。
             aw->set_handler({});
             std::thread([w = std::move(aw)]() mutable {
                 w->drain();
@@ -1466,10 +1236,8 @@ public:
         auto f = std::make_shared<const pattern_formatter>(pattern);
         std::lock_guard<std::recursive_mutex> lk(mtx_);
         formatter_ = std::move(f);
-        // 同步更新热路径用的提示位。
-        // 注意：提示位必须**在锁内**更新，且用 release 语义 ——
-        // 这样锁外读到的 needs_time_hint_ 一定对应某个已发布的 formatter_，
-        // 不会出现"提示位说有时间，但实际用的 formatter 没有"的情况。
+        // 提示位必须在锁内更新并用 release 语义，锁外读到的值才与
+        // 已发布的 formatter_ 对应。
         needs_time_hint_.store(formatter_->needs_time(), std::memory_order_release);
     }
 
@@ -1484,8 +1252,7 @@ public:
     void remove_sink(const std::shared_ptr<sink>& s) {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
         auto next = std::make_shared<sink_list>(*sinks_);
-        // ⭐ 用 std::erase_if（C++20）而不是手写 erase(remove(...)) ——
-        //    手写版一旦写错迭代器范围就是 UB，std::erase_if 没有这种失配空间。
+        // 用 std::erase_if 而不是手写 erase(remove(...))，避免迭代器失配
         std::erase_if(*next, [&](const std::shared_ptr<sink>& item) { return item == s; });
         sinks_ = std::move(next);
     }
@@ -1501,14 +1268,7 @@ public:
         return *sinks_;
     }
 
-    // 当前生效的配置摘要 —— 排查"日志为什么没输出"时很有用。
-    //
-    //   logger: default
-    //   level: info   flush_level: error   async: off
-    //   pattern: [%Y-%m-%d %H:%M:%S.%e] [%^%-5l%$] [%n] %v
-    //   sinks:
-    //     - console  level=info   color=yes
-    //     - file     level=trace  color=no
+    // 当前生效的配置摘要，排查"日志为什么没输出"时很有用
     std::string describe() const {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
         std::string out;
@@ -1526,11 +1286,9 @@ public:
         return out;
     }
     void flush() {
-        // 后台线程里调 flush() 会死锁自己（drain 等自己写完，
-        // 但自己卡在这里）。检测到就直接返回，见 write_now_ 的说明。
+        // 后台线程里调 flush() 会死锁自己（drain 等自己写完）
         if (detail::in_worker_thread()) return;
         // 异步模式：先等队列排空，再刷 sink
-        // 注意：async_ 的读取也要加锁，否则和 set_async() 竞争
         if (auto aw = async_.load(std::memory_order_acquire)) aw->drain();
         std::lock_guard<std::recursive_mutex> lk(mtx_);
         // 遍历快照：自定义 sink 的 flush() 可能回调 logger 改 sinks_。
@@ -1593,55 +1351,38 @@ public:
     }
 
     // ---- 异步模式 ----
-    // 开启后，业务线程只把消息入队，实际写盘由后台线程完成。
-    //
-    // overflow 决定队列满时的行为：
-    //   block（默认）    等待空位，保证不丢日志，但会阻塞业务线程
-    //   drop             丢弃新消息并计数，不阻塞业务线程
-    //   drop_oldest      丢弃最旧的消息，保留最新的
+    // 开启后业务线程只入队，写盘由后台线程完成。
+    // overflow：block（默认，不丢但会阻塞）/ drop（丢新消息）/ drop_oldest。
     void set_async(bool on, std::size_t queue_size = 8192,
                    detail::overflow_policy overflow = detail::overflow_policy::block) {
-        // 注意：启停异步 writer 时**不能持有 mtx_**。
-        // 后台线程写日志需要 mtx_，如果这里持锁等 drain()，就会死锁。
-        //
-        // 后台线程里调 set_async(false) 会死锁自己（drain 等自己写完当前批，
-        // 但自己卡在这里永远写不完）。检测到就直接返回 ——
-        // 在写线程里改开关是无操作，总比挂死进程好。
+        // 不能持有 mtx_：后台线程写日志需要 mtx_，持锁等 drain() 会死锁。
+        // 后台线程里调用直接返回（否则会等自己而挂死）。
         if (detail::in_worker_thread()) return;
         if (on) {
             if (async_on_.load(std::memory_order_acquire)) return;
             auto w = std::make_shared<detail::async_writer>(queue_size, overflow);
             w->set_handler([this](const detail::log_msg& m) { write_now_(m); });
-            // 顺序很重要：先发布 writer，再置 async_on_。
-            // 反过来的话，热路径会看到 async_on_ == true 但 writer 还没就绪，
-            // 那条日志就会掉进同步路径（不丢，但失去了异步的意义）。
+            // 先发布 writer 再置 async_on_，否则热路径可能看到
+            // async_on_ == true 但 writer 尚未就绪。
             async_.store(w, std::memory_order_release);
             async_on_.store(true, std::memory_order_release);
         } else {
-            // 先把 writer 取出来（换出 nullptr，让新日志走同步路径），
-            // 然后在锁外排空并停止。
-            //
-            // 顺序：先清 async_on_（让新日志走同步路径），再换出 writer。
+            // 先让新日志走同步路径，再在锁外排空并停止 writer。
             auto aw = async_.exchange(nullptr, std::memory_order_acq_rel);
             async_on_.store(false, std::memory_order_release);
             if (!aw) return;
-            // 把丢弃计数留下来 —— writer 一销毁就查不到了，
-            // 而用户往往正是在关掉异步之后才想看"这一轮丢了多少条"。
+            // 留下丢弃计数：writer 销毁后就查不到了
             dropped_total_ += aw->dropped();
             aw->drain();
             aw->stop_();
         }
     }
 
-    bool is_async() const {
+    [[nodiscard]] bool is_async() const {
         return async_on_.load(std::memory_order_acquire);
     }
 
-    // 异步模式下被丢弃的消息数（队列满导致）。
-    //
-    // 包含**已经关闭的**异步阶段累计的丢弃数 ——
-    // 用户通常正是在关掉异步之后才想看"这一轮丢了多少条"，
-    // 那时 writer 已经销毁，只查它就永远得到 0。
+    // 异步模式下因队列满被丢弃的消息数（含已关闭阶段累计的）。
     std::size_t dropped_count() const {
         auto aw = async_.load(std::memory_order_acquire);
         std::size_t n = aw ? aw->dropped() : 0;
@@ -1683,41 +1424,25 @@ public:
 private:
     // 写一条日志。异步模式下入队，同步模式下直接写。
     void write(level lv, const source_loc& loc, std::string msg) {
-        // 时间戳在这里采集：同步/异步模式下都代表"调用 LOG_* 的时刻"
+        // 时间戳在此采集（代表调用 LOG_* 的时刻），但 pattern 不需要时间
+        // 占位符时跳过。
         //
-        // 但如果 pattern 里没有时间占位符（纯 "%v" 之类），根本用不到时间，
-        // 就别白花这个钱 —— now_fields() 要做时钟读取 + 时区换算。
-        //
-        // 这里读的是 needs_time_hint_（一个普通的 atomic<bool>），
-        // **不是** formatter_ 本身。formatter_ 是非原子的 shared_ptr，
-        // 在这里读会和 set_pattern() 里的写形成数据竞争（UB），
-        // 所以热路径只碰这个可以安全读的提示位。
-        //
-        // 提示位与真正用于格式化的 formatter 可能不一致（set_pattern
-        // 恰好在两者之间执行）。所以格式化阶段会检查时间戳是否有效，
-        // 无效且当前 pattern 需要时间时就地补采一次 ——
-        // 这样永远不会渲染出 0000-00-00 这种垃圾时间。
+        // 这里只读 needs_time_hint_（atomic<bool>），不能直接读 formatter_：
+        // 它是非原子 shared_ptr，与 set_pattern() 并发访问是数据竞争（UB）。
+        // 提示位可能与实际 formatter 短暂不一致，格式化阶段会补采。
         detail::time_fields tf{};
         if (needs_time_hint_.load(std::memory_order_acquire)) {
             tf = detail::now_fields();
         }
 
         // ---- 异步热路径 ----
-        // 这里**绝不能持有 mtx_**：后台线程写日志时要拿 mtx_，
-        // 如果生产者也要拿，两边就被串行化了 —— 异步反而比同步还慢。
+        // 这里绝不能持有 mtx_：否则生产者和后台线程被串行化。
         //
-        // 先用一个普通的 atomic<bool> 判断是否开了异步：
-        // std::atomic<std::shared_ptr> 的 load **不是无锁的**
-        // （标准允许实现用内部锁，实测 is_lock_free() == false，
-        //  单次 load 要 ~21ns），而同步模式占绝大多数情况，
-        // 不该为"大概率不会发生的事"付这个钱。
-        // 只有确实开了异步，才去 load 那个 shared_ptr。
+        // 先用普通 atomic<bool> 挡一层：atomic<shared_ptr>::load 不是无锁的，
+        // 而同步模式占绝大多数。
         //
-        // 后台线程自己产生的日志（sink 回调里打日志）不入队：
-        // 队列满时 worker 会等自己腾位置，永远卡住。这类日志走同步路径。
-        //
-        // push() 返回 closed 表示写入器正在停止，消息没有入队，
-        // 同样走同步路径写出，避免和 set_async(false) 竞争时丢消息。
+        // 后台线程自己的日志（sink 回调里打日志）不入队，否则会等自己而死锁。
+        // push() 返回 closed 时同样走同步路径，避免与 set_async(false) 竞争丢消息。
         if (async_on_.load(std::memory_order_acquire) && !detail::in_worker_thread()) {
             if (auto aw = async_.load(std::memory_order_acquire)) {
                 detail::log_msg m;
@@ -1736,16 +1461,11 @@ private:
         write_locked_(lv, loc, tf, msg);
     }
 
-    // 实际写入（调用方必须已持有 mtx_，或处于后台线程中）
+    // 实际写入（调用方必须已持有 mtx_，或处于后台线程中）。
     //
-    // 重入说明：自定义 sink 完全可能在 log() 里回调同一个 logger
-    // （比如"日志写失败就打个告警"）。这时 mtx_ 是递归锁，能重入进来，
-    // 但共享渲染缓冲 plain_/colored_ 会被内层 clear() 掉，
-    // 导致外层那条日志的内容被内层覆盖。
-    //
-    // 所以用 write_depth_ 记录进入深度：
-    //   深度 0（最外层）-> 用共享缓冲（复用分配，热路径快）
-    //   深度 >0（重入）  -> 用局部缓冲（内容独立，安全）
+    // 重入（sink 回调里又打日志）时递归锁允许进入，但共享渲染缓冲会被内层
+    // clear() 覆盖，所以按 write_depth_ 区分：最外层复用共享缓冲，
+    // 重入层用局部缓冲。
     void write_locked_(level lv, const source_loc& loc, const detail::time_fields& tf_in,
                       std::string_view msg) {
         const bool nested = (write_depth_++ > 0);
@@ -1759,27 +1479,17 @@ private:
         std::string_view file = raw_file.empty() ? std::string_view(detail::dash())
                                                  : detail::basename(raw_file);
 
-        // 时间戳兜底：热路径按提示位决定要不要采时间，但真正格式化时用的
-        // formatter 可能刚被 set_pattern() 换过 —— 两者的"需不需要时间"
-        // 可能不一致。这里补一次，保证 formatter 需要时间时一定有值。
-        //
-        // 补采会略微推迟时间戳（差几微秒），但绝不会渲染出 0000-00-00。
-        //
-        // 判据用 needs_time_hint_ 而不是 formatter_->needs_time()：
-        // 两者在锁内是同步更新的（set_pattern 在锁内改 formatter_ 的同时
-        // 改提示位），所以锁内读提示位等价于读 formatter_ 的属性，
-        // 但省掉一次 shared_ptr 解引用（热路径上实测差 ~19ns）。
+        // 时间戳兜底：提示位可能刚被 set_pattern() 换过而与之不一致，
+        // 这里补采一次，保证需要时一定有值（宁可差几微秒，不出 0000-00-00）。
+        // 锁内读提示位等价于读 formatter_ 的属性，但省一次 shared_ptr 解引用。
         detail::time_fields tf = tf_in;
         if (!detail::time_valid(tf) && needs_time_hint_.load(std::memory_order_relaxed)) {
             tf = detail::now_fields();
         }
 
-        // 只有真的需要彩色/纯文本时才格式化对应版本
-        //
-        // 遍历的是调用时刻的列表快照（shared_ptr 拷贝，不分配内存）。
-        // sink 在 log() 回调里可能 add/remove/clear，那只会替换 sinks_
-        // 指针，不会影响本次遍历：快照在本次写入结束前一直有效。
-        // 回调里新加的 sink 从**下一条**日志开始生效。
+        // 只格式化真正需要的彩色/纯文本版本。
+        // 遍历的是调用时刻的快照：回调里 add/remove/clear 只替换 sinks_ 指针，
+        // 不影响本次遍历；新增 sink 从下一条日志起生效。
         const auto snapshot = sinks_;
         bool need_color = false, need_plain = false;
         for (auto& s : *snapshot) {
@@ -1788,30 +1498,18 @@ private:
         }
         if (!need_color && !need_plain) return;
 
-        // 渲染缓冲复用：最外层用 plain_/colored_ 这两个共享成员，
-        // 跨调用复用已分配的容量，clear() 不会释放内存。
-        //
-        // 为什么安全：write_locked_ 的两个调用点（同步路径 write()、
-        // 异步回调 write_now_()）都持有 mtx_，所以同一时刻只有一个线程
-        // 在用这两个缓冲，不会互相踩。
-        //
-        // 重入时（nested）改用局部缓冲：内层 clear() 不能破坏外层
-        // 正在使用的共享缓冲。
-        //
-        // 收益：每条日志省掉 1~2 次堆分配（实测 ~42ns）。
+        // 最外层复用共享缓冲（两个调用点都持 mtx_，安全）；
+        // 重入时用局部缓冲，避免内层 clear() 破坏外层内容。
         std::string local_plain, local_colored;
         std::string& plain = nested ? local_plain : plain_;
         std::string& colored = nested ? local_colored : colored_;
         bool plain_done = false, color_done = false;
 
-        // 函数名（短名）：std::source_location::function_name() 给的是完整签名，
-        // 这里截成 "Foo::bar" 这样的短名 —— 和旧版 __func__ 的输出保持一致。
+        // 函数名截成短名（"Foo::bar"），与 __func__ 的输出一致
         std::string_view func = short_function_name(loc.function_name());
 
-        // ⚠️ std::source_location::line() 返回 uint_least32_t（无符号），
-        //    而 format_into 收的是 int（有符号）。
-        //    源文件行号不可能超过 INT_MAX，所以这里转换是安全的 ——
-        //    但要显式转换，否则 -Wsign-conversion 会报警。
+        // line() 返回无符号 uint_least32_t，format_into 收 int；
+        // 行号不可能超过 INT_MAX，显式转换避免 -Wsign-conversion 警告。
         const int line_no = static_cast<int>(loc.line());
 
         for (auto& s : *snapshot) {
@@ -1837,12 +1535,8 @@ private:
             }
         }
 
-        // error 及以上自动 flush，避免崩溃时丢日志
-        // 注意 flush 也要包在 try 里：用户自定义的 sink 可能在 flush 时抛异常，
-        // 不应该让日志调用变成崩溃点。
-        //
-        // 同样遍历快照：sink 可能在 log() 回调里改过 sinks_，
-        // 直接遍历会有迭代器失效的风险。
+        // error 及以上自动 flush，避免崩溃时丢日志。
+        // 包 try 并遍历快照：自定义 sink 可能抛异常或在回调里改 sinks_。
         if (lv >= flush_level())
             for (auto& s : *snapshot) {
                 try {
@@ -1853,20 +1547,12 @@ private:
             }
     }
 
-    // 后台线程回调
+    // 后台线程回调。
     //
-    // 重入保护：自定义 sink 可能在 log() 里回调 logger 的管理方法
-    // （set_async / flush / shutdown 等）。这些方法都要等后台线程配合
-    // （drain / join），但调用者自己就是后台线程 —— 等自己干完活，
-    // 永远等不到，直接死锁。
+    // 回调期间置 thread_local 旗子：管理方法（set_async / flush / shutdown）
+    // 若在后台线程里被调用会等自己而死锁，看到旗子直接返回。
     //
-    // 所以回调期间立一个 thread_local 旗子，管理方法看到旗子就直接返回
-    // （不做任何事）。语义："后台线程里改异步开关是无操作"，
-    // 总比把整个进程挂死好。
-    //
-    // disarmed_ 检查：析构时（~logger）会先置位这个标志。
-    // 后台线程当前这批剩下没写的消息直接跳过，不再碰任何成员 ——
-    // 因为成员马上就要被销毁了，碰就是 UAF。
+    // disarmed_ 由 ~logger 置位：成员即将销毁，剩下的消息直接跳过（避免 UAF）。
     void write_now_(const detail::log_msg& m) {
         if (disarmed_.load(std::memory_order_acquire)) return;
         struct WorkerFlag {
@@ -1880,74 +1566,36 @@ private:
     std::string name_;
     std::atomic<int> level_{std::to_underlying(level::info)};
     std::atomic<int> flush_level_{std::to_underlying(level::error)};
-    // "缴械"标志：~logger() 置位，后台线程看到就跳过剩余消息。
-    //
-    // 场景：sink 在 log() 回调里释放了最后一个 logger 引用，
-    // ~logger() 在后台线程里执行。当前这批剩下没写的消息不能再碰成员
-    // （马上就要被销毁了），所以直接丢弃。代价是丢几条日志，
-    // 但避免了 UAF 和死锁。
-    //
-    // 注意：这是 atomic 而不是 bool —— write_now_ 可能和 ~logger()
-    // 并发（不同线程），无锁读写 bool 是数据竞争。
+    // "缴械"标志：~logger() 置位，后台线程看到就跳过剩余消息（避免 UAF）。
+    // 必须是 atomic：write_now_ 与 ~logger() 可能在不同线程并发。
     std::atomic<bool> disarmed_{false};
-    // formatter 只在 mtx_ 内读写。
-    // 注意它是**非原子**的 shared_ptr —— 热路径不能直接读它，
-    // 否则会和 set_pattern() 形成数据竞争（UB）。
+    // formatter 只在 mtx_ 内读写（非原子 shared_ptr，热路径不能直接读）。
     std::shared_ptr<const pattern_formatter> formatter_;
-    // 热路径用的提示位："当前 pattern 是否需要时间戳"。
+    // 热路径提示位："当前 pattern 是否需要时间戳"。
     //
-    // 单独用 atomic<bool> 是为了让热路径不必碰 formatter_：
-    //   * atomic<shared_ptr> 的 load 不是无锁的（实测 ~21ns），
-    //     而这个库刚把热路径从 212ns 优化到 139ns，不能再搭进去 21ns；
-    //   * 非原子 shared_ptr 的并发读写是 UB，必须避免。
-    //
-    // 用 release/acquire 配对：写端在锁内更新（先发布 formatter_，
-    // 再更新提示位），读端 acquire 读到提示位时，
-    // 保证能看到对应的 formatter_（虽然读端并不直接用它）。
-    //
-    // 提示位与实际 formatter 可能短暂不一致 —— 那种情况下格式化阶段
-    // 会补采一次时间戳（见 write_locked_），保证不渲染出垃圾时间。
+    // 让热路径不必碰 formatter_：atomic<shared_ptr> 的 load 不是无锁的，
+    // 而非原子 shared_ptr 并发读写是 UB。
+    // release/acquire 配对；与 formatter 短暂不一致时格式化阶段会补采时间。
     std::atomic<bool> needs_time_hint_{false};
-    // sink 列表采用写时复制（copy-on-write）：修改时构造新列表并替换指针，
-    // 旧列表若仍被某次写入持有，会保持有效直到该次写入结束。
-    // 所有读写都在 mtx_ 下进行。
+    // sink 列表用写时复制：修改时构造新列表并替换指针，
+    // 正在写入的旧列表保持有效。所有读写都在 mtx_ 下进行。
     using sink_list = std::vector<std::shared_ptr<sink>>;
     std::shared_ptr<const sink_list> sinks_ = std::make_shared<const sink_list>();
-    // 用 atomic<shared_ptr>：异步热路径要无锁地取到 writer。
+    // 异步 writer（atomic<shared_ptr>：热路径无锁读取）
     std::atomic<std::shared_ptr<detail::async_writer>> async_;
-    // 快速判断"是否开了异步"。
-    //
-    // atomic<shared_ptr> 的 load 不是无锁的（标准允许实现用内部锁，
-    // 实测 is_lock_free() == false，单次 load ~21ns）。
-    // 同步模式是绝大多数情况，用这个普通 atomic<bool> 先挡一层，
-    // 让同步热路径完全不必碰那个 shared_ptr。
+    // 快速判断是否开了异步：atomic<shared_ptr> 的 load 不是无锁的，
+    // 用这个 atomic<bool> 先挡一层，同步热路径不必碰 shared_ptr。
     std::atomic<bool> async_on_{false};
-    // 已经结束的异步阶段累计丢弃的条数（writer 销毁后仍可查询）
+    // 已结束的异步阶段累计丢弃的条数（writer 销毁后仍可查询）
     std::atomic<std::size_t> dropped_total_{0};
-    // logger 的状态锁。
-    //
-    // 用 recursive_mutex 而不是 mutex：自定义 sink 完全可能在 log() 里
-    // 回调同一个 logger（"写失败就打个告警"），普通 mutex 会直接死锁。
-    // 递归锁允许这种重入，代价只有 ~2ns/次（实测），可以接受。
-    //
-    // 重入时的正确性由 write_locked_ 里的 write_depth_ 保证：
-    // 内层调用改用局部缓冲，不会破坏外层正在用的共享缓冲。
+    // 状态锁。用递归锁：自定义 sink 可能在 log() 里回调同一个 logger，
+    // 普通 mutex 会死锁。重入正确性由 write_depth_ 保证。
     mutable std::recursive_mutex mtx_;
 
-    // ---- 冷数据：放在对象末尾，避免挤占热路径字段的 cache line ----
+    // ---- 冷数据：放末尾，避免挤占热路径字段的 cache line ----
     //
-    // 热路径（同步 write() 和异步入队）只读 level_ / needs_time_hint_ /
-    // async_on_ / async_ 这些字段。渲染缓冲和深度计数只在持锁时用，
-    // 属于冷数据 —— 放在前面会把 async_ 挤到另一条 cache line，
-    // 实测让异步入队慢了 ~40ns。
-    //
-    // 渲染缓冲：跨调用复用已分配的容量，避免每条日志都新建 string。
-    //
-    // 只在持有 mtx_ 时访问（见 write_locked_ 的两个调用点），
-    // 所以不需要额外的同步。
-    //
-    // 注意：这两个缓冲的内容在日志写完之前一直有效 ——
-    // sink 的 log() 是同步调用，所以不会出现"上一条日志的内容被下一条覆盖"。
+    // 渲染缓冲跨调用复用容量，只在持有 mtx_ 时访问，无需额外同步。
+    // sink 的 log() 是同步调用，所以缓冲内容在写完前一直有效。
     std::string plain_;
     std::string colored_;
     // write_locked_ 的进入深度。0 = 最外层，>0 = 重入。
@@ -1972,11 +1620,8 @@ inline std::mutex& registry_mutex() {
     return m;
 }
 
-// 注册表存 weak_ptr：
-// 注册表不应该让 logger 永远存活，否则
-//   * logger 里的后台线程（异步模式）永远不会退出，进程退出时挂住
-//   * 文件句柄 / 内存一直被占着
-// 用户自己持有的 shared_ptr 才是 logger 的真正生命周期。
+// 注册表存 weak_ptr：注册表不该让 logger 永远存活（后台线程、文件句柄
+// 会一直占着）。用户持有的 shared_ptr 才是真正的生命周期。
 struct registry_hash {
     using is_transparent = void;
     size_t operator()(std::string_view s) const noexcept {
@@ -1990,15 +1635,13 @@ inline std::unordered_map<std::string, std::weak_ptr<logger>, registry_hash,
     return r;
 }
 
-// 用 atomic<shared_ptr> 保存默认 logger：
-// 读路径不需要拿 registry 锁，避免每条日志都在全局锁上排队
+// atomic<shared_ptr> 保存默认 logger：读路径无需 registry 锁
 inline std::atomic<std::shared_ptr<logger>>& default_logger_slot() {
     static std::atomic<std::shared_ptr<logger>> slot;
     return slot;
 }
 
-// shutdown 标记：关闭后不再自动重建默认 logger，
-// 否则用户调用 shutdown() 后再打日志会莫名其妙又开始往控制台输出。
+// shutdown 标记：关闭后不再自动重建默认 logger。
 inline std::atomic<bool>& shutdown_flag() {
     static std::atomic<bool> flag{false};
     return flag;
@@ -2020,19 +1663,11 @@ inline std::shared_ptr<logger> default_logger() {
     if (auto p = detail::default_logger_slot().load(std::memory_order_acquire))
         return p;  // 快路径：无锁
 
-    // 慢路径：槽位是空的，要创建。
+    // 慢路径：槽位为空，需要创建。
     //
-    // 这里**必须在持锁后重新检查一次 shutdown 标志**。
-    //
-    // 原因：init() 的流程是"先清标志 -> 造 logger -> 最后填槽位"。
-    // 在"清标志"和"填槽位"之间，槽位是空的而标志为 false，
-    // 并发的 default_logger() 会走到这里，**重建一个带 console_sink 的
-    // 默认 logger** 并抢先写进槽位。等 init() 填槽位时它已被换出，
-    // 但它已经往控制台写过东西了 —— 用户明明 init(console=false)，
-    // 控制台却冒出了日志。
-    //
-    // 持锁后复查标志就能堵住这个窗口：shutdown() 会先置标志再清槽位，
-    // 所以只要在锁内看到标志为 true，就一定已经处于"关闭后"的状态。
+    // 持锁后必须复查 shutdown 标志：否则在"标志已清、槽位未填"的窗口里
+    // 会重建一个带 console_sink 的默认 logger，导致 init(console=false)
+    // 仍往控制台输出。
     std::lock_guard<std::mutex> lk(detail::registry_mutex());
     if (detail::shutdown_state()) return nullptr;
 
@@ -2052,30 +1687,22 @@ inline void set_default_logger(std::shared_ptr<logger> l) {
         std::lock_guard<std::mutex> lk(detail::registry_mutex());
         old = detail::default_logger_slot().exchange(l, std::memory_order_acq_rel);
     }
-    // 旧 logger 如果开了异步模式，它的后台线程必须停掉，
-    // 否则重复 init() 会留下一堆"僵尸"线程一直跑到进程结束。
-    // 注意：要在锁外做（set_async 内部会等 drain）。
+    // 停掉旧 logger 的后台线程（锁外做：set_async 内部会等 drain）。
     if (old && old != l) {
         old->set_async(false);
         old->flush();
     }
 }
 
-// 安装默认 logger，**同时**清除 shutdown 标志（即"恢复日志系统"）。
+// 安装默认 logger 并清除 shutdown 标志（恢复日志系统）。
 //
-// 关键：清标志和填槽位必须在**同一把锁里**完成。
-//
-// 否则会留下一个窗口：标志已清（false）但槽位还是空的，
-// 并发的 default_logger() 会看到"标志=false 且 槽位为空"，
-// 于是**重建一个带 console_sink 的默认 logger** 并抢先写进槽位。
-// 等这里填槽位时它已被换出 —— 但它已经往控制台写过东西了。
-// 表现为：用户 init(console=false) 明确关了控制台输出，
-// 控制台却莫名其妙冒出日志。
+// 清标志和填槽位必须在同一把锁里完成，否则中间窗口里并发的
+// default_logger() 会重建带 console_sink 的 logger，破坏 console=false。
 inline void set_default_logger_and_resume(std::shared_ptr<logger> l) {
     std::shared_ptr<logger> old;
     {
         std::lock_guard<std::mutex> lk(detail::registry_mutex());
-        // 先填槽位，再清标志 —— 顺序反了又会开出同样的窗口。
+        // 先填槽位，再清标志（顺序反了会开出同样的窗口）
         old = detail::default_logger_slot().exchange(l, std::memory_order_acq_rel);
         detail::set_shutdown_flag(false);
     }
@@ -2132,27 +1759,13 @@ inline void drop_all() {
     detail::registry().clear();
 }
 
-// 关闭所有 logger：停止后台线程、刷新缓冲。
-// 异步模式下建议在 main 结尾显式调用一次，确保最后几条日志落盘。
+// 关闭所有 logger：停止后台线程、刷新缓冲。异步模式下建议在 main 结尾调用。
 //
-// 关闭后再次调用 LOG_* 不会重新创建默认 logger（否则会突然又开始往控制台刷），
-// 日志会被静默丢弃。要恢复请重新调用 lg::init()。
+// 关闭后 LOG_* 会被静默丢弃（不会重建默认 logger），要恢复请重新 init()。
 inline void shutdown() {
-    // 顺序很关键：**标志必须先置位**，再清空槽位。
-    //
-    // 反过来会有一个竞态窗口：槽位已清空但标志还没置位时，
-    // 并发的 default_logger() 会看到 "标志=false 且 槽位为空"，
-    // 于是**新建一个带 console_sink 的默认 logger** 并写回槽位。
-    // 结果是 shutdown 之后控制台又开始冒日志 —— 用户明确关掉的输出自己回来了。
-    //
-    // 先置位标志之后，default_logger() 直接返回 nullptr，
-    // 不会再重建任何 logger。代价是"标志置位"和"槽位清空"之间
-    // 可能漏掉一次默认 logger 的创建（消息被静默丢弃），
-    // 这个方向是安全的：宁可少建，不能多建。
-    //
-    // 置标志和清槽位都在 registry_mutex 下完成，
-    // 与 default_logger() 的慢路径（持锁后复查标志）互斥，
-    // 所以不会留下"标志为 false 但槽位为空"的中间状态。
+    // 顺序很关键：先置标志再清槽位。反过来会留下"槽位已空、标志未置"
+    // 的竞态窗口，并发 default_logger() 会重建控制台 logger。
+    // 两者都在 registry_mutex 下完成，与 default_logger() 慢路径互斥。
     std::vector<std::shared_ptr<logger>> list;
     {
         std::lock_guard<std::mutex> lk(detail::registry_mutex());
@@ -2187,9 +1800,7 @@ struct config {
     level console_lv = level::trace;         // 控制台等级过滤
     level file_lv = level::trace;            // 文件等级过滤
     std::size_t max_size = 5ull * 1024 * 1024;  // 单个文件上限（size 策略）
-    // 保留文件数（含当前）。1 表示不保留历史归档：
-    // 达到 max_size 后直接清空当前文件重来（绝不清归档，因为没有归档）。
-    // 注意：改成 rotating_file_sink 的 max_files=1 语义，max_size 始终生效。
+    // 保留文件数（含当前）。1 表示不留归档：到 max_size 后直接清空重来。
     std::size_t max_files = 3;
     rotate_policy policy = rotate_policy::size;  // 文件轮转策略
     bool async = false;                     // 是否启用异步写入（后台线程）
@@ -2197,21 +1808,14 @@ struct config {
     detail::overflow_policy overflow = detail::overflow_policy::block;  // 队列满时策略
 };
 
-// 构建器：链式设置配置，顺序无关，避免指定初始化器必须按声明顺序的坑。
+// 构建器：链式设置配置，顺序无关（避免指定初始化器必须按声明顺序的限制）。
 //
-//   lg::init(lg::cfg()
-//              .file("logs/app.log")
-//              .level(lg::level::debug)
-//              .max_size(1 << 20));
-//
-// 或者直接传给 init：
-//   lg::init(lg::cfg().file("app.log").async(true));
+//   lg::init(lg::cfg().file("logs/app.log").level(lg::level::debug));
 class cfg {
 public:
-    // 注意：这里用 using 别名避免 "level" 既是成员函数名又是类型名。
+    // level 既是类型名又是成员函数名，用别名区分
     using lvl = lg::level;
-    // config 的字段名和这里的 setter 名同名（console / color / file ...），
-    // 因此通过 out() 访问，避免 c_.console 被解析成本类的成员函数。
+    // config 字段与 setter 同名，统一经 out() 访问避免名字冲突
     config& out() noexcept { return c_; }
     const config& out() const noexcept { return c_; }
 
@@ -2220,8 +1824,7 @@ public:
     cfg& level(lvl v) { out().lv = v; return *this; }
     cfg& flush_level(lvl v) { out().flush_lv = v; return *this; }
     cfg& console(bool v = true) { out().console = v; return *this; }
-    // 注意：不能叫 stderr —— Windows 的 wingdi.h 会把它定义成宏
-    // （#define stderr GetStdHandle(STD_ERROR_HANDLE)）。
+    // 不能叫 stderr：Windows 的 wingdi.h 会把它定义成宏
     cfg& use_stderr(bool v = true) { out().use_stderr = v; return *this; }
     cfg& color(bool v = true) { out().color = v; return *this; }
     cfg& console_level(lvl v) { out().console_lv = v; return *this; }
@@ -2245,13 +1848,8 @@ private:
 
 // 用法：lg::init({.file = "logs/app.log", .lv = lg::level::debug});
 inline std::shared_ptr<logger> init(const config& cfg = config{}) {
-    // 注意：**不要**在这里调 set_shutdown_flag(false)。
-    // 那是 init() 早期版本的写法，会和"最后才填槽位"之间开出一个窗口：
-    // 标志已清但槽位为空 -> 并发的 default_logger() 重建一个带 console_sink
-    // 的默认 logger 抢先写进槽位 -> 用户 init(console=false) 却仍有控制台输出。
-    //
-    // "恢复日志系统"（清标志）和"填槽位"改由 set_default_logger_and_resume()
-    // 在同一把锁里完成，见那里的说明。
+    // 不要在这里清 shutdown 标志：清标志与填槽位必须原子完成，
+    // 由 set_default_logger_and_resume() 在同一把锁里处理。
 
     auto l = std::make_shared<logger>("default", cfg.lv);
     l->set_pattern(cfg.pattern);
@@ -2263,11 +1861,8 @@ inline std::shared_ptr<logger> init(const config& cfg = config{}) {
         l->add_sink(std::make_shared<stderr_sink>(cfg.color, cfg.console_lv));
     }
     if (!cfg.file.empty()) {
-        // 等级在构造时给出（不要构造完再通过基类指针 set_level，
-        // 否则会触发 GCC 的 -Wstringop-overflow 误报）
-        //
-        // 始终用 rotating_file_sink，即使 max_files <= 1。
-        // max_files=1 的语义是"到上限就清空重来"，max_size 始终生效。
+        // 等级在构造时给出（构造后再 set_level 会触发 GCC 误报）。
+        // 始终用 rotating_file_sink：max_files=1 即"到上限清空重来"。
         std::shared_ptr<sink> fs;
         switch (cfg.policy) {
             case rotate_policy::size:
@@ -2281,9 +1876,7 @@ inline std::shared_ptr<logger> init(const config& cfg = config{}) {
                 fs = std::make_shared<timed_file_sink>(cfg.file, true, cfg.file_lv);
                 break;
             default:
-                // 理论上到不了（enum class 只有 3 个值），
-                // 但 config 可能来自反序列化/外部输入，值可能非法。
-                // 这里兜底成 size 策略，别让用户的文件 sink 静默消失。
+                // 非法值（config 可能来自外部输入）：兜底成 size 策略
                 fs = std::make_shared<rotating_file_sink>(cfg.file, cfg.max_size,
                                                           cfg.max_files, cfg.file_lv);
                 break;
@@ -2311,17 +1904,12 @@ inline std::shared_ptr<logger> init(S&& file, level lv = level::info) {
 
 // 构建器用法：lg::init(lg::cfg().file("app.log").level(lg::level::debug));
 //
-// 注意这里用模板 + SFINAE 而不是直接写 init(const cfg&)：
-// 如果是普通重载，lg::init({}) 会同时匹配 init(const config&) 和
-// init(const cfg&) -> 二义性，编译不过。
-//
-// 改成模板后，{} 推导不出模板参数 C，这个重载会被 SFINAE 排除，
-// 只剩 init(const config&) 匹配 —— lg::init({}) 就能正常编译了。
+// 用模板 + SFINAE 而非普通重载：否则 lg::init({}) 会在
+// init(const config&) 与 init(const cfg&) 之间二义。
 template <typename C, typename = std::enable_if_t<std::is_same_v<std::decay_t<C>, cfg>>>
 inline std::shared_ptr<logger> init(C&& c) { return init(c.get()); }
 
-// 默认 logger 的常用转发
-// 注意：shutdown() 之后 default_logger() 返回 nullptr，这里统一做空指针保护。
+// 默认 logger 的常用转发（shutdown() 后 default_logger() 为 nullptr，统一判空）
 inline void set_level(level lv) { if (auto l = default_logger()) l->set_level(lv); }
 inline void set_pattern(std::string_view p) { if (auto l = default_logger()) l->set_pattern(p); }
 inline void set_flush_level(level lv) { if (auto l = default_logger()) l->set_flush_level(lv); }
@@ -2399,7 +1987,6 @@ struct std::formatter<lg::level> : std::formatter<std::string_view> {
 // ---------------------------------------------------------------------------
 // 宏：用法最简，自动带上文件/行号/函数
 // ---------------------------------------------------------------------------
-// __LINE__ 本身就是 int 类型，不需要 static_cast
 #define LG_LOC ::std::source_location::current()
 
 #define LOG_TRACE(...)  ::lg::detail::log_default(::lg::level::trace,    LG_LOC, __VA_ARGS__)

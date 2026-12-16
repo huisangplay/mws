@@ -2,15 +2,11 @@
 // mws_stream.hpp —— 流式响应扩展（目录列表 / 静态文件挂载）
 //
 // 核心的 SSE、Content Provider、文件流式发送已经内置在 mws.hpp 里：
-//   res.sse()             —— Server-Sent Events
-//   res.content_provider()—— 内容提供者（支持 Range）
-//   res.file(path)        —— 文件流式发送（支持 Range / ETag / 304）
+//   res.sse() / res.content_provider() / res.file(path)
 //
-// 这个文件提供「开箱即用」的高层封装（mws::staticfiles 命名空间）：
-//   1. DirectoryListing —— 目录列表页面
-//   2. StaticFiles      —— 静态文件服务（带 Range / ETag / 目录列表）
-//
-// 依赖 mws.hpp，独立文件。
+// 本文件提供开箱即用的高层封装（mws::staticfiles）：
+//   DirectoryListing —— 目录列表页面
+//   StaticFiles      —— 静态文件服务（Range / ETag / 目录列表）
 // ===========================================================================
 #pragma once
 
@@ -35,37 +31,26 @@ namespace staticfiles {
 // ===========================================================================
 // 路径安全 —— 静态文件服务的核心防护
 //
-// 目录列表和静态文件服务都要做同一套检查，
-// 所以抽到这里（之前是两段一模一样的代码）。
+// 目录列表和静态文件服务共用同一套检查。
 // ===========================================================================
 namespace path_guard {
 
-// 检查相对路径里有没有「危险成分」。
+// 检查相对路径里有没有危险成分，拒绝 ".."、"\""、盘符（"C:"）。
 //
-// 拒绝：
-//   ".."        —— 目录回退
-//   "\\"        —— Windows 路径分隔符
-//   "C:"        —— 盘符
-//
-// 为什么直接禁掉 ".." 而不是规范化后再判断？
-//   因为规范化（lexically_normal）不处理符号链接，
-//   而且 "..." 这种名字是合法的文件名 ——
-//   直接禁 ".." 会误伤（但安全优先）。
+// 直接禁 ".." 而不是规范化后再判断：lexically_normal 不处理符号链接，
+// 而且 "..." 这种名字是合法文件名（会被误伤，但安全优先）。
 [[nodiscard]] inline bool looks_dangerous(std::string_view rel) {
     return rel.find("..") != std::string_view::npos ||
            rel.find('\\') != std::string_view::npos ||
            (rel.size() >= 2 && rel[1] == ':');
 }
 
-// 把相对路径拼到 root 下，并确认**没有逃出 root**。
-//
+// 把相对路径拼到 root 下，并确认没有逃出 root。
 // 返回 false 表示路径不合法（穿越 / 不存在 / 出错）。
 //
-// 为什么要 canonical 之后还要再比一次？
-//   因为 root 本身可能是符号链接（/var/www -> /data/www），
-//   而请求路径可能通过符号链接绕出去。
-//   所以两边都 canonical 化，再做「前缀匹配」。
-[[nodiscard]] inline bool resolve_within(const std::string& root, std::string_view rel,
+// root 本身可能是符号链接（/var/www -> /data/www），请求路径也可能通过
+// 符号链接绕出去，所以两边都 canonical 化，再做前缀匹配。
+[[nodiscard]] inline bool resolve_within(std::string_view root, std::string_view rel,
                            std::filesystem::path& out) {
     std::error_code ec;
 
@@ -79,15 +64,11 @@ namespace path_guard {
     auto canon_full = std::filesystem::weakly_canonical(full, ec);
     if (ec) return false;
 
-    // 前缀比较：full 必须以 root 开头
-    //
-    // 注意要加分隔符判断，否则 "/data/wwwsecret" 会被
-    // 误判成 "/data/www" 的子路径。
+    // 前缀比较：full 必须以 root 开头。
+    // 要加分隔符判断，否则 "/data/wwwsecret" 会被误判成 "/data/www" 的子路径。
     auto root_str = canon_root.string();
     auto full_str = canon_full.string();
     if (full_str.size() < root_str.size()) return false;
-    // ⭐ starts_with（C++20）—— 自带长度检查，
-    //    不用手写 `size() < root_str.size() &&` 守卫。
     if (!full_str.starts_with(root_str)) return false;
     if (full_str.size() > root_str.size()) {
         // root_str 结尾是分隔符的情况不用再查
@@ -108,17 +89,9 @@ namespace path_guard {
 // ===========================================================================
 // 1. 目录列表
 //
-// 生成一个 HTML 目录索引页：
-//
-//   /                 ->  列出 a.txt  b.png  subdir/
-//   /sub/             ->  列出 subdir 里的内容
-//
-// 特性：
-//   * 路径穿越防护（.. / 符号链接逃逸都会被拒绝）
-//   * 父目录链接（..）
-//   * 按「目录优先 + 名称」排序
-//   * 文件大小、修改时间
-//   * HTML 转义（防止 XSS）
+// 生成 HTML 目录索引页（/ -> 列出 a.txt b.png subdir/，/sub/ -> subdir 里的内容）。
+// 特性：路径穿越防护、父目录链接（..）、目录优先 + 名称排序、
+//       文件大小 / 修改时间、HTML 转义（防 XSS）。
 // ===========================================================================
 class DirectoryListing {
 public:
@@ -172,9 +145,8 @@ public:
             Entry e;
             e.name = it->path().filename().string();
 
-            // 每个 filesystem 查询前都要 ec.clear() ——
-            // 带 error_code 重载的函数在**成功时不会清除**调用方传入的 ec，
-            // 所以上一条查询留下的错误会粘到下一次判断里。
+            // 每个 filesystem 查询前都要 ec.clear()：带 error_code 重载的函数
+            // 成功时不会清除调用方传入的 ec，上一条查询的错误会粘到下一次判断。
             ec.clear();
             e.is_dir = it->is_directory(ec);
 
@@ -193,12 +165,7 @@ public:
                     std::chrono::system_clock::now());
                 std::time_t tt = std::chrono::system_clock::to_time_t(sys);
                 char buf[64];
-                std::tm tm{};
-#ifdef _WIN32
-                localtime_s(&tm, &tt);
-#else
-                localtime_r(&tt, &tm);
-#endif
+                std::tm tm = detail::localtime_of(tt);
                 std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
                 e.modified = buf;
             }
@@ -216,11 +183,10 @@ public:
         std::string out;
         out.reserve(1024 + entries.size() * 128);
 
-        // 标题只转义一次 —— <title> 和 <h1> 用的是同一份
-        //（以前算了两遍，每次都要新建一个 std::string）
+        // 标题只转义一次，<title> 和 <h1> 共用。
         std::string esc_title;
         if (title_.empty()) {
-            // "Index of " 无需转义的字符，直接追加；rel 段单独转义，避免整串拼接临时量
+            // "Index of " 无需转义，直接追加；rel 单独转义，避免整串拼接临时量。
             esc_title.reserve(9 + rel.size() + 16);
             esc_title += "Index of ";
             detail::html_escape(esc_title, rel);
@@ -232,9 +198,20 @@ public:
         out += "<title>";
         out += esc_title;
         out += "</title>\n";
+        out += "<link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,"
+               "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E"
+               "%3Crect width='64' height='64' rx='12' fill='%230f172a'/%3E"
+               "%3Crect x='9' y='10' width='46' height='32' rx='5' fill='none' stroke='%2338bdf8' stroke-width='4'/%3E"
+               "%3Cpath d='M18 21l9 6-9 6' fill='none' stroke='%2338bdf8' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E"
+               "%3Cpath d='M31 35h11' stroke='%2334d399' stroke-width='4' stroke-linecap='round'/%3E"
+               "%3Ccircle cx='19' cy='52' r='3.5' fill='%2334d399'/%3E"
+               "%3Ccircle cx='32' cy='52' r='3.5' fill='%23fbbf24'/%3E"
+               "%3Ccircle cx='45' cy='52' r='3.5' fill='%23f87171'/%3E"
+               "%3C/svg%3E\">\n";
         out += "<style>"
                "body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;"
-               "margin:2rem auto;max-width:60rem;padding:0 1rem;color:#222}"
+               "width:70%;margin:2rem auto;padding:0 1rem;color:#222}"
+               "@media(max-width:640px){body{width:92%}}"
                "h1{font-size:1.4rem;border-bottom:2px solid #eee;padding-bottom:.5rem}"
                "table{border-collapse:collapse;width:100%}"
                "th,td{text-align:left;padding:.45rem .6rem;border-bottom:1px solid #f2f2f2}"
@@ -286,8 +263,8 @@ public:
         return true;
     }
 
-    // HTML 转义 / URL 编码直接用 mws::detail::html_escape 与 mws::url::encode，
-    // 和其它地方（URL 构造等）保持同一份实现，避免规则不一致。
+    // HTML 转义 / URL 编码直接用 mws::detail::html_escape 与 mws::url::encode_into，
+    // 和其它地方共用同一份实现，避免规则不一致。
 
     // 人类可读的文件大小
     static std::string human_size(uintmax_t n) {
@@ -331,13 +308,10 @@ private:
 //
 //   mws::staticfiles::StaticFiles files{"./public"};
 //   files.serve(srv, "/static");
-//   files.directory_listing(true);      // 目录列表
+//   files.directory_listing(true);
 //   files.index("index.html");
 //
-// 这个类用 res.file() 实现，所以：
-//   * 支持 Range 请求（断点续传 / 视频拖动）
-//   * 支持目录列表
-//   * 支持自定义 404 页面
+// 用 res.file() 实现，所以支持 Range 请求、目录列表、自定义 404 页面。
 // ===========================================================================
 class StaticFiles {
 public:
@@ -368,30 +342,13 @@ public:
 
     // 挂载到服务器
     //
-    // ⚠️ 必须用 **get("/*") + head("/*")**，不能用 any("/*")。
-    //
-    // uWS 的路由树有两级：
-    //   * 方法级：root.children 里 "ANY"(*) 排**最后**
-    //   * 模式级：同一方法节点下，通配 "*" 排在静态段**之后**
-    //
-    // 如果用 any("/*")：
-    //   它进的是 ANY 方法节点 —— 而 mws 自己的 catch-all
-    //   （带约束路由 / 自定义方法 / 兜底路由）**也**在 ANY 方法节点，
-    //   而且 pattern **完全一样**（都是 "/*"）。
-    //
-    //   uWS 的 HttpRouter::add() 开头就是：
-    //       remove(methods[0], pattern, priority);   // 先删掉同 pattern 同优先级的
-    //   —— 所以两个 any("/*") **互相替换**，后注册的赢。
-    //   结果：静态文件服务会把 mws 的兜底路由**顶掉**
-    //   （或者反过来，看谁先注册）。
-    //
-    // 用具体的 GET / HEAD 方法就不会冲突：
-    //   它们进 GET / HEAD 方法节点，和 ANY 节点是两棵独立的树。
-    //
-    //   代价：未命中的 GET 请求会走到静态服务（返回 404），
-    //   而不是 mws 的兜底路由。
-    //   （想要兜底优先，就**别**用 StaticFiles::serve()，
-    //     或者把静态文件挂到独立前缀上并自己在 handler 里分发。）
+    // 必须用 get("/*") + head("/*")，不能用 any("/*")：
+    // uWS 的路由树里，ANY 方法节点排在最后、通配 "*" 排在静态段之后，
+    // 而 mws 自己的 catch-all 也是 ANY 方法节点下的 "/*"。
+    // uWS 的 HttpRouter::add() 会先 remove 同 pattern 同优先级的旧路由，
+    // 两个 any("/*") 互相替换，后注册的赢 —— 静态服务会把兜底路由顶掉。
+    // 用具体的 GET / HEAD 就进不同的树，不会冲突。代价是未命中的 GET
+    // 会走到静态服务（返回 404）而不是兜底路由。
     template <typename S>
     void serve(S& srv, std::string url_prefix = "/static") {
         if (!url_prefix.empty() && url_prefix.back() == '/') {
@@ -431,14 +388,9 @@ public:
         }
     }
 
-    // 处理一个相对路径
-    //
-    // ⚠️ 返回 void 而不是 bool：
-    //    之前返回 bool，但**每一条路径都 return true** ——
-    //    没有「没处理」的情况（找不到也回 404，穿越也回 403）。
-    //    恒真的返回值会让人误以为「返回 false = 没处理，让别的处理器接手」，
-    //    而实际上根本不会发生。
-    //    现在签名如实反映行为：**一定会写出响应**。
+    // 处理一个相对路径。
+    // 返回 void 而不是 bool：一定会写出响应（找不到 404、穿越 403），
+    // 恒真的 bool 返回值容易让人误以为 false = 没处理、交给别人接手。
     void handle(std::string_view rel, const Req& req, Res& res) {
         if (!rel.empty() && rel.front() == '/') rel.remove_prefix(1);
 
@@ -450,8 +402,7 @@ public:
 
         std::filesystem::path full;
         if (!path_guard::resolve_within(root_, rel, full)) {
-            // 分不清是「穿越」还是「不存在」——
-            // 这里统一报 403，避免通过状态码探测文件系统结构。
+            // 分不清是穿越还是不存在，统一报 403，避免用状态码探测文件系统结构。
             res.fail(status::FORBIDDEN, "forbidden path");
             return;
         }
@@ -459,13 +410,9 @@ public:
         std::error_code ec;
 
         // ---- 目录 -> 列表页 / index.html ----
-        //
-        // 注意：每次 filesystem 查询前都要 ec.clear()。
-        //
-        // 标准规定：带 error_code 重载的 filesystem 函数在**成功时不会清除**
-        // 调用方传入的 ec —— 它只在出错时写入。
-        // 所以上一行 is_directory() 留下的 ENOENT 会一直粘着，
-        // 导致后面的 is_regular_file() 即使成功，|| ec 也会判成失败。
+        // 每次 filesystem 查询前都要 ec.clear()：带 error_code 重载的函数
+        // 成功时不会清除传入的 ec，上一行 is_directory() 留下的 ENOENT
+        // 会让后面的 is_regular_file() 即使成功也被 `|| ec` 判成失败。
         ec.clear();
         if (std::filesystem::is_directory(full, ec) && !ec) {
             std::string_view dir_rel = rel;
@@ -483,7 +430,7 @@ public:
                 std::string html;
                 DirectoryListing dl(root_);
                 if (dl.render(dir_rel, html)) {
-                    // html() 会自己设 Content-Type，不用再 type() 一次
+                    // html() 自己会设 Content-Type
                     res.html(html);
                     return;
                 }
@@ -508,8 +455,8 @@ public:
         }
         if (precompressed_) {
             res.vary("Accept-Encoding");
-            // 与 compress 一致：用零分配的 AcceptEncodingTable 解析（完整 token、
-            // q 值语义）。显式 q=0 拒绝优先于通配 "*"；缺省时才看通配。
+            // 与 compress 一致：用零分配的 AcceptEncodingTable 解析。
+            // 显式 q=0 拒绝优先于通配 "*"；缺省时才看通配。
             compress::AcceptEncodingTable ae =
                 compress::parse_accept_encoding_fast(req.header("Accept-Encoding"));
             double wildcard = ae.quality_of("*");
@@ -534,10 +481,9 @@ public:
                 }
             }
         }
-        // res.file() 内部处理 Range / ETag / 304 / 分块读取
-        //
-        // ⚠️ 返回 false = 没发出去（客户端已断开 / 响应已被发送过）。
-        //    这种情况下不能再发错误响应 —— 响应通道已经关了。
+        // res.file() 内部处理 Range / ETag / 304 / 分块读取。
+        // 返回 false = 没发出去（客户端已断开 / 响应已发送过），
+        // 这时不能再发错误响应 —— 响应通道已经关了。
         if (!res.file(full)) return;
     }
 
@@ -545,7 +491,7 @@ private:
     std::string root_;
     std::string index_ = "index.html";
     std::string cache_control_ = "public, max-age=3600";
-    bool dir_listing_ = false;  // 安全默认：不暴露目录结构，显式 directory_listing(true) 才开
+    bool dir_listing_ = false;  // 安全默认：不暴露目录结构，显式开启
     bool precompressed_ = true;
 };
 

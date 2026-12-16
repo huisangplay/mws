@@ -4,91 +4,26 @@
 #define MWS_MOD_CONFIG
 
 // ===========================================================================
-// mws_config.hpp —— 配置文件 / 环境变量解析
+// mws_config.hpp -- 配置解析（环境变量 / .env / INI + 声明式校验）
 //
 //   #include "mws_config.hpp"     // 独立可用，不依赖 mws.hpp
 //
-// 为什么需要这个文件：
-//   服务端配置历来是「每个项目写一遍」的重复劳动：
-//
-//     std::getenv("PORT")          -> 返回 const char*，可能是 nullptr
-//     std::getenv("TIMEOUT")       -> 还得自己 atoi / stoi，还要 try/catch
-//     .env 文件                    -> 还得自己写个 parser
-//
-//   典型痛点：
-//     1. 类型转换到处 try/catch，忘了 catch 就崩
-//     2. 配置项缺失时，报错信息往往是 "stoi failed" 这种没法看的
-//     3. 一次只能查一个，要改一个错一次（改一个跑一次看到下一个错）
-//     4. .env 的引号 / 注释 / export 前缀各项目实现都不一样
-//
-// 本文件提供：
-//   * **类型安全读取**：int / double / bool / string，带默认值
-//   * **全量错误收集**：一次性报出所有缺失 / 非法项，而不是改一个错一个
-//   * **多来源**：环境变量 + .env 文件 + INI 风格段落
-//   * **零依赖**：只用标准库
-//
-// ---------------------------------------------------------------------------
-// 用法一：环境变量（最常见）
-//
 //   auto cfg = mws::config::from_env();
 //   int port = cfg.get_int("PORT", 8080);
-//   std::string host = cfg.get_str("HOST", "0.0.0.0");
-//   bool debug = cfg.get_bool("DEBUG", false);
-//
-//   // 必填项：缺失就记错误
 //   std::string secret = cfg.require_str("SECRET");
-//
-//   if (!cfg.ok()) {
-//       std::fprintf(stderr, "配置错误: %s\n", cfg.error_text().c_str());
-//       return 1;
-//   }
-//
-// ---------------------------------------------------------------------------
-// 用法二：.env 文件
-//
-//   // .env 文件格式：
-//   //   # 注释
-//   //   KEY=value
-//   //   KEY="带引号的值"
-//   //   KEY='单引号的值'
-//   //   export KEY=value          （export 前缀会被忽略）
-//   //   EMPTY=                    （空值）
-//
-//   auto cfg = mws::config::from_dotenv(".env");
-//   // 真实环境变量**优先**于 .env（.env 只做补充，不覆盖）
-//
-// ---------------------------------------------------------------------------
-// 用法三：INI 风格（带段落）
-//
-//   // config.ini
-//   //   [server]
-//   //   port = 8080
-//   //   host = 0.0.0.0
-//   //   [db]
-//   //   url = postgres://localhost/app
-//
-//   auto cfg = mws::config::from_ini("config.ini");
-//   int port = cfg.get_int("server.port", 8080);
-//   // 也可以用下划线别名：cfg.get_int("server_port", 8080)
-//
-// ---------------------------------------------------------------------------
-// 用法四：一次性校验（声明式）
+//   if (!cfg.ok()) std::fprintf(stderr, "%s\n", cfg.error_text().c_str());
 //
 //   auto r = mws::config::Validator()
 //               .require("SECRET", mws::config::req_str().min_len(16))
 //               .require("PORT", mws::config::req_int().range(1, 65535))
-//               .optional("TIMEOUT", mws::config::req_int())
 //               .optional_with_default("DEBUG", mws::config::req_bool(), "false")
 //               .run(cfg);
-//
-//   if (!r.ok()) { /* r.error_text() */ }
 //   int port = r.get_int("PORT");
 //
-// ---------------------------------------------------------------------------
-// 优先级（从高到低）
+// .env 支持 # 注释、单/双引号、export 前缀；INI 支持 [section]，
+// 段内键同时注册为 "section.key" 和 "section_key"。
 //
-//   真实环境变量 > .env 文件 > INI 文件 > 默认值
-//
+// 来源优先级（高到低）：真实环境变量 > .env > INI > 默认值。
 // ===========================================================================
 
 #include <cstdint>
@@ -96,7 +31,6 @@
 #include <fstream>
 #include <map>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -108,33 +42,6 @@ namespace config {
 
 namespace detail {
 
-// JSON 字符串转义（本文件故意不依赖 mws_json.hpp，保持零依赖独立可用）。
-inline void json_escape(std::string& out, std::string_view s) {
-    out += '"';
-    for (char ch : s) {
-        const auto c = static_cast<unsigned char>(ch);
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b";  break;
-            case '\f': out += "\\f";  break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:
-                if (c < 0x20) {
-                    static constexpr char kHex[] = "0123456789abcdef";
-                    out += "\\u00";
-                    out += kHex[(c >> 4) & 0x0F];
-                    out += kHex[c & 0x0F];
-                } else {
-                    out += static_cast<char>(c);
-                }
-                break;
-        }
-    }
-    out += '"';
-}
 
 }  // namespace detail
 
@@ -144,7 +51,6 @@ inline void json_escape(std::string& out, std::string_view s) {
 // ===========================================================================
 
 // 配置值统一用 string 存储，读取时再转成目标类型。
-// 这样「先取值后定类型」不会出问题，也方便把配置原样打印出来。
 using Value = std::string;
 
 // 一个配置来源（一组 key -> value）
@@ -157,29 +63,23 @@ using Source = std::map<std::string, Value, std::less<>>;
 struct ConfigError {
     // 出错的配置项名（"PORT" / "server.port"）
     std::string key;
-    // 错误信息
     std::string message;
 
     [[nodiscard]] std::string to_json() const {
         std::string out = "{\"key\":";
-        detail::json_escape(out, key);
+        mws::detail::json_escape(out, key);
         out += ",\"message\":";
-        detail::json_escape(out, message);
+        mws::detail::json_escape(out, message);
         out += "}";
         return out;
     }
 };
 
 // ===========================================================================
-// Config —— 配置容器
+// Config -- 配置容器
 //
-// 所有 get_* 方法都是**非抛异常**的：
-//   * 取不到 / 类型不对 -> 返回 fallback（或 nullopt）
-//   * 取不到 / 类型不对 -> 顺便记一条错误（可以用 ok() 检查）
-//
-// ⚠️ 设计取舍：get_* 在出错时会**记录错误**。
-//    这样「查 20 个配置项，最后统一看 ok()」的用法能一次报全问题。
-//    但如果你只想「试探性地读一下」，用 try_* 系列（不记录错误）。
+// 所有 get_* 都是非抛异常的：取不到 / 类型不对 -> 返回 fallback（或 nullopt），
+// 同时记一条错误（用 ok() 检查）。只想试探性读取时用 try_*（不记错误）。
 // ===========================================================================
 
 class Config : public mws::detail::ErrorList<ConfigError> {
@@ -193,14 +93,12 @@ public:
 
     // 合并另一个来源。
     //
-    // ⚠️ 语义：**已有的 key 不覆盖**（先到先得）。
-    //    这样可以按「优先级从低到高」的顺序依次 merge：
-    //      cfg.merge(ini);     // 最低
-    //      cfg.merge(dotenv);  // 覆盖 ini
-    //      cfg.merge(env);     // 覆盖 dotenv（真实环境变量优先）
+    // 语义：已有的 key 不覆盖（先到先得）——
+    // 按「优先级从低到高」依次 merge 即可：
+    //   cfg.merge(ini); cfg.merge(dotenv); cfg.merge(env);
     void merge(const Source& other) {
         for (const auto& [k, v] : other) {
-            src_.emplace(k, v);   // emplace：已存在就不动
+            src_.emplace(k, v);   // 已存在就不动
         }
     }
 
@@ -277,18 +175,7 @@ public:
         return *parsed;
     }
 
-    // 取整数；缺失或非法 -> 记错误，返回 0
-    //
-    // ⚠️ 和 get_int 的区别：
-    //    get_int 缺失时返回 fallback（fallback 可能是 0，也可能是别的）；
-    //    require_int **没有 fallback** —— 缺失就是缺失，返回 0 表示"没拿到"，
-    //    错误已经记进 errors() 里了。
-    //
-    //    为什么之前只有 require_str？
-    //      因为「必填」这个语义在字符串上最常见（密钥、地址、DSN）。
-    //      但整数配置同样有必填场景（PORT、WORKER_COUNT），
-    //      没有 require_int 就只能用 get_int + 手动检查 errors()，
-    //      API 这里是**不对称**的。
+    // 取必填整数；缺失或非法 -> 记错误，返回 0（无 fallback，用 ok() 判断）
     [[nodiscard]] int require_int(std::string_view key) const {
         const Value* v = find(key);
         if (!v) {
@@ -327,9 +214,7 @@ public:
 
     // 取 64 位整数；缺失或非法 -> 记录错误，返回 fallback
     //
-    // ⚠️ 为什么单独有 int64？
-    //    int 在 32 位平台只有 32 位范围（±21 亿）。
-    //    端口号、时间戳（毫秒）、文件大小这些都可能超。
+    // int64 用于时间戳（毫秒）、文件大小等超出 32 位 int 范围的值。
     [[nodiscard]] int64_t get_int64(std::string_view key,
                                     int64_t fallback = 0) const {
         const Value* v = find(key);
@@ -392,8 +277,7 @@ public:
     // ---- 布尔 ----
     //
     // 接受的字面量（和全 SDK 的 parse_bool 一致）：
-    //   true  / 1 / yes / on
-    //   false / 0 / no  / off
+    //   true / 1 / yes / on   false / 0 / no / off
 
     [[nodiscard]] bool get_bool(std::string_view key, bool fallback = false) const {
         const Value* v = find(key);
@@ -446,12 +330,8 @@ public:
 
     // 取列表；缺失 -> 返回 nullopt（不记录错误）
     //
-    // ⚠️ 为什么需要 try_list？
-    //    get_list 缺失时返回**空 vector**，
-    //    但「配置项没写」和「配置项写了但是空的」是两回事：
-    //      PORT_LIST=      -> 空的列表（用户明确表示「不要任何项」）
-    //      （没写 PORT_LIST） -> 空列表（用户没表达意见）
-    //    前者要报错，后者不该报错 —— 用 try_list 区分。
+    // 和 get_list 的区别：get_list 缺失和「显式空值」都返回空 vector，
+    // try_list 能区分「没写这个配置项」和「写了但是空的」。
     [[nodiscard]] std::optional<std::vector<std::string>>
     try_list(std::string_view key) const {
         const Value* v = find(key);
@@ -464,9 +344,7 @@ public:
     // ---- 别名 ----
     //
     // 同一个配置项可以有多个名字（比如 INI 的 "server.port" 和 "PORT"）。
-    // 用 alias() 建立「主名 -> 别名」的映射后，
-    // get_* 会先查主名，查不到再查别名。
-    //
+    // get_* 先查主名，查不到再查别名：
     //   cfg.alias("PORT", "server.port", "server_port");
     //   cfg.get_int("PORT", 8080);
 
@@ -481,11 +359,8 @@ public:
 
     // ---- 错误 ----
     //
-    // ⚠️ 错误列表的实现来自 detail::ErrorList<ConfigError> ——
-    //    和 config::Result / validate::Validator 共用同一份代码。
-    //    （以前三处各写一遍，改一处忘了改另一处就会行为不一致。）
-    //
-    // 基类提供：ok() / error_count() / errors() / error_json() / error_text()
+    // 错误列表由基类 detail::ErrorList<ConfigError> 提供：
+    // ok() / error_count() / errors() / error_json() / error_text()
 
     // 手工加一条错误
     void add_error(std::string_view key, std::string message) const {
@@ -524,17 +399,16 @@ private:
         return nullptr;
     }
 
-    static void split_list(const std::string& s, std::vector<std::string>& out) {
+    static void split_list(std::string_view s, std::vector<std::string>& out) {
         size_t start = 0;
         while (start <= s.size()) {
             size_t pos = s.find(',', start);
-            std::string_view piece =
-                (pos == std::string::npos)
-                    ? std::string_view(s.data() + start, s.size() - start)
-                    : std::string_view(s.data() + start, pos - start);
+            std::string_view piece = (pos == std::string_view::npos)
+                    ? s.substr(start)
+                    : s.substr(start, pos - start);
             piece = mws::detail::trim(piece);
             if (!piece.empty()) out.emplace_back(piece);
-            if (pos == std::string::npos) break;
+            if (pos == std::string_view::npos) break;
             start = pos + 1;
         }
     }
@@ -542,8 +416,8 @@ private:
     Source src_;
     std::map<std::string, std::vector<std::string>, std::less<>> aliases_;
 
-    // ⚠️ 错误列表在基类 detail::ErrorList<ConfigError> 里
-    //    （声明成 mutable —— get_* 是 const 的但要能记录错误）。
+    // 错误列表在基类 ErrorList 里（errors_ 是 mutable：
+    // get_* 是 const 的，但要能记录错误）。
 };
 
 // ===========================================================================
@@ -743,13 +617,11 @@ inline Rule req_double() { return Rule(RuleKind::Double); }
 inline Rule req_bool() { return Rule(RuleKind::Bool); }
 
 // ===========================================================================
-// Result —— 校验结果
+// Result -- 校验结果
 //
-// 和 Config 的区别：
-//   * Config 的错误是「读取时顺便记的」
-//   * Result 的错误是「按声明的规则集中校验出来的」
-//
-// 校验通过后，get_* 拿到的就是**确定类型**的值。
+// 和 Config 的区别：Config 的错误是读取时顺带记录的，
+// Result 的错误是按声明的规则集中校验出来的。
+// 校验通过后 get_* 拿到的是确定类型的值。
 // ===========================================================================
 
 class Result : public mws::detail::ErrorList<ConfigError> {
@@ -784,14 +656,9 @@ public:
         return v ? *v : fallback;
     }
 
-    // ⚠️ 为什么 int 和 int64 都要？
-    //    RuleKind::Int 的校验用的是 parse_int<int64_t> ——
-    //    也就是说「校验通过」的值可能超出 int 的 32 位范围
-    //    （比如毫秒时间戳、超大端口号）。
-    //    只给 get_int 的话，读回来会被静默截断 ——
-    //    校验说 OK，读出来是另一个数。
-    //
-    //    get_int64 返回完整值，get_int 保留 32 位快捷方式。
+    // int64 也存在：RuleKind::Int 校验用的是 parse_int<int64_t>，
+    // 校验通过的值可能超出 32 位 int（时间戳、大端口），
+    // 只给 get_int 会静默截断。
     [[nodiscard]] std::optional<int64_t> try_int64(std::string_view key) const {
         auto it = values_.find(key);
         if (it == values_.end()) return std::nullopt;
@@ -828,8 +695,7 @@ public:
 
     // ---- 错误 ----
     //
-    // ⚠️ 错误列表的实现来自 detail::ErrorList<ConfigError> ——
-    //    和 config::Config / validate::Validator 共用同一份代码。
+    // 错误列表由基类 detail::ErrorList<ConfigError> 提供。
 
 private:
     friend class Validator;
@@ -838,25 +704,15 @@ private:
 };
 
 // ===========================================================================
-// Validator —— 声明式校验器
-//
-// 用法：
+// Validator -- 声明式校验器
 //
 //   auto r = mws::config::Validator()
 //               .require("SECRET", mws::config::req_str().min_len(16))
 //               .require("PORT", mws::config::req_int().range(1, 65535))
-//               .optional("TIMEOUT", mws::config::req_int())
 //               .optional_with_default("DEBUG", mws::config::req_bool(), "false")
 //               .run(cfg);
 //
-//   if (!r.ok()) {
-//       std::fprintf(stderr, "配置错误: %s\n", r.error_text().c_str());
-//       return 1;
-//   }
-//   int port = r.get_int("PORT");   // 校验通过，类型确定
-//
-// ⚠️ 声明完规则**必须**调 run() 才能得到结果。
-//    Validator 本身是无状态的（规则在对象里），可以并发使用。
+// 声明完规则必须调 run() 才会得到结果；Validator 本身无状态，可并发使用。
 // ===========================================================================
 
 class Validator {
@@ -921,8 +777,8 @@ namespace detail {
 
 // Windows CRT 的 environ 访问器。
 //
-// ⚠️ MinGW / 新 MSVC CRT 提供 __p__environ()，旧 MSVC 提供 _environ。
-//    这里声明成 C 链接（不能放在函数体里）。
+// MinGW / 新 MSVC CRT 提供 __p__environ()，旧 MSVC 提供 _environ。
+// 必须是 C 链接，且不能放在函数体里。
 #if defined(_WIN32)
 extern "C" char*** __p__environ(void);
 #endif
@@ -932,24 +788,18 @@ extern "C" char*** __p__environ(void);
 // ===========================================================================
 // 配置文本解析的公共零件
 //
-// ⚠️ .env 和 INI 的「行级处理」几乎一样：
-//    按行切分 -> 去掉 \r -> trim -> 找 '=' -> 拆键值 -> 去引号。
-//    早期这两个解析器各写了一遍 —— 结果 .env 支持「行尾 # 注释」
-//    而 INI 不支持（行为静默分叉），修一处也容易漏另一处。
-//
-//    现在把共用的行级逻辑抽到下面几个 helper，
-//    两个解析器只保留**各自特有**的语义：
-//      * .env：export 前缀、行尾 # 注释
-//      * INI： [section] 段落
+// .env 和 INI 的行级处理相同（按行切分 -> 去 \r -> trim -> 找 '=' -> 拆键值 ->
+// 去引号），各自的语义差异只有：
+//   * .env：export 前缀、行尾 # 注释
+//   * INI： [section] 段落
 // ===========================================================================
 namespace detail {
 
-// 把一行的值部分规范化：
-//   * 去掉成对的单/双引号
-//   * 去掉引号外的行尾注释（仅 strip_comment 为 true 时）
+
+// 把一行的值部分规范化：去掉成对的单/双引号；
+// strip_comment 为 true 时再去掉引号外的行尾注释。
 //
-// ⚠️ 注释只在「# 前面是空白或行首」时才算注释 ——
-//    "KEY=a#b" 里的 '#' 是值的一部分。
+// 注释只在「# 前面是空白或行首」时才算 —— "KEY=a#b" 里的 '#' 是值的一部分。
 [[nodiscard]] inline std::string_view normalize_config_value(
         std::string_view val, bool strip_comment) {
     if (val.size() >= 2 &&
@@ -970,8 +820,8 @@ namespace detail {
 // 逐行迭代配置文本。
 //
 // 回调签名：bool(int line_no, std::string_view line)
-//   * line 已经去掉 \r 并 trim 过
-//   * 返回 false 表示**停止**迭代（提前结束）
+//   * line 已去掉 \r 并 trim
+//   * 返回 false 表示停止迭代
 template <typename Fn>
 inline void for_each_config_line(std::string_view text, Fn&& fn) {
     size_t pos = 0;
@@ -1020,26 +870,12 @@ inline void add_empty_key_error(std::vector<ConfigError>* errors_out,
     errors_out->push_back(ConfigError{"", std::move(msg)});
 }
 
-// 解析一行 "key=value"
+// 解析一行 "key=value"：找 '='，切分并 trim，键名为空或缺少 '=' 时记错误。
 //
-// ⚠️ 为什么单独抽出来？
-//
-//   .env 解析器和 INI 解析器都要做同一件事：
-//     1. 找 '='
-//     2. 没有 '=' -> 记错误，跳过
-//     3. 切分并 trim
-//     4. 键名为空 -> 记错误，跳过
-//     5. 处理值（去引号 / 去行尾注释）
-//
-//   以前两边各写一遍 —— 改一处忘了另一处，
-//   两个格式的「同一行」就会解析出不同的结果。
-//
-// 返回 true = 解析成功（key / value 被填上）。
+// 返回 true = 解析成功（key / value 被填上）；
 // 返回 false = 这一行无效（错误已记录到 errors_out）。
 //
-// strip_comment：要不要去掉行尾的 '#' 注释。
-//   .env  -> true  （"KEY=value # 注释" -> "value"）
-//   INI   -> false （INI 的值可能含 '#'）
+// strip_comment：是否去掉行尾 '#' 注释（.env 为 true，INI 为 false）。
 inline bool parse_config_kv(std::string_view line, int line_no,
                              bool strip_comment,
                              std::vector<ConfigError>* errors_out,
@@ -1068,8 +904,8 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 
 // 从环境变量构造。
 //
-// ⚠️ Windows 上环境变量名**大小写不敏感**，Linux 上敏感。
-//    这里原样保留键名，需要时用 alias() 做兼容。
+// Windows 上环境变量名大小写不敏感，Linux 上敏感；
+// 这里原样保留键名，需要时用 alias() 做兼容。
 [[nodiscard]] inline Source env_source() {
     Source src;
 #if defined(_WIN32)
@@ -1099,14 +935,12 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 // 支持：
 //   # 注释
 //   KEY=value
-//   KEY="双引号"        （去掉引号）
-//   KEY='单引号'        （去掉引号）
-//   export KEY=value    （忽略 export 前缀）
-//   KEY=                （空值）
-//   KEY=value # 注释    （行尾注释，仅对无引号的值生效）
+//   KEY="双引号" / KEY='单引号'   （去掉引号）
+//   export KEY=value              （忽略 export 前缀）
+//   KEY=                          （空值）
+//   KEY=value # 注释              （行尾注释，仅对无引号的值生效）
 //
-// 非法行会被跳过（返回的 Source 里没有这一项），
-// 同时记录在 errors_out 里（如果传了的话）。
+// 非法行会被跳过，同时记录在 errors_out 里（如果传了的话）。
 [[nodiscard]] inline Source parse_dotenv(std::string_view text,
                            std::vector<ConfigError>* errors_out = nullptr) {
     Source src;
@@ -1134,17 +968,14 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 
     return src;
 }
-// 从 .env 文件读取
+// 从 .env 文件读取。
 //
-// ⚠️ 文件不存在不算错误（返回空 Source）——
-//    .env 通常是可选的，缺失时用环境变量就行。
-[[nodiscard]] inline Source dotenv_source(const std::string& path,
+// 文件不存在不算错误（返回空 Source）—— .env 通常是可选的。
+[[nodiscard]] inline Source dotenv_source(std::string_view path,
                             std::vector<ConfigError>* errors_out = nullptr) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(std::string(path), std::ios::binary);
     if (!f) return {};
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    std::string text = ss.str();
+    std::string text = mws::detail::read_file_text(f);
     return parse_dotenv(text, errors_out);
 }
 
@@ -1154,13 +985,8 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 //   key = value
 //   ; 注释
 //
-// 段落外的 key 直接用原名（不带前缀）；
-// 段落内的 key 是 "section.key"。
-//
-// 另外还提供一个「下划线别名」：section 内的 key 同时以 "key" 和
-// "section_key" 两种形式注册，方便 "PORT" 和 "server.port" 都能取到。
-//
-// ⚠️ 别名不会覆盖已有的精确匹配。
+// 段落外的 key 用原名；段落内的 key 是 "section.key"，
+// 同时注册 "section_key" 别名（不覆盖已有的精确匹配）。
 [[nodiscard]] inline Source parse_ini(std::string_view text,
                         std::vector<ConfigError>* errors_out = nullptr) {
     Source src;
@@ -1211,13 +1037,11 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 }
 
 // 从 INI 文件读取
-[[nodiscard]] inline Source ini_source(const std::string& path,
+[[nodiscard]] inline Source ini_source(std::string_view path,
                           std::vector<ConfigError>* errors_out = nullptr) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(std::string(path), std::ios::binary);
     if (!f) return {};
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    std::string text = ss.str();
+    std::string text = mws::detail::read_file_text(f);
     return parse_ini(text, errors_out);
 }
 
@@ -1232,21 +1056,20 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 
 // 从 .env 文件构造 Config。
 //
-// ⚠️ 只含 .env 的值（不含环境变量）。
-//    要「环境变量优先」用 from_env_with_dotenv()。
-[[nodiscard]] inline Config from_dotenv(const std::string& path) {
+// 只含 .env 的值（不含环境变量）；要「环境变量优先」用 from_env_with_dotenv()。
+[[nodiscard]] inline Config from_dotenv(std::string_view path) {
     return Config(dotenv_source(path));
 }
 
 // 从 INI 文件构造 Config
-[[nodiscard]] inline Config from_ini(const std::string& path) {
+[[nodiscard]] inline Config from_ini(std::string_view path) {
     return Config(ini_source(path));
 }
 
 // 环境变量 + .env（环境变量优先）。
 //
-// .env 只做**补充**：真实环境变量已有的 key 不会被 .env 覆盖。
-[[nodiscard]] inline Config from_env_with_dotenv(const std::string& path) {
+// .env 只做补充：真实环境变量已有的 key 不会被 .env 覆盖。
+[[nodiscard]] inline Config from_env_with_dotenv(std::string_view path) {
     Config cfg;
     cfg.merge(dotenv_source(path));   // 低的先
     cfg.merge(env_source());          // 高的后（不覆盖已有的）
@@ -1254,8 +1077,8 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 }
 
 // 环境变量 + .env + INI（环境变量 > .env > INI）
-[[nodiscard]] inline Config from_all(const std::string& dotenv_path,
-                       const std::string& ini_path) {
+[[nodiscard]] inline Config from_all(std::string_view dotenv_path,
+                       std::string_view ini_path) {
     Config cfg;
     cfg.merge(ini_source(ini_path));
     cfg.merge(dotenv_source(dotenv_path));
@@ -1266,14 +1089,12 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 }  // namespace config
 
 // ===========================================================================
-// env —— 简版环境变量读取
+// env -- 简版环境变量读取
 //
-// 这是 mws_config.hpp 提供的「轻量入口」：
-//   * 只需要读一两个环境变量时，用这个最省事
-//   * 需要类型安全 + 错误收集 + 多来源时，用 mws::config::Config
+// 只读一两个环境变量时用这个；需要类型安全 + 错误收集 + 多来源时用
+// mws::config::Config。
 //
-// ⚠️ 这些函数**不记录错误**（没有地方记录），类型不对就返回 fallback。
-//    要知道「值是不是合法的」，请用 config::Config 的 get_int()。
+// 这些函数不记录错误：类型不对就返回 fallback。
 // ===========================================================================
 namespace env {
 
@@ -1312,10 +1133,7 @@ namespace env {
 
 // 取 64 位整数，缺失或非法时用 fallback
 //
-// 为什么要单独一个？
-//   get_int 返回 int —— 超过 INT_MAX 的值（比如纳秒时间戳、
-//   大端口号、64 位 ID）会被**静默截断**。
-//   Config 那边有 get_int64 对应，这里也补上，保持两边对称。
+// get_int 返回 int，超过 INT_MAX 的值会被静默截断；这里对应 Config::get_int64。
 [[nodiscard]] inline int64_t get_int64(std::string_view key, int64_t fallback = 0) {
     auto v = get(key);
     if (!v) return fallback;

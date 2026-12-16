@@ -1,23 +1,13 @@
 // ===========================================================================
-// mws_multipart.hpp —— 服务端 multipart/form-data 解析 + 流式请求体
-//
-// 解决两个「同类库都有、mws 原本没有」的缺口：
-//
-//   1. multipart 解析
-//      httplib / Crow / Drogon 全都有服务端 multipart 解析器，
-//      mws 之前只能**发** multipart（客户端），**收**不了。
-//
-//   2. 流式请求体
-//      之前 body 一定整体缓冲进 std::string 才进 handler，
-//      1GB 文件上传 = 1GB 内存（每个并发请求都这样）。
+// mws_multipart.hpp -- 服务端 multipart/form-data 解析 + 流式请求体
 //
 // 设计：
-//   * 解析器是**增量式**的：喂多少解析多少，不需要等 body 收齐
+//   * 解析器是增量式的：喂多少解析多少，不需要等 body 收齐
 //   * 文件部分可以边收边落盘（stream_to_file），内存占用恒定
-//   * 字段部分小于阈值时自动缓冲成 string，超过阈值转成临时文件
+//   * 字段部分小于阈值时缓冲成 string，超过阈值转成临时文件
 //
-// 依赖：仅标准库（不依赖 uWS 的 MultipartParser —— 自己实现边界解析，
-//       这样能精确控制「流式落盘」的行为，且不依赖 uWS 版本）
+// 只依赖标准库，自带边界解析（不依赖 uWS 的 MultipartParser），
+// 以便精确控制流式落盘行为。
 // ===========================================================================
 #pragma once
 
@@ -48,7 +38,7 @@ namespace mws {
 namespace multipart {
 
 // ===========================================================================
-// MultipartPart —— 一个表单部件（字段或文件）
+// MultipartPart -- 一个表单部件（字段或文件）
 // ===========================================================================
 class MultipartPart {
 public:
@@ -76,18 +66,12 @@ public:
     [[nodiscard]] bool is_file() const { return !filename_.empty(); }
     // 内容是否已转存到临时文件
     //
-    // ⚠️ 单一事实来源：只看 temp_path_ 是否为空。
-    //    早期版本这里还有**另一个** spilled_ 布尔字段，
-    //    由 mark_spilled() 设置 —— 但 spilled() 根本不看它，
-    //    于是 mark_spilled() 是个**空操作**（写进去没人读）。
-    //    两个字段表达同一件事 = 必然不同步。
-    //    现在只保留 temp_path_ 作为唯一依据。
+    // 单一事实来源：只看 temp_path_ 是否为空。
     [[nodiscard]] bool spilled() const { return !temp_path_.empty(); }
     // 落盘后的临时文件路径（spilled() 为真时有效）
     [[nodiscard]] const std::string& temp_path() const { return temp_path_; }
 
-    // 把内容追加到输出流（已落盘则从文件复制，否则从内存写）
-    //
+    // 把内容追加到输出流（已落盘则从文件复制，否则从内存写）。
     // 返回 false 表示写失败。
     [[nodiscard]] bool write_to(std::ostream& os) const {
         if (spilled()) {
@@ -109,18 +93,14 @@ public:
     //
     //   part.stream_to_file("uploads/" + part.filename());
     //
-    // 注意：
-    //   * 必须在**部件还没结束时**调用（也就是在 on_part 的数据回调里），
-    //     否则数据已经在内存里了（但仍然可以正确写出）
-    //   * 返回 false 表示打开文件失败
+    // 在部件结束前（on_part 的数据回调里）调用即可边收边写；
+    // 返回 false 表示打开文件失败。
     //
-    // ⚠️ [[nodiscard]]：打开失败时**什么都没发生**，
-    //    忽略返回值 = 上传文件静默丢失。
-    //    这点和同类的 write_to() 保持一致。
+    // [[nodiscard]]：打开失败时什么都没发生，忽略返回值 = 上传文件静默丢失。
     // =========================================================================
-    [[nodiscard]] bool stream_to_file(const std::string& path) {
+    [[nodiscard]] bool stream_to_file(std::string_view path) {
         if (!file_.is_open()) {
-            file_.open(path, std::ios::binary | std::ios::trunc);
+            file_.open(std::string(path), std::ios::binary | std::ios::trunc);
             if (!file_) return false;
         }
         return true;
@@ -134,31 +114,16 @@ public:
     //
     //   part.stream_to_file("uploads/" + part.safe_filename());
     //
-    // 为什么需要？
-    //   filename 是**客户端给的名字**，完全不可信：
+    // filename 来自客户端，完全不可信（"../../etc/passwd"、"/etc/shadow"），
+    // 直接拼进存储路径就是路径穿越漏洞。
     //
-    //     filename="../../etc/passwd"
-    //     filename="..\\..\\windows\\system32\\cmd.exe"
-    //     filename="/etc/shadow"
-    //
-    //   直接拼到存储路径上就是**路径穿越漏洞** ——
-    //   攻击者能写到你进程有权限的任何地方。
-    //
-    // safe_filename() 的处理：
-    //   * 去掉**所有**路径分隔符（'/' 和 '\'）
-    //     —— 不是只去掉开头的，是全部去掉。
-    //     （"a/../../b" 去掉分隔符后变成 "a....b"，没有目录语义了）
-    //   * 去掉 ".." 这种目录标记的特殊形态
-    //   * 去掉控制字符和 Windows 保留字符（<>:"/\|?*）
-    //   * 空的话给个默认值 "upload"
-    //
-    // 返回值**只含安全字符**，可以直接拼进路径。
+    // 处理：去掉所有路径分隔符和目录标记、控制字符、Windows 保留字符
+    // （<>:"/\|?*），空则用 fallback。返回值只含安全字符，可直接拼进路径。
     // =========================================================================
     [[nodiscard]] std::string safe_filename(std::string fallback = "upload") const {
         std::string out;
         out.reserve(filename_.size());
-        // ⚠️ 按字节过滤 —— char 是 signed 的，高位字节要转成 unsigned
-        //    才能正确地和 0x7F 这个边界比较。
+        // 按字节过滤：char 是 signed 的，高位字节要转成 unsigned 才能和边界比较。
         for (char ch : filename_) {
             const auto c = static_cast<unsigned char>(ch);
             // 路径分隔符和目录标记 —— 直接丢掉
@@ -171,8 +136,7 @@ public:
             out += static_cast<char>(c);
         }
 
-        // 去掉残留的 ".."（虽然分隔符已经去掉了，
-        //   但 ".." 不含分隔符，仍可能出现）
+        // 去掉残留的 ".."（分隔符已去掉，但 ".." 不含分隔符，仍可能出现）
         size_t p = 0;
         while ((p = out.find("..", p)) != std::string::npos) {
             out.erase(p, 2);
@@ -245,8 +209,8 @@ public:
 
     // ---- 复制支持 ----
     //
-    // MultipartPart 里有 ofstream（不可拷贝），所以拷贝构造要自定义：
-    // 只拷贝元信息和内存里的内容，**不拷贝流式文件句柄**。
+    // 含 ofstream（不可拷贝），所以自定义拷贝构造：
+    // 只拷贝元信息和内存内容，不拷贝流句柄。
     MultipartPart(const MultipartPart& o)
         : name_(o.name_), filename_(o.filename_),
           content_type_(o.content_type_), headers_(o.headers_),
@@ -269,30 +233,23 @@ private:
     // 流式写盘失败标记（磁盘满 / 配额 / 权限等）。
     // 由 flush_to_stream / write_chunk 置位，最后由 parser 检查并上报。
     bool write_failed_ = false;
-
 public:
     // 写入是否失败过（供 parser 判定整个上传是否成功）
     [[nodiscard]] bool write_failed() const { return write_failed_; }
 };
 
 // ===========================================================================
-// MultipartParser —— 增量式 multipart/form-data 解析器
-//
-// 用法：
+// MultipartParser -- 增量式 multipart/form-data 解析器
 //
 //   mws::multipart::MultipartParser parser(boundary);
-//
 //   parser.on_part([](MultipartPart& part) {
 //       if (part.is_file()) part.stream_to_file("uploads/" + part.filename());
 //       return true;               // 返回 false 中止解析
 //   });
-//   parser.on_field([](MultipartPart& part) {
-//       std::cout << part.name() << " = " << part.content() << "\n";
-//   });
-//
-//   parser.feed(chunk);           // 喂数据
-//   parser.finish();              // 结束
-//   parser.error();               // 解析错误信息
+//   parser.on_field([](MultipartPart& part) { /* ... */ });
+//   parser.feed(chunk);
+//   parser.finish();
+//   parser.error();
 // ===========================================================================
 class MultipartParser {
 public:
@@ -319,7 +276,6 @@ public:
     }
     MultipartParser& max_parts(size_t n) { max_parts_ = n; return *this; }
     MultipartParser& max_total_bytes(size_t n) { max_total_ = n; return *this; }
-    // 限额的设置入口是 max_parts() / max_total_bytes()，不再另设 *_limit() 读回别名。
 
     // 解析错误信息（空 = 没错误）
     [[nodiscard]] const std::string& error() const { return error_; }
@@ -331,13 +287,11 @@ public:
         feed_impl(data.data(), data.size());
     }
 
-    // ⭐ 用 std::span<const char> 而不是 (const char*, size_t)：
-    //    指针和长度打包成一个值，不可能出现「指针对、长度错」。
+    // 用 std::span<const char> 风格的范围重载：指针和长度打包成一个值，
+    // 不会出现「指针对、长度错」。
     //
-    // ⚠️ 但**不能**让 span 重载参与 `feed(std::string)` 这类调用的重载决议：
-    //    std::string 既能转成 string_view 又能转成 span<const char>，
-    //    两者都可行 -> **歧义**。
-    //    所以这里用模板 + 约束把 span 限制成「确实是 span 类型」才参与。
+    // 但用模板 + 约束限制成「确实是连续范围」才参与重载决议：
+    // 否则 std::string 既能转 string_view 又能转 span<const char>，产生歧义。
     template <std::ranges::contiguous_range R>
         requires std::convertible_to<std::ranges::range_value_t<R>, char>
     void feed(R&& r) {
@@ -362,12 +316,11 @@ private:
 
 public:
 
-    // 结束解析（检查是否有未闭合的部件）
+    // 结束解析（检查是否有未闭合的部件）。
+    // 最后一个部件后面本应有 "--boundary--"，这里对未闭合的情况宽容处理。
     void finish() {
         if (!error_.empty()) return;
         if (in_part_) {
-            // body 结束时部件没闭合 —— 正常情况下最后一个部件后面
-            // 会有 "--boundary--"，这里允许宽容处理
             close_part();
         }
     }
@@ -386,10 +339,9 @@ private:
         kDone,           // 结束标记已处理
     };
 
-    // 单个部件的**头部**大小上限（64 KB）
-    //
+    // 单个部件的头部大小上限（64 KB）。
     // 头部是一次性读入内存的（header_block 是 substr 出来的副本），
-    // 所以必须设上限 —— 否则客户端发一个几百 MB 的头部就能把内存打爆。
+    // 不设上限的话客户端发一个几百 MB 的头部就能打爆内存。
     static constexpr size_t kMaxHeaderSize = 64 * 1024;
 
     // ---- 状态 ----
@@ -437,21 +389,17 @@ private:
     //   --boundary--\r\n
     //
     // 状态机：
-    //   kSeekBoundary —— 找下一个 "--boundary"
-    //   kBoundaryEnd —— 已经找到 "--boundary"，等它后面的 CRLF
-    //   （分开是因为数据可能分多次到达，
-    //     「找到 boundary」和「boundary 后面是 CRLF」是两个独立事件）
+    //   kSeekBoundary -- 找下一个 "--boundary"
+    //   kBoundaryEnd  -- 已找到 "--boundary"，等它后面的 CRLF
+    // （分开是因为数据可能分多次到达，这是两个独立事件）
     bool consume_boundary() {
         while (true) {
             if (state_ == kSeekBoundary) {
                 size_t pos = buf_.find(dash_boundary_);
                 if (pos == std::string::npos) {
-                    // 没找到 —— 但可能是「半个边界」卡在末尾。
-                    // 保留最后 dash_boundary_.size()-1 个字节，其余丢掉。
-                    //
-                    // 注意：这里必须**丢掉**前面的数据 ——
-                    //       否则 buffer 会无限增长。
-                    //       （丢掉是安全的：边界之前的内容对解析没用。）
+                    // 没找到 —— 但末尾可能有「半个边界」。
+                    // 保留最后 dash_boundary_.size()-1 个字节，其余丢掉
+                    // （边界之前的内容对解析没用，不丢 buffer 会无限增长）。
                     if (buf_.size() >= dash_boundary_.size() - 1) {
                         buf_.erase(0, buf_.size() - (dash_boundary_.size() - 1));
                     }
@@ -483,17 +431,9 @@ private:
             } else if (buf_[after] == '\n') {
                 line_end = after + 1;
             } else {
-                // 不是合法的边界后缀 —— 回到寻找状态。
-                //
-                // 关键：**必须把这段假边界消费掉**（至少消费 1 字节），
-                // 否则会死循环：
-                //   buf_ 开头是 "--boundaryX..."，find() 又在 pos=0 找到它，
-                //   pos>0 为假 → 不 erase → 状态又回到 kBoundaryEnd →
-                //   还是同样的字节 → 无限循环（CPU 打满，线程永不返回）。
-                //
-                // 畸形 multipart 是客户端可控的 —— 这是个远程 DoS。
-                //
-                // 消费后从下一个位置继续找真正的边界。
+                // 不是合法的边界后缀：必须消费掉这段假边界（至少 1 字节），
+                // 否则会死循环（find 又在 pos=0 找到同一段 → 状态来回切）。
+                // 畸形 multipart 是客户端可控的，这是远程 DoS 风险。
                 buf_.erase(0, 1);
                 state_ = kSeekBoundary;
                 continue;
@@ -501,9 +441,8 @@ private:
 
             // ---- 找部件头的结束位置 ----
             //
-            // 注意：这里**不消费**任何东西 ——
-            //       只有当头部**完整**时才一次性消费（边界行 + 头 + 空行）。
-            //       这样数据分多次到达时不会丢状态。
+            // 这里不消费任何东西：只有头部完整时才一次性消费
+            // （边界行 + 头 + 空行），这样数据分多次到达时不会丢状态。
             size_t search_from = line_end;
             size_t hdr_end = buf_.find("\r\n\r\n", search_from);
             size_t sep = 4;
@@ -512,14 +451,11 @@ private:
                 hdr_end = buf_.find("\n\n", search_from);
                 sep = 2;
                 if (hdr_end == std::string::npos) {
-                    // 头还没收全 —— 保持状态，等更多数据
+                    // 头还没收全，等更多数据。
                     //
-                    // 上限检查的是**待收头部的大小**，不是整个 buf_：
-                    //   buf_ 里还有边界行和前置垃圾数据，
-                    //   用 buf_.size() 判断会把「合法的短头部 +
-                    //   一大段前置数据」误判成「头部过大」。
-                    //
-                    // （buf_ 里第一个 '\r' 之后的部分才是真正的头部。）
+                    // 上限检查的是「待收头部的大小」，不是整个 buf_：
+                    // buf_ 里还有边界行和前置垃圾，
+                    // 用 buf_.size() 会把「合法的短头部 + 一大段前置数据」误判成过大。
                     size_t header_len = buf_.size() - search_from;
                     if (header_len > kMaxHeaderSize) {
                         set_error("multipart 头部过大");
@@ -547,9 +483,8 @@ private:
     }
 
     // ---- 部件头部 ----
-    //
     // header_block 是不含空行、不含边界行的原始头部文本。
-    bool begin_part(const std::string& header_block) {
+    bool begin_part(std::string_view header_block) {
         cur_ = std::make_unique<MultipartPart>();
         parse_headers(*cur_, header_block);
 
@@ -567,18 +502,18 @@ private:
         return true;
     }
 
-    static void parse_headers(MultipartPart& part, const std::string& block) {
+    static void parse_headers(MultipartPart& part, std::string_view block) {
         size_t pos = 0;
         while (pos < block.size()) {
             size_t eol = block.find("\r\n", pos);
-            if (eol == std::string::npos) eol = block.size();
+            if (eol == std::string_view::npos) eol = block.size();
             std::string_view line(block.data() + pos, eol - pos);
             pos = eol + 2;
 
             if (line.empty()) continue;
 
             size_t colon = line.find(':');
-            if (colon == std::string::npos) continue;
+            if (colon == std::string_view::npos) continue;
 
             std::string key(detail::trim(line.substr(0, colon)));
             detail::lower_inplace(key);
@@ -587,8 +522,8 @@ private:
             part.add_header(key, val);
 
             if (key == "content-disposition") {  // key 已在上面统一转小写
-                auto name = extract_param(val, "name");
-                auto fname = extract_param(val, "filename");
+                auto name = detail::header_param_value(val, "name");
+                auto fname = detail::header_param_value(val, "filename");
                 if (!name.empty() || !fname.empty()) {
                     part.set_name(name);
                     part.set_filename(fname);
@@ -599,44 +534,22 @@ private:
         }
     }
 
-    // 从 Content-Disposition 里取参数（处理带引号的值）
-    //
-    // 注意：必须确保匹配的是**参数名本身**，而不是别的参数名的一部分。
-    //
-    //   Content-Disposition: form-data; filename="photo.png"
-    //   找 "name" ->  绝不能匹配到 "filename" 里的 "name"！
-    //
-    // （原来直接 find("name=")，会命中 "filename=" 里的 "name="，
-    //   于是没有 name= 的部件会拿到 filename 当 name ——
-    //    一个字段名被搞错，还可能造成路径穿越风险。）
-    static std::string extract_param(const std::string& header,
-                                     const std::string& param) {
-        return detail::header_param_value(header, param);
-    }
-
     // ---- 部件数据 ----
     bool consume_part_data() {
-        // 找下一个边界：  "\r\n--boundary"  或  "\n--boundary"
+        // 找下一个边界："\r\n--boundary" 或 "\n--boundary"。
         //
-        // 注意：marker 包含**前导的行尾**（那是上一个部件内容的结尾），
-        // 但边界标记本身 "--boundary" 要**留在** buffer 里 ——
-        // 因为 consume_boundary() 负责处理它（判断是普通边界还是结束标记）。
+        // marker 含前导行尾（上一个部件内容的结尾），但 "--boundary"
+        // 本身要留在 buffer 里（由 consume_boundary() 处理）。
+        // 所以这里只消耗到行尾：
+        //   "alice\r\n--BOUND"  ->  消耗 "\r\n" ->  剩下 "--BOUND"
+        //   "alice\n--BOUND"    ->  消耗 "\n"   ->  剩下 "--BOUND"
         //
-        // 所以这里只消耗到行尾为止：
-        //   "alice\r\n--BOUND"  ->  消耗 "\r\n"（2 字节）->  剩下 "--BOUND"
-        //   "alice\n--BOUND"    ->  消耗 "\n"（1 字节）->  剩下 "--BOUND"
+        // 也接受裸 LF：consume_boundary() 和 parse_headers() 都接受，
+        // 这里只找 CRLF 的话 LF-only 报文会找不到分隔符，
+        // 后面所有内容被当成字段值，且缓冲区无限增长。
         //
-        // 为什么要支持 LF：
-        //   consume_boundary() 接受 CRLF **和** 裸 LF 的边界行，
-        //   parse_headers() 也接受裸 LF 的头部 ——
-        //   但这里原来只找 CRLF。
-        //   → LF-only 报文（部分客户端会这么发）找不到分隔符，
-        //     后面所有内容都被当成字段值（实测拿到 "VALUE\n--"），
-        //     而且缓冲区无限增长。
-        //   → 行为不一致 = bug。
-        //
-        // 顺序很重要：先找 CRLF 版本，再找 LF 版本。
-        // （反过来会把 "\r\n" 误判成 "\n" 的一部分 —— 那就少消耗了 \r。）
+        // 顺序很重要：先找 CRLF 版本，再找 LF 版本
+        // （反过来会把 "\r\n" 误判成 "\n"，少消耗了 \r）。
         const std::string& crlf_marker = crlf_marker_;
         const std::string& lf_marker = lf_marker_;
 
@@ -648,23 +561,15 @@ private:
         }
 
         if (pos == std::string::npos) {
-            // 数据还没收完。
+            // 数据还没收完：只把确定不是边界前缀的字节交给用户。
+            // 末尾可能是 "\r\n--BOU" 这样的半个边界，必须留着。
             //
-            // 关键：只把**确定不是边界前缀**的字节交给用户。
-            // 缓冲区末尾可能有 "\r\n--BOU" 这样的半个边界，
-            // 那部分必须留着（下次 feed 可能把它补全）。
-            //
-            // 安全长度 = buf_.size() - (marker.size() - 1)
-            // 但要额外检查：末尾的 CRLF 也可能是边界的前缀 ——
-            //         所以保留 (marker.size() - 1) 字节就够了
-            //         （marker 包含前导 CRLF + "--boundary"）。
-            //
-            // 用 crlf_marker 的长度算（比 lf_marker 长 1），
-            // 这样能覆盖两种情况：末尾的 "\r\n--BOU" 和 "\n--BOU"。
+            // 安全长度 = buf_.size() - (marker.size() - 1)，
+            // 用 crlf_marker 的长度（比 lf_marker 长 1）能同时覆盖两种情况。
             size_t keep = crlf_marker.size() - 1;
             if (buf_.size() > keep) {
                 std::string_view ready(buf_.data(), buf_.size() - keep);
-                // 注意：ready 是 buf_ 的视图 —— 写完立刻 erase
+                // ready 是 buf_ 的视图，写完立刻 erase
                 cur_->write_chunk(ready);
                 buf_.erase(0, buf_.size() - keep);
             }
@@ -687,8 +592,8 @@ private:
 
         cur_->finish();
 
-        // 流式落盘失败（磁盘满 / 配额 / 权限）—— 整个上传判失败，
-        // 不能让业务拿到一个 bytes_ 正确但内容残缺的文件。
+        // 流式落盘失败（磁盘满 / 配额 / 权限）：整个上传判失败，
+        // 不能让业务拿到 bytes_ 正确但内容残缺的文件。
         if (cur_->write_failed()) {
             set_error("multipart: 写入文件失败");
             cur_.reset();
@@ -709,18 +614,14 @@ private:
 // ===========================================================================
 // 流式请求体（BodyStream）
 //
-// 用法：
-//
 //   srv.post("/ingest", [](const mws::Req& req, mws::Res& res) {
 //       req.body_stream([](std::string_view chunk, bool last) {
-//           // 边收边处理 / 落盘
 //           return true;    // 返回 false 中止
 //       });
 //   });
 //
-// 与 multipart 的区别：
-//   * body_stream 是**原始字节流**，不管是什么 Content-Type
-//   * multipart 是**结构化解析**，自动拆出字段和文件
+// 与 multipart 的区别：body_stream 是原始字节流（不看 Content-Type），
+// multipart 是结构化解析（自动拆出字段和文件）。
 // ===========================================================================
 class BodyStream {
 public:

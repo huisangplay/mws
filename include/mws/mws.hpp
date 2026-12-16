@@ -33,7 +33,7 @@
 //   static_assert(MWS_VERSION_MAJOR >= 0);
 //   if (MWS_VERSION_HEX >= 0x00010000) { /* 用了 1.x 才有的新 API */ }
 //
-// ⚠️ 这些宏是**编译期常量**，跟着头文件走 ——
+// 这些宏是**编译期常量**，跟着头文件走 ——
 //    升级库文件即可，不需要重新编译业务代码里的版本判断。
 // ===========================================================================
 #ifndef MWS_VERSION
@@ -149,69 +149,28 @@ namespace mws {
 // AbortState —— 「客户端断开」的状态和回调链
 // ===========================================================================
 //
-// 「客户端断开」有**两条**触发路径：
+// 断开有两条触发路径，可能同时发生：uWS 的 onAborted，以及 Server 的 SSE
+// 存活探测。两条都执行会重复跑用户回调，所以 CAS 必须和「搬空回调列表」
+// 一起在锁内完成：锁外 CAS 会让另一条路径看到 aborted==true 后当场执行，
+// 而赢家随后搬走的列表里还有同一批回调。
 //
-//   1. uWS 的 onAborted（服务器自己发现 socket 关了）
-//   2. Server 的 SSE 存活探测（发现客户端走了）
-//
-// 两条路径可能**同时**发生 —— 比如探测刚发现 socket 死了，
-// 紧接着 uWS 也回调了 onAborted。
-//
-// 如果两条路径都执行一遍回调，用户回调会跑两次
-//（比如 SseHub 的 close() 被调两次）。
-//
-// ⚠️ **CAS 必须在锁内** ——
-//
-//   如果在锁外 CAS：
-//     线程 A: CAS 成功 -> 还没拿锁
-//     线程 B: on_abort() 拿锁 -> 看到 aborted==true -> **当场执行回调**
-//     线程 A: 拿锁 -> 搬空列表 -> 列表里也可能有同一个回调
-//   -> 回调被执行**两次**。
-//
-//   在锁内 CAS（和搬空列表是一个原子步骤）：
-//     * on_abort() 先跑 -> 读到 false -> push -> 被搬空带走 ✓
-//     * onAborted 先跑 -> CAS + 搬空 ->
-//       on_abort() 读到 true -> 当场执行 ✓
-//   两种顺序都不丢回调，也不重复执行。
-//
-// ---------------------------------------------------------------------------
-// 为什么抽成独立结构（而不是 Res 的嵌套类型）？
-//
-//   因为**两条路径**都要用同一套「CAS + 搬空 + 执行」逻辑：
-//     * Req 的 onAborted 回调
-//     * Res 的 SSE 存活探测回调
-//
-//   以前两边各写一遍 —— 而且**写错了**：
-//   Req 那份没有 try/catch，回调抛异常会一路逃出去，
-//   落到 uWS 的 noexcept 回调上下文里 -> std::terminate()。
-//   Res 那份有 try/catch。
-//
-//   现在只有一份实现，行为必然一致。
+// Req 的 onAborted 和 Res 的 SSE 探测共用这套「CAS + 搬空 + 执行」逻辑，
+// 所以抽成独立结构。回调执行统一带 try/catch：调用方处于 noexcept 上下文，
+// 异常逃出去就是 std::terminate()。
 // ===========================================================================
 struct AbortState {
-    // 必须是原子量：写发生在 uWS 事件循环线程（onAborted 回调里），
-    // 读发生在业务线程池线程（Res::async() 里的 res.aborted()）。
-    // 普通 bool 跨线程读写是数据竞争（UB）——
-    // 实际后果是 worker 可能读到过期的 false，
-    // 继续往已断开的 socket 写，uWS 会直接 std::terminate()。
-    //
-    // 同一文件里的 SseSession::alive_ 就是用 std::atomic<bool> 实现的，
-    // 这里保持一致。
+    // 必须原子：事件循环线程写，业务线程读。读到过期的 false 会往已断开的
+    // socket 写，uWS 会直接 std::terminate()。
     std::atomic<bool> aborted{false};
 
-    // 回调列表：onAborted 会遍历它，而业务线程可能同时往里 push_back
-    //（比如 Res::sse() 在注册了 onAborted 之后才追加回调）。
-    // 没有锁的话，push_back 可能触发 vector 扩容导致遍历中的迭代器失效。
+    // onAborted 遍历时业务线程可能并发 push_back（vector 扩容会使迭代器失效）。
     std::mutex cb_mtx;
     std::vector<std::function<void()>> callbacks;
 
     // ---- 断开时执行所有回调 ----
     //
-    // ⚠️ 回调抛异常会被**吞掉**（记到 stderr）——
-    //   因为调用方在 noexcept 上下文里
-    //   （uWS 的 onAborted 回调、析构路径），
-    //   让异常逃出去就是 std::terminate()。
-    //   一个坏回调不该连累其它回调，也不该拖垮整个服务。
+    // 异常在内部吞掉（记 stderr）：调用方是 noexcept 上下文，
+    // 一个坏回调不该连累其它回调。
     void drain_callbacks() noexcept {
         std::vector<std::function<void()>> cbs;
         {
@@ -223,21 +182,13 @@ struct AbortState {
                 // 另一条路径已经触发过了 —— 什么都不做。
                 return;
             }
-            // 把回调列表**搬**一份出来再遍历：
-            // 业务线程可能正在往 callbacks 里 push_back，
-            // 直接遍历会撞上 vector 扩容（迭代器失效）。
-            //
-            // ⚠️ 用 std::move 而不是拷贝 ——
-            //    回调类型是 MoveOnlyFn（不可拷贝）。
-            //    在锁内把整个 vector 搬走，读端就拿到了**独占**的一份快照，
-            //    不会和并发 push_back 打架；
-            //    搬空之后新注册的回调会走 on_abort() 的「已断开」分支，
-            //    当场执行，不会丢。
+            // 在锁内搬走整个列表（回调是 MoveOnlyFn，不可拷贝），
+            // 避免与并发 push_back 冲突。搬空后新注册的回调会走
+            // on_abort() 的「已断开」分支当场执行，不会丢。
             cbs = std::move(callbacks);
             callbacks.clear();
         }
-        // ⚠️ 在锁**外**执行 —— 用户回调可能很慢，
-        //    不能占着锁（否则并发注册的回调会被卡住）。
+        // 在锁外执行：用户回调可能很慢，不能阻塞并发注册。
         for (auto& cb : cbs) {
             if (!cb) continue;
             try {
@@ -254,19 +205,13 @@ struct AbortState {
 // 状态码 / MIME
 // ===========================================================================
 //
-// ⚠️ 定义在 mws_str.hpp（不是 mws.hpp）——
-//    因为 mws_result.hpp（ApiError / Err 工厂）也要用它们，
-//    而 mws_result.hpp 是比 mws.hpp **更低层**的独立头
-//    （它只依赖 mws_json.hpp，不能拖进整个服务端）。
-//
-//    以前 status:: 在 mws.hpp 里，mws_result.hpp 只能用裸数字
-//    （make(404, ...)），于是同一个状态码在两处各写一遍 ——
-//    改一处忘了另一处就会漂移。
+// 定义在 mws_str.hpp：mws_result.hpp（ApiError / Err 工厂）也要用它们，
+// 而它是更低层的独立头（只依赖 mws_json.hpp），不能拖进整个服务端。
 
 // ===========================================================================
 // Env —— 环境变量辅助（替代配置文件的标准做法）
 //
-// ⚠️ 实现在 mws_config.hpp 里（连同完整的 config::Config）。
+// 实现在 mws_config.hpp 里（连同完整的 config::Config）。
 //    这里只做转出，方便 mws.hpp 的用户直接用 mws::env::get_int()。
 // ===========================================================================
 
@@ -362,8 +307,7 @@ inline std::string status_line(int code) {
 
 
 
-// MIME 推断（按扩展名）—— 零分配：扩展名视图 + iequals 大小写不敏感比较，
-// 不再 to_lower 构造临时 std::string（每次 file()/静态服务都走这里）。
+// MIME 推断（按扩展名）—— 零分配：扩展名视图 + iequals 大小写不敏感比较。
 inline std::string_view mime_of(std::string_view path) {
     // 只看文件名最后一段里的点：目录里的点不应误判（如 "/a.b/noext"）。
     size_t slash = path.find_last_of("/\\");
@@ -419,7 +363,7 @@ public:
 
     // 写入数据，返回写入的字节数
     //
-    // ⭐ 主接口用 std::span<const char> 而不是 (const char*, size_t)：
+    // 主接口用 std::span<const char> 而不是 (const char*, size_t)：
     //    指针和长度**打包成一个值**，不可能出现「指针对、长度错」
     //    这种失配（那会读到越界内存）。
     size_t write(std::span<const char> data) {
@@ -435,7 +379,7 @@ public:
 
     // 保留 (ptr, len) 形态的便利重载
     //
-    // ⚠️ std::span **不能**从 `f(ptr, len)` 隐式构造
+    // std::span **不能**从 `f(ptr, len)` 隐式构造
     //    （span 的两参构造函数不是隐式转换），所以这个重载必须显式保留，
     //    否则 `sink.write(buf.data(), buf.size())` 这种调用会编译失败。
     size_t write(const char* data, size_t len) {
@@ -453,7 +397,7 @@ private:
 
 // 直接往 uWS 的 res 上写一个错误响应（跳过 Res 包装）。
 //
-// ⚠️ 为什么需要这个 helper：
+// 为什么需要这个 helper：
 //    在「还没进入 Res 包装」的路径上（比如路由分派阶段的
 //    参数约束失败、body 大小超限、流式上传中断、Range 不可满足），
 //    只能直接操作 uWS 的 res 对象。
@@ -491,7 +435,7 @@ inline void write_request_timeout(ResPtr* res, const char* msg) {
 
 // 416 Range Not Satisfiable
 //
-// ⚠️ 单独抽出来的原因：这个错误有**两个**发送路径
+// 单独抽出来的原因：这个错误有**两个**发送路径
 //    （content_provider 和 send_file），两处以前各写一遍，于是：
 //      * 一处用 status::RANGE_NOT_SATISFIABLE，另一处用裸数字 416
 //      * Content-Range 头可能只在一处加了
@@ -530,42 +474,14 @@ public:
 
     // ---- 请求元数据快照 ----
     //
-    // 为什么需要快照？
+    // 带 body 的请求是「延迟响应」：body 收齐后才跑中间件链和 handler，
+    // 而那时 uWS 已回收/复用了请求头缓冲区，req->getMethod() 等返回的是垃圾。
+    // 所以在 dispatch 阶段（收 body 之前）把 method / path / query 拷贝出来，
+    // 之后统一从快照读。其它 header 仍走 uWS（body 期间不会被覆盖）。
     //
-    // 带 body 的请求（POST/PUT/PATCH）是「延迟响应」：
-    //   1. uWS 解析完请求行和头
-    //   2. 我们挂 onData 回调，开始收 body
-    //   3. body 收齐后，onData 回调里才跑中间件链和 handler
+    // 三段打包进一个 std::string（[method]\0[path]\0[query]），
+    // 一次 reserve + 一次 append，只付一次分配而不是三次。
     //
-    // 问题：第 3 步时，uWS 已经把「请求头缓冲区」回收/复用了，
-    //       此时再调 req->getMethod() / req->getUrl() 拿到的是**垃圾或空**。
-    //       （表现出来就是访问日志里 method/path 是空的。）
-    //
-    // 解决：在 dispatch 阶段（第 1 步之后、收 body 之前）把元数据**拷贝**出来，
-    //       之后所有访问都从快照读。
-    //
-    // 只拷 method / path / query 三个最常用的，
-    // 其它 header 仍然走 uWS（它们在 onData 时通常还有效，
-    // 因为 uWS 的 header 数组在 body 期间不会被覆盖）。
-    //
-    // ---- 性能：单缓冲 + SSO ----
-    //
-    // 之前是 3 个独立的 std::string（method_snap_ / path_snap_ / query_snap_）。
-    // 每个非空 string 至少一次堆分配 = **每个请求 2~3 次 malloc**。
-    //
-    // 现在打包到**一个** std::string 里：
-    //   [method][\0][path][\0][query]
-    //
-    // 短请求（method 7B + path 20B + 无 query = 28 字节）
-    // 落在 std::string 的 SSO 缓冲区里（libstdc++ 是 15 字节... 不够）。
-    //
-    // ⚠️ 所以用「一个独立的 SSO 缓冲」不现实 —— 路径动辄几十字节。
-    //
-    // 真正省下来的地方是**次数**：
-    //   3 次分配 -> 1 次分配（一次 reserve 到位 + 一次 append）。
-    // 对于高 QPS 服务，这是每请求 2 次 malloc 的差别。
-    //
-    // 布局：method\0path\0query
     //   method 偏移 0
     //   path   偏移 method_len + 1
     //   query  偏移 method_len + 1 + path_len + 1
@@ -622,10 +538,8 @@ public:
 
     // ---- 路由参数：/user/:id  ->  req.param("id") ----
     //
-    // 注意：带约束的路由（"/users/:id<int>"）没有注册到 uWS，
-    // 所以 uWS 的 getParameter() 取不到值。
-    // 这类路由的参数由 mws 自己的路由器提取后放进 params_，
-    // 这里优先从 params_ 里找。
+    // 带约束的路由（"/users/:id<int>"）没有注册到 uWS，getParameter() 取不到值，
+    // 参数由 mws 路由器提取后放进 params_，所以优先从 params_ 里找。
     [[nodiscard]] std::string_view param(std::string_view name) const {
         if (!params_.empty()) {
             for (auto& [k, v] : params_) {
@@ -905,7 +819,7 @@ public:
     //
     // 返回值指向内部缓存（decoded_path_），**在下一次调用前一直有效**。
     //
-    // ⚠️ 但它不是线程安全的：多个线程同时调 path_decoded() 会互相覆盖缓存。
+    // 但它不是线程安全的：多个线程同时调 path_decoded() 会互相覆盖缓存。
     //    正常用法（一个请求一个线程）没问题。
     [[nodiscard]] std::string_view path_decoded() const {
         decoded_path_ = url::decode(r_->getUrl(), false);
@@ -1118,7 +1032,7 @@ public:
         std::string_view header = r_->getHeader("cookie");
         if (header.empty()) return {};
 
-        // ⚠️ 解析规则见 detail::find_cookie() —— cookie() 和 has_cookie()
+        // 解析规则见 detail::find_cookie() —— cookie() 和 has_cookie()
         //    必须用**同一套**规则（否则两个方法的答案会不一致）。
         std::string_view val;
         if (!detail::find_cookie(header, name, val)) return {};
@@ -1226,9 +1140,7 @@ private:
     mutable std::vector<Slot> slots_;
     // 解码结果的暂存缓冲（让返回的 string_view 至少活到下一次调用）
     //
-    // 注意：这里**没有** decoded_query_ —— query 的解码由 uWS 自己完成
-    //（getQuery() 就地解码），不需要我们自己缓存。
-    // （以前有个 decoded_query_ 成员，声明了但从来没人用 —— 死代码。）
+    // query 的解码由 uWS 就地完成，不需要自己缓存。
     mutable std::string decoded_path_;
     mutable std::string method_buf_;
 
@@ -1343,7 +1255,7 @@ inline std::string format_event(std::string_view event, std::string_view id,
 struct SseProbeEntry {
     // 「客户端还在吗」—— 返回 false 表示已经断开。
     //
-    // ⚠️ 只在**事件循环线程**上被调用（Server::probe_sse_sessions）。
+    // 只在**事件循环线程**上被调用（Server::probe_sse_sessions）。
     std::function<bool()> probe;
 
     // 「客户端断了」的处置动作（跑在事件循环线程上）。
@@ -1398,18 +1310,10 @@ public:
     //
     // 为什么需要这个参数？
     //
-    // SSE 的响应头是 SseSession **直接写到 socket** 的
-    // （不走 Res 的 headers_ 列表）——
-    // 因为 SSE 要在 handler 返回后还能继续写，
-    // 头必须现在就发出去。
-    //
-    // 但这带来一个副作用：如果用户在 res.sse() 之前调了
-    // res.header("x-trace-id", "...")，那个头会被**丢掉**
-    // （因为 Res 的 headers_ 还没被写出去，Res 就已经标记成 sent_ 了）。
-    //
-    // 所以 res.sse() 会把当前 headers_ 传进来，由 SseSession 一并写出。
-    //
-    // 参数是 (key, value) 的列表，按写入顺序发出。
+    // SSE 的响应头由 SseSession 直接写到 socket（不走 Res 的 headers_ 列表），
+    // 因为 SSE 要在 handler 返回后继续写，头必须现在就发出去。
+    // 副作用：res.sse() 之前设的 header 会丢（headers_ 未写出，Res 已标记 sent_），
+    // 所以把当前 headers_ 传进来一并写出，按写入顺序发出。
     using ExtraHeader = std::pair<std::string, std::string>;
 
     // 用户是否设过某个头（大小写不敏感）
@@ -1425,73 +1329,32 @@ public:
 
     // ---- 共享的 IO 状态 ----
     //
-    // socket 指针 + 保护它的锁，放在**独立的 shared_ptr** 里。
-    //
-    // 为什么不能直接用成员变量？
-    //   因为「客户端断开」回调（uWS 的 onAborted）必须能把 socket 指针
-    //   置空，而这个回调：
-    //     * 跑在事件循环线程
-    //     * 可能活得比 SseSession 本身还久（session 析构了，回调还在
-    //       AbortState 里等着）
-    //
-    //   如果 socket 指针是 session 的普通成员，回调就够不着它 ——
-    //   只能靠一个标志位来「间接」阻止写入，
-    //   而标志位和「真正在写」之间有 TOCTOU 窗口：
-    //
-    //       广播线程: 检查标志(false) -> 写 socket
-    //       断开线程:                 置标志(true) -> 释放 socket
-    //                                ^^^^^^^^^^^^^^
-    //                                广播线程正在写的时候 socket 被释放了
-    //
-    //   把指针和锁放进共享状态之后，断开回调可以直接
-    //   「拿锁 -> 置空指针」，和写路径完全互斥：
-    //       写路径:    拿锁 -> 判空 -> 写 -> 解锁
-    //       断开回调: 拿锁 -> 置空 -> 解锁
-    //
-    //   两者严格串行，绝不会出现「写已释放内存」。
+    // socket 指针 + 保护它的锁，放在独立的 shared_ptr 里。
+    // 断开回调（uWS 的 onAborted）跑在事件循环线程，且可能比 SseSession
+    // 活得更久，必须能把 socket 指针置空。若指针是 session 的普通成员，
+    // 回调只能靠标志位间接阻止写入，而标志位与真正写入之间有 TOCTOU 窗口：
+    // 检查标志后、写 socket 前，socket 可能已被释放。
+    // 指针和锁放进共享状态后，写路径与断开回调都对同一把锁串行
+    // （拿锁 -> 判空 -> 写 / 置空），绝不会写已释放内存。
     struct IoState {
         std::mutex mtx;
         DataSink* res = nullptr;
         // 「socket 已经死了」标志。
         //
-        // ⚠️ 这个标志存在的唯一原因：
-        //    断开回调跑在**事件循环线程**上，
-        //    而它原来要去抢 io_->mtx —— 那把锁可能被**广播线程**持有，
-        //    而广播线程正卡在一次**阻塞式 socket 写**里
-        //    （客户端不读 -> 发送缓冲区满 -> send() 阻塞）。
-        //
-        //    结果：事件循环线程被断开回调卡住 -> 事件循环停摆 ->
-        //    客户端的断开永远处理不完 -> 整个服务卡死。
-        //
-        //    所以断开回调改成：
-        //      1. 先用**原子量**置位（永远不阻塞）
-        //      2. 再用 try_lock 尝试把指针置空（拿不到就算了 ——
-        //         写方在写之前一定会看到 dead 标志）
-        //
-        // 写方（write / done）必须先看这个标志：
-        //   看到 dead 就直接返回，绝不往已死的 socket 写。
+        // 断开回调跑在事件循环线程上，若它去抢 io_->mtx，而广播线程正卡在
+        // 阻塞式 socket 写里（客户端不读、缓冲区满），事件循环就会被卡死。
+        // 所以断开回调先原子置位（永不阻塞），再 try_lock 置空指针。
+        // 写方（write / done）写之前必须先看这个标志。
         std::atomic<bool> dead{false};
 
         // ---- 以下是为了让「延迟写任务」不依赖 SseSession 而存在的 ----
         //
-        // ⚠️ **为什么需要它们**：
-        //
-        //   defer 排队的写任务是在**下一轮事件循环**才执行的。
-        //   而这期间 SseSession 可能已经被销毁了
-        //   （业务线程 close() 了订阅 / Hub 摘掉了订阅者）。
-        //
-        //   老写法：
-        //       defer_hook_([this, io, buf]() { if (!io) return; write_now(buf); });
-        //   **完全无效** ——
-        //       任务里持有的是 io_ 的**副本**（shared_ptr），
-        //       session 析构后 io 依然非空（IoState 被副本续命了），
-        //       于是 write_now() 在**已析构的 session** 上执行
-        //       -> 访问已释放的 this->mtx_ -> **段错误**。
-        //
-        //   新写法：
+        // defer 排队的写任务在下一轮事件循环才执行，期间 SseSession 可能
+        // 已销毁。任务只持有 io_ 的副本（shared_ptr），IoState 会被副本续命，
+        // 所以绝不能通过它访问 session 自身的成员。
         //       把写路径需要的所有状态搬进 IoState（共享的），
         //       延迟任务只捕获 io_ 的 shared_ptr 副本，
-        //       **完全不碰 this** -> session 死了也不怕。✓
+        //       **完全不碰 this** -> session 死了也不怕。
         //
         // 「写路径需要的所有状态」：
         //   * res          —— socket 指针（已有）
@@ -1501,23 +1364,16 @@ public:
         //   * closed       —— 「客户端已断开」标志
         //   * write_mtx    —— session 级的写串行化锁
         //
-        // ⚠️ **锁顺序（全局唯一，必须一致）**：
+        // **锁顺序（全局唯一，必须一致）**：
         //
         //     write_mtx  ->  shared_lock  ->  io->mtx
         //
-        //   1. write_mtx   —— 同一 session 的写不能并发
-        //   2. shared_lock —— 和 Res 的其他写路径串行化
-        //   3. io->mtx     —— 保护 socket 指针（res）
-        //
-        //   Res 那边只碰 shared_lock（不碰 write_mtx / io->mtx），
-        //   所以不存在环路。✓
+        //   Res 那边只碰 shared_lock，所以不存在环路。
         std::shared_ptr<std::recursive_mutex> shared_lock;
         std::shared_ptr<std::atomic<bool>> abort_flag;
         std::atomic<bool> closed{false};
         // session 级的写串行化锁。
-        //
-        // ⚠️ 原来这是 SseSession 的成员 `mtx_`，
-        //    延迟任务无法安全访问（this 可能已析构）-> 搬到这里。
+        // 放在共享状态里，延迟任务才能安全访问（this 可能已析构）。
         std::mutex write_mtx;
     };
 
@@ -1528,11 +1384,8 @@ public:
                std::function<void(std::function<void()>)> defer_critical_hook = nullptr)
         :         io_(std::make_shared<IoState>()),
           retry_default_(retry_default),
-          // ⚠️ 初始化列表的顺序必须和**成员声明顺序**一致 ——
-          //    否则编译器会报 -Wreorder（而且这种警告往往是真 bug 的信号：
-          //    成员 A 的初始化表达式用到了尚未初始化的成员 B）。
-          //
-          //    声明顺序（见下方 private 段）：
+          // 初始化列表顺序必须与成员声明顺序一致，否则 -Wreorder，
+          // 且可能说明某个初始化表达式用到了尚未初始化的成员。
           //      io_ -> retry_default_ -> defer_hook_ -> defer_critical_hook_
           //      -> shared_lock_ -> done_ -> abort_flag_ -> probe_entry_
           defer_hook_(std::move(defer_hook)),
@@ -1608,7 +1461,7 @@ public:
     //
     // 注意：按 SSE 规范，id 之后必须跟一个空行才会被「提交」。
     void id(std::string_view v) {
-        // ⚠️ 用 reserve + append，而不是 "id: " + std::string(v) + "\n\n"：
+        // 用 reserve + append，而不是 "id: " + std::string(v) + "\n\n"：
         //    后者是「const char* + std::string」-> 先构造一个临时 string，
         //    再 + std::string(v) 又构造一个，再拼接 —— 至少两次堆分配。
     std::string buf;
@@ -1621,7 +1474,7 @@ public:
 
     // ---- 设置重连间隔（毫秒）----
     void retry(std::chrono::milliseconds ms) {
-        // ⚠️ 同 id()：先 reserve 再 append，避免多次临时分配。
+        // 同 id()：先 reserve 再 append，避免多次临时分配。
         const auto count = ms.count();
         std::string buf;
         buf.reserve(7 + 20 + 2);
@@ -1647,7 +1500,7 @@ public:
 
     // ---- 客户端是否已断开 ----
     [[nodiscard]] bool closed() const noexcept {
-        // ⚠️ closed_ 现在住在 io_ 里（共享状态）——
+        // closed_ 现在住在 io_ 里（共享状态）——
         //    这样延迟任务也能安全地看到它（不依赖 this）。
         if (!io_) return true;
         return io_->closed.load(std::memory_order_acquire);
@@ -1655,7 +1508,7 @@ public:
 
     // ---- 发送心跳（同时探测客户端是否还在）----
     //
-    // ⚠️ **为什么用「写」来探测，而不用 us_socket_is_closed**：
+    // **为什么用「写」来探测，而不用 us_socket_is_closed**：
     //
     //   `us_socket_is_closed(s)` 的文档明确说：
     //       "Only valid if memory has not yet been released"
@@ -1670,16 +1523,16 @@ public:
     //   uWS 的 `HttpResponse::write()` 内部自己判断 socket 是否已关闭
     //   （writeChunk -> us_socket_is_closed），
     //   而且它是在**当前还在处理这个 socket 的上下文**里被调用的。
-    //   写失败（返回 false）= 客户端已经走了。✓
+    //   写失败（返回 false）= 客户端已经走了。
     //
     // 返回 true = 写入成功（客户端还在）。
     //
-    // ⚠️ 必须在**事件循环线程**上调用（写 socket 的线程约束）。
+    // 必须在**事件循环线程**上调用（写 socket 的线程约束）。
     //
-    // ⚠️ 锁顺序必须和 write_to_io() 一致：
+    // 锁顺序必须和 write_to_io() 一致：
     //    **先 io->write_mtx，再共享锁**。否则会形成环路死锁。
     //
-    // ⚠️ 这是 static 的 —— 只依赖 io_（共享状态），
+    // 这是 static 的 —— 只依赖 io_（共享状态），
     //    所以探测条目（活得比 session 久）也能安全调用。
     static bool heartbeat_to_io(const std::shared_ptr<IoState>& io) {
         if (!io) return false;
@@ -1703,12 +1556,8 @@ public:
                 io->res = nullptr;
                 return false;
             }
-            // 写一个 SSE 注释（心跳）——
-            // 同时也是「客户端还在不在」的探测。
-            //
-            // ⚠️ 写失败不能直接返回 false 就完事 ——
-            //    还得把「已断开」的状态记下来（closed / dead），
-            //    否则下次探测还会再写一次（往死 socket 上写）。
+            // 写一个 SSE 注释（心跳），同时探测客户端是否还在。
+            // 写失败时必须记下 closed / dead，否则下次探测还会往死 socket 写。
             bool ok = io->res->write(": hb\n\n");
             if (!ok) {
                 io->closed.store(true, std::memory_order_release);
@@ -1719,60 +1568,31 @@ public:
         }
     }
 
-    // 成员版本（转发到 heartbeat_to_io）
-    //
-    // ⚠️ 返回 false 表示「心跳没发出去」——
-    //    调用方如果关心连接是否还活着，应该检查这个返回值。
+    // 成员版本（转发到 heartbeat_to_io）。返回 false 表示心跳没发出去。
     [[nodiscard]] bool heartbeat() { return heartbeat_to_io(io_); }
 
     // ---- 结束事件流 ----
     //
-    // ⚠️ 和 write() 一样：跨线程时排到事件循环线程上做。
-    //    end() 也是一次 socket 写（发 0\r\n\r\n），同样可能阻塞。
+    // 和 write() 一样：跨线程时排到事件循环线程的 defer 队列。
+    // end() 也是一次 socket 写（0\r\n\r\n），同样可能阻塞。
     //
-    // ⚠️ **必须和 write() 走同一条路径（defer 队列）** ——
+    // 必须和 write() 走同一条路径，否则 end 标记会先于排队的数据帧写出，
+    // 而 end() 之后 socket 已结束，客户端收不到数据。
+    // 在同一队列里按 FIFO 执行即可保证先写数据、再结束。
     //
-    //   否则会出现「数据帧丢失」：
-    //
-    //     handler 里:
-    //         sse->send("hello");   -> 排到 defer 队列（本轮结束才写）
-    //         sse->done();          -> 如果直接写，立刻发 0\r\n\r\n
-    //
-    //   结果：**结束标记先出去**，数据帧后出去 ——
-    //   而 uWS 的 end() 之后 socket 就结束了，
-    //   排队中的数据帧再也写不出去 -> **客户端收不到数据**。
-    //
-    //   排到同一个队列里就能保证**顺序**：
-    //     队列: [write("hello"), end()]
-    //   事件循环按 FIFO 执行 -> 先写数据，再结束。✓
-    //
-    // ⚠️ **done() 走的是「关键任务」入口**（defer_critical_hook_）——
-    //
-    //   原因：done() 是「结束响应」——
-    //   丢了它 socket 就永远不结束 -> 客户端一直挂着 -> **连接泄漏**。
-    //   所以它不能被普通队列的容量限制挤掉。
-    //
-    //   ⚠️ **但顺序不会乱** ——
-    //   关键任务和普通任务在**同一个队列**里（DeferTask.critical 标记），
-    //   drain_deferred() 严格按 FIFO 执行。
-    //   所以：
-    //       sse->send("hello")  -> 队列位置 1
-    //       sse->done()         -> 队列位置 2
-    //   -> 先写数据，再结束。✓
-    //
-    //   （之前试过「两个独立队列 + 关键队列优先」——
-    //    那会破坏顺序：end() 先执行 -> 数据帧再也写不出去。
-    //    实测：stream_test 的 SSE 帧全部丢失。）
+    // done() 走「关键任务」入口（defer_critical_hook_）：丢了它 socket
+    // 永远不结束，连接泄漏。关键任务和普通任务在同一个队列里，
+    // 凭 DeferTask.critical 标记区分，顺序不会乱。
+    // （两个独立队列 + 关键队列优先会破坏顺序，实测会丢 SSE 帧。）
     void done() {
-        // ⚠️ CAS **立刻**做（不是在延迟任务里）——
-        //    否则 done() 被调两次会排两个 end() 任务，
-        //    第二个会往已经结束的 socket 上写。
+        // CAS 立刻做（不在延迟任务里），否则 done() 被调两次会排两个 end()，
+        // 第二个会往已经结束的 socket 上写。
         bool expected = false;
         if (!done_.compare_exchange_strong(expected, true)) return;
 
         // 优先用「关键任务」入口（不可丢弃）
         if (defer_critical_hook_) {
-            // ⚠️ 排队执行（只捕获 io_，不捕获 this）
+            // 排队执行（只捕获 io_，不捕获 this）
             auto io = io_;
             defer_critical_hook_([io]() {
                 if (!io) return;
@@ -1802,20 +1622,20 @@ public:
 
     // 结束 chunked 响应（只依赖共享的 IoState）
     //
-    // ⚠️ 这是 static 的 —— 延迟任务可以安全调用（不依赖 session 存活）。
+    // 这是 static 的 —— 延迟任务可以安全调用（不依赖 session 存活）。
     static void end_io(const std::shared_ptr<IoState>& io) {
         if (!io) return;
-        // ⚠️ 锁顺序和 write_to_io() 一致：先 write_mtx，再共享锁。
+        // 锁顺序和 write_to_io() 一致：先 write_mtx，再共享锁。
         std::lock_guard<std::mutex> wlk(io->write_mtx);
         std::unique_lock<std::recursive_mutex> slk;
         if (io->shared_lock) {
             slk = std::unique_lock<std::recursive_mutex>(*io->shared_lock);
         }
         {
-            // ⚠️ 和 write() 一样，socket 指针的访问必须在 io->mtx 下 ——
+            // 和 write() 一样，socket 指针的访问必须在 io->mtx 下 ——
             //    「客户端断开」回调用同一把锁把指针置空。
             std::lock_guard<std::mutex> ilk(io->mtx);
-            // ⚠️ 先看 dead 标志（见 IoState::dead 的说明）。
+            // 先看 dead 标志（见 IoState::dead 的说明）。
             if (io->dead.load(std::memory_order_acquire)) {
                 io->closed.store(true, std::memory_order_release);
                 io->res = nullptr;
@@ -1842,7 +1662,7 @@ public:
     //
     // 由客户端断开回调（uWS 的 onAborted）调用。
     //
-    // ⚠️ **必须**在 mtx_ 保护下把 res_ 置空 —— 这是整个 SSE 生命周期的
+    // **必须**在 mtx_ 保护下把 res_ 置空 —— 这是整个 SSE 生命周期的
     //    **唯一**安全点：
     //
     //   uWS 在 socket 关闭时的顺序是：
@@ -1863,10 +1683,10 @@ public:
     //
     //   绝不会出现「写已释放内存」。
     //
-    // ⚠️ 这个回调跑在**事件循环线程**（uWS 的 on_close）。
+    // 这个回调跑在**事件循环线程**（uWS 的 on_close）。
     //    而广播可能跑在任意业务线程 —— 两边靠 mtx_ 同步。
     void mark_socket_dead() {
-        // ⚠️ **先置原子标志**（永不阻塞）——
+        // **先置原子标志**（永不阻塞）——
         //    这个回调跑在**事件循环线程**上。
         //    如果它去抢 io_->mtx，而广播线程正持有那把锁卡在
         //    一次阻塞式 socket 写里（客户端不读 -> 缓冲区满），
@@ -1878,7 +1698,7 @@ public:
             io_->dead.store(true, std::memory_order_release);
             // 再尽力把指针置空（拿不到锁就算了，dead 标志已经够用了）。
             //
-            // ⚠️ 用 try_lock 而不是 lock ——
+            // 用 try_lock 而不是 lock ——
             //    事件循环线程**绝对不能**在这里阻塞。
             std::unique_lock<std::mutex> lk(io_->mtx, std::try_to_lock);
             if (lk.owns_lock()) {
@@ -1904,7 +1724,7 @@ public:
     //
     // 返回给 Server 登记用的条目。
     //
-    // ⚠️ 返回的是 **weak_ptr**：
+    // 返回的是 **weak_ptr**：
     //   Server 只能持有弱引用 —— 会话随时可能被业务线程销毁，
     //   Server 绝不能因为它而延长会话寿命
     //   （SSE 会话可能活很久，服务器不该「钉住」它）。
@@ -1925,7 +1745,7 @@ public:
     //   4. 执行用户注册的 on_abort 回调
     void setup_probe_entry(std::function<void()> on_disconnect) {
         auto entry = std::make_shared<SseProbeEntry>();
-        // ⚠️ **只捕获 io_，绝不捕获 this** ——
+        // **只捕获 io_，绝不捕获 this** ——
         //    探测条目活得可能比 session 久
         //    （Server 持弱引用，但 entry 自己被 session 持有；
         //    session 析构后 entry 也会析构 ——
@@ -1941,7 +1761,7 @@ public:
             // 1. 置位「socket 已死」
             if (io) {
                 io->dead.store(true, std::memory_order_release);
-                // ⚠️ try_lock —— 绝不能在事件循环线程上阻塞
+                // try_lock —— 绝不能在事件循环线程上阻塞
                 //    （广播线程可能正持有 io->mtx 卡在一次阻塞式写里）。
                 std::unique_lock<std::mutex> lk(io->mtx, std::try_to_lock);
                 if (lk.owns_lock()) {
@@ -1975,7 +1795,7 @@ private:
 
     // ---- 写数据 ----
     //
-    // ⚠️ **跨线程写必须排到事件循环线程上**（defer_hook_ 存在时）：
+    // **跨线程写必须排到事件循环线程上**（defer_hook_ 存在时）：
     //
     //   uWS 的 socket 写是**阻塞式**的 ——
     //   客户端不读数据时，发送缓冲区填满，send() 就一直卡着。
@@ -2002,7 +1822,7 @@ private:
         // s 可能指向调用方的临时缓冲（比如 format_event 的结果），
         // 排队是异步的，必须拷贝。
         std::string buf(s);
-        // ⚠️ **只捕获 io_ 的副本，绝不捕获 this**。
+        // **只捕获 io_ 的副本，绝不捕获 this**。
         //
         // 延迟任务在**下一轮事件循环**才执行，
         // 而这期间 SseSession 可能已经被销毁
@@ -2031,7 +1851,7 @@ private:
 
     // 往 socket 写（只依赖共享的 IoState，不依赖 SseSession）
     //
-    // ⚠️ 这是**唯一**真正写 socket 的地方。
+    // 这是**唯一**真正写 socket 的地方。
     //    它只操作 io_ 里的状态 —— 所以延迟任务可以安全地调用它，
     //    即使 SseSession 已经析构。
     static void write_to_io(const std::shared_ptr<IoState>& io,
@@ -2045,19 +1865,19 @@ private:
         // Res 那边是「先 write_mtx（Res 自己的），再 ensure_headers
         // （不碰这里的锁）」，所以两边不存在环路，不会死锁。
         //
-        // ⚠️ 共享锁可能为空（独立创建的 SseSession）——
+        // 共享锁可能为空（独立创建的 SseSession）——
         //    用 shared_lock_guard 统一处理「可空锁」。
         std::unique_lock<std::recursive_mutex> slk;
         if (io->shared_lock) {
             slk = std::unique_lock<std::recursive_mutex>(*io->shared_lock);
         }
-        // ⚠️ socket 指针的读写必须在 io->mtx 保护下 ——
+        // socket 指针的读写必须在 io->mtx 保护下 ——
         //    「客户端断开」回调会在同一个锁下把指针置空。
         //    这样「判空 + 写」和「置空」严格互斥，
         //    绝不会出现「写一个已经被 uWS 释放的 socket」。
         {
             std::lock_guard<std::mutex> ilk(io->mtx);
-            // ⚠️ 先看 dead 标志（见 IoState::dead 的说明）：
+            // 先看 dead 标志（见 IoState::dead 的说明）：
             //    断开回调可能正在等这把锁（或者已经等不到），
             //    但它**一定**已经置了 dead —— 所以这里能立刻停下来。
             if (io->dead.load(std::memory_order_acquire)) {
@@ -2079,7 +1899,7 @@ private:
 
     // 共享的 IO 状态（socket 指针 + 保护它的锁）
     //
-    // ⚠️ 必须是 shared_ptr：断开回调（uWS 的 onAborted）要靠它
+    // 必须是 shared_ptr：断开回调（uWS 的 onAborted）要靠它
     //    把 socket 指针置空，而那个回调可能比 session 活得久。
     std::shared_ptr<IoState> io_;
     std::chrono::milliseconds retry_default_;
@@ -2104,7 +1924,7 @@ private:
     //
     //   共享一把锁就能把所有写路径串行化。
     //
-    // ⚠️ 必须是 shared_ptr，**不能**是裸指针：
+    // 必须是 shared_ptr，**不能**是裸指针：
     //
     //   Res（连同它的 write_mtx_）是请求级对象 ——
     //   handler 返回后 Ctx 被销毁，Res 也就没了。
@@ -2122,7 +1942,7 @@ private:
     std::atomic<bool> done_{false};
     // 「客户端断开」标志
     //
-    // ⚠️ 真正的状态住在 io_->abort_flag（共享）——
+    // 真正的状态住在 io_->abort_flag（共享）——
     //    延迟写任务要能独立看到它。
     //    这个成员只是 session 侧的引用。
     std::shared_ptr<std::atomic<bool>> abort_flag_;
@@ -2144,31 +1964,12 @@ private:
 //   * Res 必须在 handler 内构造
 //   * 析构时若还没发送过，会自动 end()（RAII 兜底），避免连接挂死
 //
-// ===========================================================================
-// 线程安全
-// ===========================================================================
-//
-// 正常路径（不 detach）：
-//   整个请求处理都在 uWS 事件循环线程里 —— **没有任何并发**，
-//   所有成员都可以当普通变量用。
-//
-// 异步路径（detach() / async()）：
-//   Res 的所有权被转移到业务线程池线程。此时：
-//
-//   * **状态标志**（sent_ / detached_ / deferred_ / deferred_sent_）
-//     是 std::atomic —— 事件循环线程可能同时在 finalize() 里读它们。
-//
-//   * **写操作**（write / end_stream / send_raw / ensure_headers）
-//     受 write_mtx_ 保护 —— uWS 的 cork 缓冲区不是线程安全的。
-//     锁只在 detached_ 为 true 时才真正获取（正常路径零开销）。
-//
-//   * **响应头**（headers_ / owned_headers_ / header_index_）
-//     **不是线程安全的** —— 约定是「detach 之后不要再改 header」。
-//     如果确实需要，改成「在 detach 之前设置好所有 header」。
-//
-//   * **客户端断开检测**（aborted()）是安全的 ——
-//     用 acquire/release 配对的原子量。
-//
+// 线程安全：
+//   正常路径（不 detach）：全程在事件循环线程，没有并发。
+//   异步路径（detach() / async()）：所有权转移到业务线程池线程。
+//   * 状态标志（sent_ / detached_ / deferred_ / deferred_sent_）是原子量
+//   * 写操作受 write_mtx_ 保护（cork 缓冲不是线程安全的）
+//   * 响应头不是线程安全的：detach 之后不要再改 header
 // ===========================================================================
 class Res {
   public:
@@ -2186,7 +1987,7 @@ class Res {
             r_->onAborted([state]() {
                 // 断开协议（CAS + 搬空 + 执行）见 AbortState::drain_callbacks()。
                 //
-                // ⚠️ 两条触发路径（uWS 的 onAborted / Server 的 SSE 存活探测）
+                // 两条触发路径（uWS 的 onAborted / Server 的 SSE 存活探测）
                 //    共用这一份实现 —— 保证「回调只执行一次、不丢失」，
                 //    而且异常不会逃进 uWS 的 noexcept 上下文。
                 state->drain_callbacks();
@@ -2198,7 +1999,7 @@ class Res {
     Res& operator=(const Res&) = delete;
 
     Res(Res&& other) noexcept
-        // ⚠️ 初始化列表的顺序必须和**成员声明顺序**一致 ——
+        // 初始化列表的顺序必须和**成员声明顺序**一致 ——
         //    否则编译器会报 -Wreorder（而且这种警告往往是真 bug 的信号：
         //    成员 A 的初始化表达式用到了尚未初始化的成员 B）。
         //
@@ -2235,7 +2036,7 @@ class Res {
         other.r_ = nullptr;
         other.sent_.store(true, std::memory_order_release);
         other.detached_.store(true, std::memory_order_release);
-        // ⚠️ 被移走的 Res 不能留下空的写锁：
+        // 被移走的 Res 不能留下空的写锁：
         //    它的 write_mtx_ 可能已经被 SseSession 共享走了，
         //    而 moved-from 的 Res 理论上还能被调用（比如放进容器后又被析构）。
         //    留一把新锁，任何后续调用都不会解引用空指针。
@@ -2359,35 +2160,18 @@ class Res {
     //
     //   res.header("x-request-id", id);
     //
-    // ⚠️ 为什么同时提供 header() 和 set_header()？
-    //    Res 上既有 getter（header(name)）又有 setter（header(key, value)），
-    //    靠参数个数区分。名字不同更不容易看错，
-    //    也让「读」和「写」在代码里一眼可辨。
+    // 为什么同时提供 header() 和 set_header()？
+    //   Res 上既有 getter（header(name)）又有 setter（header(key, value)），
+    //   靠参数个数区分。不同名字更不容易看错，读和写一眼可辨。
+    //   header() 是推荐用法（与 Express / Gin / FastAPI 一致），
+    //   set_header() 是显式版本。
     //
-    //    **header() 是推荐用法** —— Express / Gin / FastAPI 都是这个名字，
-    //    迁移过来不用改。set_header() 是显式版本，给需要强调「写」的场景用。
+    // 同名 header 覆盖而不是追加，后设置者生效。header 名大小写不敏感。
+    // Content-Type 统一写 mime_，避免出现两个 Content-Type 头。
     //
-    // 同名 header 覆盖而不是追加 —— 多个切面设置同一个 header 时，
-    // 后设置的那个生效（而不是出现两个同名 header）。
-    // header 名大小写不敏感，按小写比较。
-    //
-    // Content-Type 特殊处理：
-    //   它存放在 mime_ 里（type() 也写这里），单独放一份会出现两个
-    //   Content-Type 头。所以设置 content-type 时统一写 mime_。
-    //
-    // ⚠️ 跨线程保护：
-    //   headers_ / owned_headers_ / header_index_ **不是原子容器**。
-    //   detach() 之后 Res 可能被业务线程持有，
-    //   如果另一个线程同时 set_header() ->
-    //   vector/deque 扩容 + unordered_map 扩容 -> 数据竞争 -> 崩溃。
-    //
-    //   所以这里用 write_mtx_ 保护（和 write() 同一把锁），
-    //   但只在 detached_ 为 true 时才真正获取 ——
-    //   正常路径（事件循环线程内）零开销。
-    //
-    //   ⚠️ 锁顺序：write_mtx_ -> （不碰别的锁）-> 释放。
-    //      ensure_headers() 在锁内，但它不碰 header_index_，
-    //      所以不会和这里形成环路。
+    // 跨线程保护：headers_ 等容器不是线程安全的，detach() 之后可能被
+    // 多线程访问，所以用 write_mtx_（和 write() 同一把锁）保护，
+    // 且只在 detached_ 时才真正加锁。锁内不碰 header_index_，无环路。
     Res& set_header(std::string_view key, std::string_view value) {
         std::unique_lock<std::recursive_mutex> lk(*write_mtx_, std::defer_lock);
         if (detached_.load(std::memory_order_acquire)) {
@@ -2400,14 +2184,9 @@ class Res {
 
         // ---- O(1) 查找（响应头多的时候）----
         //
-        // 以前的实现是线性扫描 headers_（每次设置/读取都扫一遍），
-        // 典型响应 12-15 个头 -> 总体 O(n^2)。
-        //
-        // 现在：header 数量超过阈值时启用索引
+        // 线性扫描是 O(n^2)。头数超过阈值时启用索引：
         //   header_index_: 小写 header 名 -> owned_headers_ 下标
-        //
-        // 阈值存在的原因：绝大多数响应只有 1-3 个头，
-        // 建索引反而更慢（一次 unordered_map 构造 + 分配）。
+        // 阈值存在是因为绝大多数响应只有 1-3 个头，建索引反而更慢。
         if (use_header_index()) {
             auto it = header_index_.find(lower_key(key));
             if (it != header_index_.end()) {
@@ -2420,7 +2199,7 @@ class Res {
             owned_headers_.emplace_back(key, value);
             headers_.emplace_back(owned_headers_.back().first,
                                   owned_headers_.back().second);
-            // ⚠️ lower_key() 返回的是线程局部缓冲的 view ——
+            // lower_key() 返回的是线程局部缓冲的 view ——
             //    这里必须**立刻**拷贝成 std::string（emplace 会拷贝），
             //    不能把 view 存进 map。
             header_index_.emplace(std::string(lower_key(key)),
@@ -2448,7 +2227,7 @@ class Res {
 
     // 设置响应头（set_header() 的转发）
     //
-    // ⚠️ header() 是**推荐用法** —— Express / Gin / FastAPI 都是这个名字，
+    // header() 是**推荐用法** —— Express / Gin / FastAPI 都是这个名字，
     //    迁移过来不用改。
     //    set_header() 是显式版本（读起来更强调「写」），完全等价。
     Res& header(std::string_view key, std::string_view value) {
@@ -2475,7 +2254,7 @@ class Res {
     //   用 header() 发多个 Set-Cookie 的话，前一个会被后一个覆盖掉 ——
     //   cookie 就丢了。add_header() 解决这个。
     Res& add_header(std::string_view key, std::string_view value) {
-        // ⚠️ 跨线程保护（见 set_header 的说明）。
+        // 跨线程保护（见 set_header 的说明）。
         std::unique_lock<std::recursive_mutex> lk(*write_mtx_, std::defer_lock);
         if (detached_.load(std::memory_order_acquire)) {
             lk.lock();
@@ -2490,7 +2269,7 @@ class Res {
         owned_headers_.emplace_back(key, value);
         headers_.emplace_back(owned_headers_.back().first,
                               owned_headers_.back().second);
-        // ⚠️ 索引失效：add_header 允许重名，
+        // 索引失效：add_header 允许重名，
         //    新增的这条和已有的同名头指向不同的值。
         //    索引（key -> 下标）指向的是「某一个」，
         //    这里直接作废重建，保证 header() 读到的一定是有效的。
@@ -2501,7 +2280,7 @@ class Res {
     }
 
     Res& type(std::string_view m) {
-        // ⚠️ 跨线程保护（见 set_header 的说明）：
+        // 跨线程保护（见 set_header 的说明）：
         //    type() 改的是 mime_ / owned_mime_，
         //    和 set_header("content-type", ...) 是同一份状态。
         std::unique_lock<std::recursive_mutex> lk(*write_mtx_, std::defer_lock);
@@ -2589,7 +2368,7 @@ class Res {
         status(code);
         header("location", location);
         type(mime::TEXT);
-        // ⚠️ 用 append 而不是 std::string("...") + std::string(location)：
+        // 用 append 而不是 std::string("...") + std::string(location)：
         //    后者会构造**两个**临时 string（一次字面量拷贝 + 一次 location 拷贝），
         //    再做一次拼接 —— 至少两次堆分配。
         //    这里先 reserve 一次容量，再直接追加 —— 一次分配。
@@ -2715,7 +2494,7 @@ class Res {
     //
     // 用途：让**跨线程**的 socket 写回到事件循环线程上做。
     //
-    // ⚠️ 为什么需要这个：
+    // 为什么需要这个：
     //   uWS 的 socket 写（HttpResponse::write）是**阻塞式**的 ——
     //   客户端不读数据时，发送缓冲区填满，send() 就会一直卡着。
     //
@@ -2739,7 +2518,7 @@ class Res {
 
     // ---- 「关键任务」的延迟执行钩子 ----
     //
-    // ⚠️ 和普通 defer 钩子的区别：
+    // 和普通 defer 钩子的区别：
     //   * 关键任务**不可丢弃**（丢了会导致资源泄漏）
     //   * 走**独立队列**，永远优先执行
     //
@@ -2769,7 +2548,7 @@ class Res {
     //   us_socket_is_closed 的文档说「Only valid if memory has not
     //   yet been released」—— uWS 释放 socket 内存是在 on_close 里，
     //   而 on_close 跑在事件循环线程上。
-    //   事件循环线程上问，一定问在释放之前。✓
+    //   事件循环线程上问，一定问在释放之前。
     //
     // 类型：std::function<void(SseSession*)>
     //   —— 传入一个「待探测的会话」，由 Server 登记到探测名单里。
@@ -2779,7 +2558,7 @@ class Res {
 
     // 在事件循环线程上执行任务（如果没有钩子，就地同步执行）
     //
-    // ⚠️ 没有钩子时同步执行 —— 此时调用者本来就在事件循环线程上
+    // 没有钩子时同步执行 —— 此时调用者本来就在事件循环线程上
     //    （比如 handler 里直接调用），同步执行是对的。
     void run_on_loop(std::function<void()> fn) {
         if (!fn) return;
@@ -2822,7 +2601,7 @@ class Res {
     // 线程安全：可以和安全线程并发调用（比如业务线程在写响应时，
     // 事件循环线程正好触发了 onAborted）。
     //
-    // ⚠️ **已经断开的情况必须立即执行回调**：
+    // **已经断开的情况必须立即执行回调**：
     //
     //   onAborted 是 uWS 在客户端断开时触发**一次**的回调。
     //   如果断开发生在 on_abort() 被调用**之前**（比如 handler 里
@@ -2859,7 +2638,7 @@ class Res {
 
     // ---- 手动触发「客户端断开」----
     //
-    // ⚠️ **为什么需要这个**：
+    // **为什么需要这个**：
     //
     //   uWS 的 HTTP 层**不会**在客户端断开时通知我们。
     //   `onAborted` 只在**服务器自己**关闭 socket 时才触发；
@@ -2878,7 +2657,7 @@ class Res {
     //   * 后续再调 on_abort() 会**当场**执行新注册的回调
     //     （因为 aborted 已经置位）
     //
-    // ⚠️ **线程安全**：可以从任意线程调用。
+    // **线程安全**：可以从任意线程调用。
     //    内部有锁保护 callbacks 列表，且用 CAS 保证「只执行一次」。
     void trigger_abort() {
         if (!abort_state_) return;
@@ -2920,7 +2699,7 @@ class Res {
     // res.continue_()        -> 手动回 100 Continue
     // res.reject_expect()    -> 回 417 Expectation Failed（并关闭连接）
     //
-    // ⚠️ 重要限制（uWS 的行为）：
+    // 重要限制（uWS 的行为）：
     //    uWS 在调用 handler **之前**就自动回了 100 Continue
     //    （见 HttpContext::onHttp 里硬编码的 writeContinue）。
     //    所以：
@@ -2995,7 +2774,7 @@ class Res {
     // 这里返回的是空 —— 内容已经出去了，改不了。
         [[nodiscard]] std::string_view body_view() const {
         if (!deferred_.load(std::memory_order_acquire) || !deferred_sent_.load(std::memory_order_acquire)) return {};
-        // ⚠️ 跨线程保护（见 set_header 的说明）：
+        // 跨线程保护（见 set_header 的说明）：
         //    deferred_body_ 是 std::string，detach 之后可能和
         //    另一个线程的 replace_body() 并发访问 -> 数据竞争。
         std::unique_lock<std::recursive_mutex> lk(*write_mtx_, std::defer_lock);
@@ -3022,7 +2801,7 @@ class Res {
     // 注意：Content-Type 是特殊处理的 —— 它存在 mime_ 里（由 type() 设置），
     // 但对外表现上就是普通的响应头，所以这里也查得到。
     [[nodiscard]] std::string_view get_header(std::string_view name) const {
-        // ⚠️ 跨线程保护（见 set_header 的说明）：
+        // 跨线程保护（见 set_header 的说明）：
         //    读路径同样要加锁 —— 否则和另一个线程的 set_header()
         //    并发时会读到扩容到一半的容器。
         //
@@ -3051,7 +2830,7 @@ class Res {
 
     // 读取响应头（get_header() 的转发）
     //
-    // ⚠️ header() 是**推荐用法** —— Express / Gin / FastAPI 都是这个名字，
+    // header() 是**推荐用法** —— Express / Gin / FastAPI 都是这个名字，
     //    迁移过来不用改。
     //    get_header() 是显式版本（读起来更强调「读」），完全等价。
     [[nodiscard]] std::string_view header(std::string_view name) const {
@@ -3130,20 +2909,14 @@ class Res {
     //   res.not_implemented();          // 501
     //   res.internal_error();           // 500
     //
-    // ⚠️ 错误类统一返回 **envelope**：
+    // 错误类统一返回 envelope：
     //   {"ok":false,"error":{"code":"NOT_FOUND","message":"not found","status":404}}
     //
-    // ⚠️ 成功类分两种：
-    //
-    //   * res.success(data) —— **envelope**（{"ok":true,"data":...}）
-    //       用于结构化数据。客户端能用同一套代码处理成功和失败。
-    //
-    //   * res.created() / res.accepted() —— **text/plain**
-    //       纯文本快捷回复。纯文本用 envelope 没意义。
-    //
-    //   * 想发纯文本 200？用 res.text("...")（默认 200）。
-    //       刻意**不提供** res.ok() —— "ok" 这个词和 envelope 里的
-    //       "ok":true 撞车，容易让人以为是 envelope 成功响应。
+    // 成功类：
+    //   * res.success(data)         envelope {"ok":true,"data":...}
+    //   * res.created() / accepted() 纯文本快捷回复
+    //   * 纯文本 200 用 res.text()；刻意不提供 res.ok()，
+    //     避免和 envelope 里的 "ok":true 混淆。
     // =======================================================================
 
     // 200 + envelope
@@ -3306,7 +3079,7 @@ class Res {
     //   if (!body.ok) { showError(body.error.message) }
     //   else { render(body.data) }
     //
-    // ⚠️ 这是 breaking change：
+    // 这是 breaking change：
     //    旧格式 {"error":"msg"} 不再出现。
     // =======================================================================
 
@@ -3342,13 +3115,13 @@ class Res {
     // 注意：客户端断开后不要再写，否则 uWS 的 cork 缓冲区
     // 会跨事件循环保留 -> uWS std::terminate()。
     void write(std::string_view chunk) {
-        // ⚠️ r_ 可能为 null：
+        // r_ 可能为 null：
         //    detach() 之后所有权被移走，源对象的 r_ 被置空；
         //    对源对象再调 write() 就是空指针解引用（实测：段错误）。
         //    这里当成「已经发过了」静默忽略。
         if (!r_) return;
         if (aborted()) return;
-        // ⚠️ 跨线程写保护：
+        // 跨线程写保护：
         //    detach() 之后 Res 可能被多个业务线程共享
         //    （比如「后台任务 + SSE 推送」同时写）。
         //    uWS 的 cork 缓冲区不是线程安全的 ——
@@ -3380,7 +3153,7 @@ class Res {
     }
 
     void end_stream() {
-        // ⚠️ r_ 可能为 null（detach() 之后所有权已被移走）——
+        // r_ 可能为 null（detach() 之后所有权已被移走）——
         //    空指针解引用会段错误。这里静默忽略。
         if (!r_) return;
         if (aborted()) return;
@@ -3437,12 +3210,12 @@ class Res {
         // 这样 SSE 的 send() 和 Res 的其他写路径（write / end_stream / send_raw）
         // 写同一个 socket 时会被串行化，不会破坏 uWS 的 cork 缓冲。
         //
-        // ⚠️ 注意锁顺序：
+        // 注意锁顺序：
         //    这里持有 write_mtx_，SseSession 构造函数内部又拿它 ——
         //    所以必须用 recursive_mutex（同线程重复加锁），
         //    普通 mutex 在这里会死锁。
         //
-        // ⚠️ 传的是 shared_ptr（不是 &write_mtx_）：
+        // 传的是 shared_ptr（不是 &write_mtx_）：
         //    SseSession 会活得比 Res 久（SSE 是跨请求的），
         //    锁必须双方共同持有，否则 Res 一析构锁就没了。
         std::unique_lock<std::recursive_mutex> lk(*write_mtx_, std::defer_lock);
@@ -3455,43 +3228,25 @@ class Res {
                                                     defer_critical_hook_);
         // 客户端断开时：
         //   1. 置位标志，让推送方知道要停
-        //   2. **把 socket 指针置空** —— 这是防 use-after-free 的关键
+        //   2. 把 socket 指针置空 —— 防 use-after-free 的关键
         //
-        // ⚠️ 必须用 on_abort()（它内部处理了「已经断开」的情况），
-        //    不能直接往 callbacks 里 push_back：
+        // 必须用 on_abort()（内部加锁并处理「已经断开」的情况），
+        // 不能直接 push_back：uWS 的 onAborted 只触发一次，若已断开，
+        // 回调会进到一个永远不会触发的列表里，推送方就永远不知道
+        // 客户端已经走了。直接 push_back 还有读写端不加锁的数据竞争。
         //
-        //   * on_abort() 会加锁（callbacks 和 onAborted 的读取端同步）
-        //   * on_abort() 还会检查「是不是**已经**断开了」——
-        //     如果断了，就**当场**执行回调。
-        //     否则这个回调会进到一个**永远不会被触发**的列表里
-        //     （uWS 的 onAborted 只触发一次）——
-        //     于是 SSE 推送方永远不知道客户端已经走了，
-        //     继续往一个已死的 socket 写。
-        //
-        //   直接 push_back 的老写法还有第二个问题：
-        //   读端（onAborted）加锁了、写端没加锁 -> 数据竞争
-        //   -> vector 扩容时可能被读到半成品 -> 崩溃。
-        //
-        // ⚠️ 回调捕获的是 **IoState**（不是 session 本身）：
-        //    断开回调可能比 session 活得久（session 被 move 到调用方手里了，
-        //    甚至已经被销毁），所以回调不能依赖 session 的生命周期。
-        //    IoState 里装着「socket 指针 + 保护它的锁」，
-        //    回调可以直接「拿锁 -> 置空指针」。
-        //
-        //    这一步是防 use-after-free 的**关键**：
-        //    uWS 关闭 socket 的顺序是
-        //        onAborted() -> ~HttpResponseData() -> 释放 socket 内存
-        //    如果别的线程（hub 广播）正好在这之间写 socket，
-        //    就是往已释放内存里写。
-        //    有了 io_->mtx，「判空 + 写」和「置空」严格互斥，
-        //    不可能交错。
+        // 回调捕获 IoState 而不是 session：断开回调可能比 session 活得久，
+        // 而 IoState（socket 指针 + 锁）是共享的。
+        // uWS 关闭 socket 的顺序是 onAborted() -> ~HttpResponseData()
+        // -> 释放 socket 内存；有了 io_->mtx，「判空 + 写」和「置空」
+        // 严格互斥，不会在两者之间往已释放内存里写。
         if (abort_state_) {
             auto flag = std::make_shared<std::atomic<bool>>(false);
             auto io = session->io_state();
             on_abort([flag, io]() {
                 flag->store(true, std::memory_order_release);
                 if (io) {
-                    // ⚠️ **先置原子标志**（见 IoState::dead 的说明）——
+                    // **先置原子标志**（见 IoState::dead 的说明）——
                     //    这个回调跑在**事件循环线程**上，
                     //    绝不能在这里阻塞（广播线程可能正持有 io->mtx
                     //    卡在一次阻塞式 socket 写里）。
@@ -3517,7 +3272,7 @@ class Res {
         //       写失败 -> 客户端已经走了 -> 触发断开回调链
         //                 （订阅者摘除、socket 指针置空、推送停止）
         //
-        // ⚠️ 探测钩子只在「Server 注入了」时才有。
+        // 探测钩子只在「Server 注入了」时才有。
         //    独立使用 Res::sse()（没有 Server）时没有探测 ——
         //    那种场景下用户可以自己用 session->heartbeat() 检查。
         if (sse_probe_hook_) {
@@ -3526,12 +3281,12 @@ class Res {
             //   包括上面那个「置位 socket 指针」的，
             //   以及用户自己注册的那些。
             //
-            // ⚠️ 捕获 abort_state_（shared_ptr）而不是 this（Res）——
+            // 捕获 abort_state_（shared_ptr）而不是 this（Res）——
             //    Res 是请求级对象，handler 返回就没了；
             //    abort_state_ 活得比 Res 久（shared_ptr）。
             session->setup_probe_entry([state = abort_state_]() {
                 if (!state) return;
-                // ⚠️ 和 uWS 的 onAborted 回调走**完全相同**的协议 ——
+                // 和 uWS 的 onAborted 回调走**完全相同**的协议 ——
                 //    见 AbortState::drain_callbacks()。
                 //
                 //   两条路径（uWS 的 onAborted / 我们的存活探测）
@@ -3596,7 +3351,7 @@ class Res {
             if (!br.valid) {
                 // Range 头存在但不可满足 -> 416
                 //
-                // ⚠️ 统一 envelope 格式（和所有其他错误一样）。
+                // 统一 envelope 格式（和所有其他错误一样）。
                 //    以前这里是空 body。
                 detail::write_range_not_satisfiable(raw, total_size);
                 return true;
@@ -3658,7 +3413,7 @@ class Res {
     //   * If-None-Match 命中 -> 304 Not Modified
     //   * 分块读取，不会把整个文件读进内存
     //
-    // ⚠️ 返回 false 表示「没发出去」（文件不存在 / 客户端已断开 / 已被发送过）。
+    // 返回 false 表示「没发出去」（文件不存在 / 客户端已断开 / 已被发送过）。
     //    忽略返回值的话，调用方会以为文件已经发出去了。
     // content_encoding 非空时作为 Content-Encoding 头发出（预压缩文件用，
     //   如 .gz/.br 变体），content_type_override 非空时覆盖按扩展名推断的
@@ -3839,7 +3594,7 @@ class Res {
     // 返回的是**原生** socket 句柄（Windows 上是 SOCKET，
     // POSIX 上是 int fd），可以直接交给 select()/poll()/WSAPoll()。
     //
-    // ⚠️ 用途很特殊，但绕不开：
+    // 用途很特殊，但绕不开：
     //
     //   uWS 的 HTTP 层**不会**通知「客户端断开」——
     //   onAborted 只在**服务器自己**关闭 socket 时才触发。
@@ -3851,7 +3606,7 @@ class Res {
     //   所以 SSE 需要**自己**轮询这个句柄：
     //   收到 FIN 时 socket 变成可读，recv() 返回 0 —— 那就是「对端走了」。
     //
-    // ⚠️ 约束：
+    // 约束：
     //   * 句柄在 Res / SseSession 存活期间有效
     //   * **不要**用它做别的操作（关掉它会破坏 uWS 的状态机）
     //   * 线程安全：句柄本身可以跨线程用，但**不要**和 uWS 的写路径并发 recv
@@ -4063,12 +3818,12 @@ private:
 
     // header 名归一化成小写（用作索引的 key）
     //
-    // ⚠️ 返回的是**临时 string 的 view** —— 只在当前完整表达式内有效。
+    // 返回的是**临时 string 的 view** —— 只在当前完整表达式内有效。
     //
     //    为什么用 thread_local 缓冲而不是返回 std::string：
     //    HTTP 头名几乎都 < 64 字节，走栈上/线程局部缓冲不分配堆内存。
     //
-    //    ⚠️ 但这有个坑：**同一个表达式里不能用两次**。
+    //    但这有个坑：**同一个表达式里不能用两次**。
     //       比如 `f(lower_key(a), lower_key(b))` —— 两次调用共享同一个缓冲，
     //       第二次会覆盖第一次的内容，参数求值顺序还不确定。
     //       所以调用方要么只用一次，要么分开写。
@@ -4077,7 +3832,7 @@ private:
     //       auto it = header_index_.find(lower_key(name));   // 单次
     //       header_index_.emplace(lower_key(key), idx);      // 单次
     static std::string_view lower_key(std::string_view s) {
-        // ⚠️ 用 mws::tls::get 而不是 thread_local ——
+        // 用 mws::tls::get 而不是 thread_local ——
         //   MinGW-w64 上「thread_local + 非平凡析构」会随机崩溃
         //   （详见 mws_tls.hpp 的说明）。
         auto& buf = mws::tls::get<std::string>();
@@ -4100,7 +3855,7 @@ private:
     }
 
     void ensure_headers() {
-        // ⚠️ r_ 可能为 null（detach() 之后所有权已被移走，
+        // r_ 可能为 null（detach() 之后所有权已被移走，
         //    或者 Res 被 move 成了另一个对象）。
         //    没有这个守卫的话下面 r_->writeStatus() 就是空指针解引用。
         if (!r_) return;
@@ -4145,7 +3900,7 @@ private:
             lk.lock();
         }
 
-        // ⚠️ sent_ 的检查必须在**锁内**：
+        // sent_ 的检查必须在**锁内**：
         //    detach 之后两个线程可能同时进入 send_raw()，
         //    如果在加锁前检查 sent_，两个线程可能都看到 false，
         //    然后都去写响应（double end）。
@@ -4207,43 +3962,20 @@ private:
     uWS::HttpResponse<false>* r_ = nullptr;
     // 写操作的互斥锁（只在 detached_ 为 true 时才真正加锁）。
     //
-    // uWS 的 cork 缓冲区**不是线程安全的** —— 两个线程同时
-    // r_->write() / r_->end() 会让缓冲错乱（表现为响应体乱序或崩溃）。
+    // uWS 的 cork 缓冲区不是线程安全的：detach() 之后 Res 可能被多个线程共享，
+    // 写操作必须串行化。正常路径全程在事件循环线程，加锁只是多余开销，
+    // 所以用 detached_ 门控。
     //
-    // 什么时候需要？
-    //   detach() 之后 Res 交给了别的线程。如果那个 Res 又被多个线程共享
-    //   （比如「后台任务写结果 + SSE 推送同时进行」），就需要串行化。
+    // recursive_mutex：公开方法可能在持锁时再调其他写路径
+    // （file() -> error() -> send_raw()），普通 mutex 会死锁。
     //
-    // 什么时候不需要？
-    //   正常路径（不 detach）：整个请求都在事件循环线程里处理，
-    //   没有并发。加锁只会白白多一次原子操作。
-    //   所以用 detached_ 做门控：只在真正需要时加锁。
-    //
-    // ⚠️ 用 recursive_mutex 而不是 mutex：
-    //    有些公开方法在持有锁的情况下会调用其他写路径，比如
-    //    file() -> error() -> send_raw()。
-    //    普通 mutex 在这里会**死锁**（同线程重复加锁）。
-    //    recursive_mutex 允许同线程重复加锁，代价只是一点点计数开销
-    //    （而且这条路径只在 detach 之后才会走到）。
-    //
-    // ⚠️ 用 shared_ptr 而不是直接内嵌：
-    //    SSE 会把这把锁**借给 SseSession** 用（SseSession 的写路径
-    //    和 Res 的写路径写的是同一个 socket，必须串行化）。
-    //    但 SseSession 由 SseHub 持有，生命周期**比 Res 长得多**
-    //    （SSE 本来就是要跨请求存活的）。
-    //
-    //    如果锁是 Res 的普通成员，SseSession 只能存裸指针
-    //    `&res.write_mtx_` —— handler 一返回，Res 析构，
-    //    那把锁就没了，SseSession 之后写入时锁一把已析构的 mutex
-    //    -> 未定义行为（实测：段错误）。
-    //
-    //    改成 shared_ptr 之后双方各持一份引用计数，
-    //    谁先走谁释放，但只要还有人用，锁就一定活着。
+    // shared_ptr：SSE 会把锁借给 SseSession，而 SseSession 的生命周期比 Res
+    // 长得多。内嵌成员的话，handler 返回后 SseSession 会锁一把已析构的 mutex。
     std::shared_ptr<std::recursive_mutex> write_mtx_ =
         std::make_shared<std::recursive_mutex>();
     // 响应是否已经发出。
     //
-    // ⚠️ 必须是原子量：detach() 之后 Res 可能被交给业务线程池，
+    // 必须是原子量：detach() 之后 Res 可能被交给业务线程池，
     //    而 uWS 事件循环线程也可能同时在 finalize() 里读它。
     //    普通 bool 的并发读写是数据竞争（UB）。
     //
@@ -4255,7 +3987,7 @@ private:
     std::atomic<bool> detached_{false};
     // 客户端断开状态（与 uWS 的 onAborted 回调共享生命周期）
     //
-    // ⚠️ AbortState 现在是**命名空间级**的结构（不在 Res 里面）——
+    // AbortState 现在是**命名空间级**的结构（不在 Res 里面）——
     //    因为 Req 的 onAborted 回调和 Res 的 SSE 存活探测回调
     //    都要用它的 drain_callbacks()（同一套协议）。
     using AbortState = mws::AbortState;
@@ -4300,7 +4032,7 @@ private:
     std::string owned_mime_;
     // ---- 延迟响应状态 ----
     //
-    // ⚠️ 用原子量：detach() 之后 Res 可能被交给业务线程池，
+    // 用原子量：detach() 之后 Res 可能被交给业务线程池，
     //    事件循环线程也可能同时读这些标志。
     std::atomic<bool> deferred_{false};
     std::atomic<bool> deferred_sent_{false};
@@ -4310,7 +4042,7 @@ private:
     std::atomic<bool> async_finished_{false};
     // 延迟模式下缓存的响应体。
     //
-    // ⚠️ 这个 string **不是线程安全的**。
+    // 这个 string **不是线程安全的**。
     //    延迟模式只在「中间件链执行期间」使用 —— 那是在事件循环线程里
     //    同步完成的，detach 出去的 Res 不会走延迟模式
     //    （detach 之前 Server 就已经 flush_deferred 了）。
@@ -4343,14 +4075,14 @@ private:
 //   * 成功 + T != void -> res.success(value)  （统一成功 envelope）
 //   * 成功 + T == void -> 什么也不做（handler 自己写响应）
 //
-// ⚠️ 放在这里（而不是 mws_result.hpp）是因为它需要 Res 的完整定义，
+// 放在这里（而不是 mws_result.hpp）是因为它需要 Res 的完整定义，
 //    而 mws_result.hpp 要能独立使用（不依赖 mws.hpp）。
 // ===========================================================================
 namespace detail {
 
 // 把 Result 转成响应
 //
-// ⚠️ **必须检查 res.responded()** ——
+// **必须检查 res.responded()** ——
 //    handler 的签名可以是 (Req) / (Req, Res) / (Req, Res, string)，
 //    其中带 Res 的那种**可能自己已经写了响应**：
 //
@@ -4385,7 +4117,7 @@ void apply_result(Res& res, Result<T> r) {
 // ===========================================================================
 // 处理器签名
 //
-// ⚠️ 用 MoveOnlyFn 而不是 std::function 的三个原因：
+// 用 MoveOnlyFn 而不是 std::function 的三个原因：
 //
 //   1) **std::function 要求可拷贝** —— 捕获了 move-only 资源
 //      （unique_ptr、文件句柄、socket）的 handler 根本存不进去。
@@ -4396,7 +4128,7 @@ void apply_result(Res& res, Result<T> r) {
 //
 //   3) 语义更准确：handler「注册一次，之后不改」—— 不需要拷贝语义。
 //
-// ⚠️ 兼容性：调用方式完全一样（`h(req, res)`）。
+// 兼容性：调用方式完全一样（`h(req, res)`）。
 //    但 `std::function<void(...)> f = srv.get(...)` 这种写法会失效
 //    （不能拷贝）。如果需要，请显式 `std::move`。
 using Handler = MoveOnlyFn<void(const Req&, Res&)>;
@@ -4429,7 +4161,7 @@ using StreamHandler = MoveOnlyFn<void(const Req&, Res&)>;
 //       next();          // 继续
 //   }
 //
-// ⚠️ 兼容性：Next 从 std::function 换成了自有类型。
+// 兼容性：Next 从 std::function 换成了自有类型。
 //    现有代码里 `const Next&` 的用法完全不受影响。
 //    只有「把 Next 存起来 / 传给 std::function」这种写法会受影响 ——
 //    那种写法本来也不该有（Next 只在调用期间有效）。
@@ -4439,7 +4171,7 @@ public:
 
     // 从「无捕获 lambda」构造（给用户提供便利）
     //
-    // ⚠️ 这里有个**曾经的致命 bug**：
+    // 这里有个**曾经的致命 bug**：
     //
     //   Next(std::function<void()> fn)
     //       : fn_(fn ? &Next::invoke_std : nullptr),
@@ -4464,18 +4196,9 @@ public:
 
     // ---- 拷贝 / 移动 ----
     //
-    // ⚠️ 必须**自定义**，不能用编译器自动生成的。
-    //
-    // 原因：std::function 版本的 ctx_ 指向的是**本对象自己的** std_fn_。
-    // 编译器生成的拷贝构造会把 ctx_ 原样复制过去 ——
-    // 于是新对象的 ctx_ 指向**源对象**的 std_fn_：
-    //
-    //   * 源对象还在 -> 调新对象会调到源对象的函数（行为诡异，
-    //     而且源对象一旦析构就是**悬垂指针**）。
-    //   * 源对象已被 move 走 -> std_fn_ 是空的 ->
-    //     调用抛 std::bad_function_call。
-    //
-    // 正确做法：拷贝时把 ctx_ **重新指向自己的** std_fn_。
+    // 必须自定义：std::function 版本的 ctx_ 指向本对象自己的 std_fn_，
+    // 默认拷贝会把 ctx_ 复制成指向源对象的 std_fn_（悬垂，或对空的
+    // std::function 调用抛 bad_function_call）。拷贝时必须重新绑定。
     Next(const Next& other)
         : fn_(other.fn_ == &Next::invoke_std ? &Next::invoke_std : other.fn_),
           std_fn_(other.std_fn_) {
@@ -4586,7 +4309,7 @@ inline constexpr int LOWEST = 1000;     // 最后
 
 // 判断一个 callable 的返回类型是不是 Result<T>
 //
-// ⚠️ 必须用**嵌套的 requires**（而不是 `&&`）：
+// 必须用**嵌套的 requires**（而不是 `&&`）：
 //    `A && B` 里的 B 仍然会被实例化 —— 就算 A 是 false。
 //    而 std::invoke_result_t<F, Args...> 对「不可调用」的 F
 //    没有 `type` 成员 -> 直接编译错误。
@@ -4596,9 +4319,8 @@ inline constexpr int LOWEST = 1000;     // 最后
 //        requires is_result_type_v<std::invoke_result_t<F, Args...>>
 //    第二个 requires 只有在第一个满足时才被检查。
 //
-// ⚠️ 这里的 typename 是必需的 ——
-//    std::invoke_result_t 是**类型别名**（不是表达式），
-//    在 requires 表达式里必须写成 typename std::invoke_result<...>::type。
+// 这里的 typename 是必需的：std::invoke_result_t 是类型别名，
+// 在 requires 表达式里必须写成 typename std::invoke_result<...>::type。
 template <typename F, typename... Args>
 concept ReturnsResult =
     requires { typename std::invoke_result<F, Args...>::type; } &&
@@ -4610,14 +4332,9 @@ inline constexpr bool returns_result_v = ReturnsResult<F, Args...>;
 
 // 切面约束：至少支持 Around / Before 两种签名
 //
-// 注意：检查的是 **底层类型 T**（去掉引用和 const），
-// 因为 as_middleware 内部会把切面包进 shared_ptr<T>。
-//
-// ⚠️ 必须排除「返回 Result<T>」的可调用对象：
-//    它们有专门的注册路径（use(F&&) / as_result_middleware），
-//    错误由框架统一写成标准错误响应。
-//    如果这里也匹配上，use(prefix, lambda) 就会**重载歧义**
-//    （AspectLike 版本和 Result 版本同时可行）。
+// 检查底层类型 T（去掉引用和 const），因为 as_middleware 内部会包成 shared_ptr<T>。
+// 必须排除返回 Result<T> 的可调用对象：它们有专门的注册路径，
+// 否则 use(prefix, lambda) 会重载歧义。
 template <typename A>
 concept AspectLike = [] {
     using T = std::remove_cvref_t<A>;
@@ -4704,7 +4421,7 @@ inline AfterHandler as_after(A&& a) {
 //   void(Req, Res)        —— Before（前置）-> 自动 next()
 //   void(Req)             —— Before（只读）-> 自动 next()
 //
-// ⚠️ Before 形态在调 next() 之前必须检查「响应是否已经写了」——
+// Before 形态在调 next() 之前必须检查「响应是否已经写了」——
 //    用户的前置切面可能自己终结了请求（比如缓存命中直接返回）：
 //
 //      srv.use([](const Req& req, Res& res) {
@@ -4727,7 +4444,7 @@ inline Middleware as_middleware(A&& a, int priority = order::NORMAL) {
             (*shared)(req, res, next);
         } else if constexpr (std::is_invocable_v<const T&, const Req&, Res&>) {
             (*shared)(req, res);
-            // ⚠️ 前置切面可能已经终结了请求 —— 别再往下走
+            // 前置切面可能已经终结了请求 —— 别再往下走
             if (!res.responded()) next();
         } else {
             (*shared)(req);
@@ -4739,56 +4456,19 @@ inline Middleware as_middleware(A&& a, int priority = order::NORMAL) {
 // ===========================================================================
 // Result 感知的中间件 / 切面
 //
-// ---------------------------------------------------------------------------
-// 问题：中间件返回 Result<void> 时，错误怎么传给框架？
+// Middleware 的类型是 MoveOnlyFn<void(...)>，返回 void，中间件无法把错误
+// 返回给框架。所以注册时包一层：框架记住中间件的返回值，非成功时统一
+// 写成标准错误响应（res.fail）。
 //
-//   srv.use([](const Req& req, Res& res, const Next& next) -> Result<void> {
-//       if (!auth(req)) return Err::unauthorized("AUTH_REQUIRED", "需要登录");
-//       next();
-//       return {};
-//   });
-//
-// 这里有个**结构性的难点**：
-//
-//   Middleware 的类型是 MoveOnlyFn<void(const Req&, Res&, const Next&)>
-//   —— **返回 void**。中间件的错误没有地方「返回」给谁。
-//
-// 两种解法：
-//
-//   A) 让中间件自己写响应（传统方式）
-//        if (!auth(req)) { res.fail(Err::unauthorized(...)); return; }
-//        next();
-//      —— 但这又回到「每个分支手写响应」的老问题。
-//
-//   B) 在**注册时**包一层：框架记住中间件返回了错误，
-//      由框架统一写成标准错误响应。
-//      —— 本文件采用这个。
-//
-// ---------------------------------------------------------------------------
-// 实现方式：
-//
-//   包装后的中间件：
-//       auto r = user_mw(req, res, next);   // 用户代码
-//       if (!r) {
-//           // 出错了 —— 写标准错误响应
-//           res.fail(r.error());
-//       }
-//
-// ⚠️ 关键：用户代码里 `return Err::xxx(...)` 时**没有调用 next()**，
-//    所以后面的中间件和 handler 都不会执行。
-//    这正是「拦截」的语义。
-//
-// ⚠️ 另一个关键：如果用户既调了 next()（handler 已经响应了）
-//    又返回了错误，那错误响应会被框架**覆盖**掉。
-//    为了避免这种困惑，包装层会检查 res.sent()：
-//    已经发过了就不再写错误。
-//
+// 用户 `return Err::xxx(...)` 时没有调用 next()，后续中间件和 handler 不会
+// 执行，这正是「拦截」的语义。若既调了 next()（已响应）又返回错误，
+// 包装层检查 res.sent()，已发送就不再覆盖。
 // ===========================================================================
 
 // ===========================================================================
 // Handler 返回类型探测
 //
-// ⚠️ 难点：handler 的参数列表是**可变**的：
+// 难点：handler 的参数列表是**可变**的：
 //
 //    [](const Req&) -> Result<User>                  // 1 个参数
 //    [](const Req&, Res&) -> Result<User>            // 2 个参数
@@ -4809,7 +4489,7 @@ inline Middleware as_middleware(A&& a, int priority = order::NORMAL) {
 
 // 返回类型（void 或 Result<T>）
 //
-// ⚠️ 必须用 **requires 约束**，否则对不可调用的 F 会直接硬报错
+// 必须用 **requires 约束**，否则对不可调用的 F 会直接硬报错
 //    （std::invoke_result_t 在替换失败时是硬错误，不是 SFINAE）。
 //
 //    所以：先用一个 concept 判断「能不能这样调」，
@@ -4826,11 +4506,11 @@ concept InvocableWith = requires { typename std::invoke_result<F, Args...>::type
 //
 // 优先按 (Req, Res) 探测（最常见），不行再退到 (Req)。
 //
-// ⚠️ 不能用 std::conditional_t —— 它会**同时实例化两个分支**，
+// 不能用 std::conditional_t —— 它会**同时实例化两个分支**，
 //    对不可调用的那个分支就是硬错误（不是 SFINAE）。
 //    所以用偏特化（partial specialization）做惰性求值。
 //
-// ⚠️ 这里只处理「不带 body」的两档（(Req) / (Req,Res)）。
+// 这里只处理「不带 body」的两档（(Req) / (Req,Res)）。
 //    带 body 的 handler 走 handler_body_result_t（另一条路）——
 //    因为 (Req,Res,string) 的 lambda 没法按 (Req) 调用，
 //    如果 fallback 分支实例化它就会硬报错。
@@ -4849,7 +4529,7 @@ using handler_result_t = typename handler_ret_selector<F>::type;
 
 // 带 body 的 handler 的返回类型
 //
-// ⚠️ 必须单独一个 trait —— 带 body 的 lambda 只能按 (Req,Res,string) 调，
+// 必须单独一个 trait —— 带 body 的 lambda 只能按 (Req,Res,string) 调，
 //    用 handler_result_t 会实例化「按 (Req) 调」的分支 -> 硬报错。
 template <typename F>
 using handler_body_result_t =
@@ -4862,11 +4542,11 @@ inline constexpr bool handler_returns_result_v =
 
 // 把「返回 Result<void> 的中间件」适配成标准 Middleware
 //
-// ⚠️ 调用约定：
+// 调用约定：
 //   * 返回 Ok   -> 什么都不做（用户已经自己 next() 了）
 //   * 返回 Err  -> res.fail(err)（如果响应还没发出去）
 //
-// ⚠️ 用 responded() 而不是 sent() 判断「响应是否已经写了」——
+// 用 responded() 而不是 sent() 判断「响应是否已经写了」——
 //    responded() 还覆盖延迟模式（deferred）。
 //    Around 切面把响应缓存起来等整条链退栈后再发，
 //    这时候 sent_ 还是 false，但内容已经定了 —— 再写会覆盖它。
@@ -4876,7 +4556,7 @@ inline Middleware as_result_middleware(F&& f) {
                                      const Next& next) {
         auto r = fn(req, res, next);
         if (!r) {
-            // ⚠️ 响应已经发出去了就不要再写 ——
+            // 响应已经发出去了就不要再写 ——
             //    否则会 double end（uWS 会崩）。
             if (!res.responded()) {
                 res.fail(r.error());
@@ -4892,7 +4572,7 @@ inline Middleware as_result_middleware(F&& f) {
 //   2. 返回 Result<void> 的可调用对象（错误由框架统一写）
 //   3. 切面（Around / Before）
 //
-// ⚠️ 判定顺序不能改 ——
+// 判定顺序不能改 ——
 //    返回 Result 的 lambda **同时**满足 AspectLike
 //    （切面的 Around 签名也是 (Req, Res, Next)），
 //    必须在 Aspect 之前判定，否则会走错分支：
@@ -4924,14 +4604,14 @@ inline Middleware to_middleware(F&& f) {
 // 框架统一按 (Req, Res) 调用 —— 但用户写的 lambda 可能只接受 (Req)。
 // 所以这里按「能调用的最宽形态」分派。
 //
-// ⚠️ 返回值统一按 Result<T> 处理（void 会被包成 Result<void> 的成功态）。
+// 返回值统一按 Result<T> 处理（void 会被包成 Result<void> 的成功态）。
 //    调用方（register_route）用 if constexpr 区分处理。
 // ===========================================================================
 namespace detail {
 
 // 调用 handler，返回它的返回值。
 //
-// ⚠️ 返回类型用 handler_result_t 显式指定 ——
+// 返回类型用 handler_result_t 显式指定 ——
 //    不能用 auto + if constexpr（两个分支的返回类型可能不同，
 //    而且 void 分支会让调用方的 `auto r = ...` 报 "deduced type 'void'"）。
 template <typename F>
@@ -4987,7 +4667,7 @@ struct AfterEntry {
 //   * 等待用 condition_variable_any::wait(lock, token, pred)
 //     —— 被 request_stop() 打断时**立刻醒**，不用轮询、无延迟。
 //
-// ⚠️ 关于 condition_variable_any：
+// 关于 condition_variable_any：
 //   它比 condition_variable 慢一点（每次唤醒要查一次 stop_token），
 //   但线程池的等待是「任务来了才醒」，不是每请求一次，
 //   这个开销可以忽略。换来的是「取消零延迟」。
@@ -5052,12 +4732,9 @@ public:
 
     // 关闭线程池：请求取消 -> 唤醒所有 worker -> join
     //
-    // C++20 jthread 版：
-    //   * request_stop() 让所有 worker 的 stop_token 变成「已请求停止」
-    //   * condition_variable_any::wait(lock, token, pred) 会被立刻唤醒
-    //     （不用等轮询，也不用等新任务到来）
-    //   * workers_.clear() 触发 jthread 析构 -> 自动 join
-    //     （就算这里抛异常，jthread 也不会 std::terminate）
+    // request_stop() 让 worker 的 stop_token 变为已停止，
+    // condition_variable_any::wait(lock, token, pred) 会被立刻唤醒；
+    // workers_.clear() 触发 jthread 析构自动 join（不会 std::terminate）。
     void shutdown() {
         if (!state_) return;
         auto st = state_;
@@ -5065,7 +4742,7 @@ public:
             std::lock_guard<std::mutex> lk(st->mtx);
             st->stopping = true;
         }
-        // ⭐ 协作式取消：正在跑的任务可以感知到「该收尾了」
+        // 协作式取消：正在跑的任务可以感知到「该收尾了」
         stop_source_.request_stop();
         st->cv.notify_all();
         // 清空 vector -> jthread 析构自动 join
@@ -5127,7 +4804,7 @@ public:
 private:
     struct State {
         mutable std::mutex mtx;
-        // ⭐ condition_variable_any（不是 condition_variable）
+        // condition_variable_any（不是 condition_variable）
         //    —— 只有它支持 wait(lock, stop_token, pred) 重载，
         //       被 request_stop() 打断时立刻返回 false。
         std::condition_variable_any cv;
@@ -5141,7 +4818,7 @@ private:
             MoveOnlyFn<void()> task;
             {
                 std::unique_lock<std::mutex> lk(st->mtx);
-                // ⭐ wait(lock, stop_token, pred)：
+                // wait(lock, stop_token, pred)：
                 //    - pred 为 true        -> 返回 true，继续干活
                 //    - 被 request_stop()   -> 返回 false，立刻醒
                 //    - 被 notify_one()     -> 重新检查 pred
@@ -5156,9 +4833,9 @@ private:
     }
 
     std::shared_ptr<State> state_;
-    // ⭐ std::jthread：析构自动 join（std::thread 忘记 join -> std::terminate）
+    // std::jthread：析构自动 join（std::thread 忘记 join -> std::terminate）
     std::vector<std::jthread> workers_;
-    // ⭐ 协作式取消源
+    // 协作式取消源
     std::stop_source stop_source_;
 };
 
@@ -5238,30 +4915,15 @@ struct RouteEntry {
     bool constrained = false;
     // ---- 中间件链（拆成两段，避免每条路由复制全局中间件）----
     //
-    // 全局链：所有路由**共享**同一份（setup_app 时构建一次）。
+    // 全局链：所有路由共享同一份（setup_app 时构建一次）。
     // 专属链：这条路由自己的切面（可能为空）。
-    //
     // 运行时执行顺序：全局链 -> 专属链 -> handler。
     //
-    // 为什么要拆：
-    //   之前是每条路由一个 chain，把全局中间件 copy 进每条路由。
-    //   N 条路由 = N 份全局中间件的拷贝（内存 + 构造开销都是 N 倍）。
-    //
-    // ⚠️ 全局链存的是**指针**（指向 Server::mws_ 里的 MwEntry::fn），
-    //    不是 Middleware 对象本身。
-    //
-    //    为什么不能存对象？
-    //      Middleware 是 MoveOnlyFn（不可拷贝）。如果把全局中间件
-    //      move 进全局链，mws_ 里那份就变成**空**了。
-    //      而慢路径（有前缀中间件时）恰恰是通过
-    //      `sorted_mws_[i]->fn` 取中间件的 ——
-    //      于是全局中间件在慢路径下被**静默跳过**（不报错、不执行）。
-    //
-    //    存指针就没有这个问题：mws_ 里的中间件永远是活的，
-    //    全局链和慢路径引用的是同一份。
-    //
-    //    生命周期：mws_ 在 setup_app() 之后不再修改（add_mw 会被拒绝），
-    //    所以指针一直有效。
+    // 全局链存指针（指向 Server::mws_ 里的 MwEntry::fn）而不是对象：
+    // Middleware 是 MoveOnlyFn，move 进全局链后 mws_ 里那份就空了，
+    // 而慢路径（有前缀中间件时）还要通过 sorted_mws_[i]->fn 取它，
+    // 否则全局中间件会被静默跳过。存指针则两边引用同一份。
+    // 生命周期：mws_ 在 setup_app() 之后不再修改，所以指针一直有效。
     std::shared_ptr<const std::vector<const Middleware*>> global_chain;
     std::shared_ptr<const std::vector<Middleware>> own_chain;
 };
@@ -5318,7 +4980,7 @@ public:
         // 又扫一遍。N 条路由就是 O(N × path_length)，
         // 现在是 O(path_length + N)。
         //
-        // ⚠️ 但「允许空段的路由」（含 <len=0> 参数的）需要**另一种**段数 ——
+        // 但「允许空段的路由」（含 <len=0> 参数的）需要**另一种**段数 ——
         //    那种路由下空段也算一段，否则 "/x//y" 算出 2 段，
         //    而路由 "/x/:id<len=0>/y" 是 3 段，段数筛不上，永远 404。
         //    所以两种段数各算一次，按路由选用。
@@ -5358,7 +5020,7 @@ private:
 
     // 数路径有多少段（忽略开头的 '/'）
     //
-    // ⚠️ 语义必须和 detail_route::parse_path() **完全一致** ——
+    // 语义必须和 detail_route::parse_path() **完全一致** ——
     //    否则段数筛不上，路由永远匹配不到。
     //
     //    parse_path 的规则是「跳过空段」：
@@ -5370,17 +5032,16 @@ private:
     //    以前的实现是「数 '/' 的个数再减 1」，
     //    对 "/" 算出 1 段，而 parse_path 算出 0 段 —— 根路由匹配不上。
     //
-    // ⚠️ allow_empty_seg：允许「空段也算一段」吗？
+    // allow_empty_seg：允许「空段也算一段」吗？
     //
-    //    这是给 <len=0> 这类「参数可以取空值」的约束用的。
-    //    普通路由必须保持「跳过空段」的语义（否则 "/a//b" 会变成 3 段，
-    //    把所有已有的 2 段路由全部打乱）。
+    //    给 <len=0> 这类「参数可以取空值」的约束用。普通路由必须保持
+    //    「跳过空段」的语义（否则 "/a//b" 会变成 3 段）。
     //
     //    所以这里按调用方的路由决定：
     //      - 路由里没有任何「允许空值」的参数 -> 跳过空段（普通语义）
     //      - 路由里有 -> 空段保留，交给 match_one 逐段判断
     //
-    // ⚠️ **前导 '/' 不算段**：
+    // **前导 '/' 不算段**：
     //    "/a/b" 的前导 '/' 前面是空的，如果算进去就会多出一段。
     //    所以先把开头的 '/' 去掉再数。
     static size_t count_segments(std::string_view path, bool allow_empty_seg) {
@@ -5429,7 +5090,7 @@ private:
         // 这条路由允许「空段当参数值」吗？
         const bool allow_empty_seg = route_allows_empty_seg(r);
 
-        // ⚠️ **去掉前导 '/'** ——
+        // **去掉前导 '/'** ——
         //    "/a/b" 的第一个 '/' 前面是空的，
         //    不去掉的话会被当成一个空段（allow_empty_seg 时），
         //    或者让所有段错位一格。
@@ -5438,7 +5099,7 @@ private:
 
         // 逐段推进（跳过空段 —— 和 count_segments / parse_path 一致）
         //
-        // ⚠️ 不能用「for i + continue」来跳过空段 ——
+        // 不能用「for i + continue」来跳过空段 ——
         //    continue 会跳过底部的 pos 推进，导致后面所有段
         //    都在比较同一段内容（结果完全错乱）。
         //    所以这里用 while 手动推进。
@@ -5447,7 +5108,7 @@ private:
         while (i < r.segs.size()) {
             // 找下一个段。
             //
-            // ⚠️ allow_empty_seg 时**不能跳过空段** ——
+            // allow_empty_seg 时**不能跳过空段** ——
             //    空段可能是「允许取空值的参数」的值本身
             //    （"/x//y" 的中间那个空段就是 ":id<len=0>" 的值）。
             //    空段保留下来，交给下面的参数分支判断能不能接住。
@@ -5494,7 +5155,7 @@ private:
                 if (need_check && !s.constraint.matches(part)) {
                     // 形状对，约束不满足
                     //
-                    // ⚠️ 这里**不能**用 continue：
+                    // 这里**不能**用 continue：
                     //    continue 会跳过循环底部的 pos 推进，
                     //    导致后面每一段都在比较同一段内容（结果全错）。
                     constraint_failed = true;
@@ -5507,7 +5168,7 @@ private:
             pos = (slash == std::string_view::npos) ? path.size() : slash + 1;
         }
 
-        // ⚠️ 所有段都消耗完了才算出匹配成功 ——
+        // 所有段都消耗完了才算出匹配成功 ——
         //    否则 "/x//y/extra" 会被 "/x/:id<len=0>/y" 误判为匹配
         //    （段数筛已经挡住了大部分情况，但这里再兜一层更稳）。
         if (i != r.segs.size()) return 0;
@@ -5525,7 +5186,7 @@ private:
 // ===========================================================================
 // DeferTask —— 跨线程延迟任务
 //
-// ⚠️ 为什么不是裸的 std::function：
+// 为什么不是裸的 std::function：
 //
 //   有些任务**绝对不能丢** —— 比如 SSE 的 `done()`
 //   （结束 chunked 响应）。丢了它，socket 就永远不结束，
@@ -5533,7 +5194,7 @@ private:
 //
 //   所以队列满了的时候，需要能区分「可以丢」和「不能丢」的任务。
 //
-// ⚠️ 但关键任务和普通任务**必须在同一个队列里** ——
+// 但关键任务和普通任务**必须在同一个队列里** ——
 //    否则 FIFO 顺序会被破坏：
 //        sse->send("hello");   -> 写数据
 //        sse->done();          -> 结束响应
@@ -5825,7 +5486,7 @@ public:
     // 关掉后（auto_expect_continue(false)）：
     //   由你自己的 expect_handler 决定要不要收 body。
     //
-    // ⚠️ 关于「关掉自动应答」的**真实能力边界**（重要）：
+    // 关于「关掉自动应答」的**真实能力边界**（重要）：
     //
     //   uWS 在调用 handler **之前**就自动回了 100 Continue
     //   （硬编码在 HttpContext::onHttp 里，见 vendor/uWebSockets/HttpContext.h）。
@@ -5873,7 +5534,7 @@ public:
     //   use(prefix, mw)               仅对某前缀路径生效
     //   use(prefix, mw, priority)
     //
-    // ⚠️ 这一组是「统一模板」而不是一堆重载 ——
+    // 这一组是「统一模板」而不是一堆重载 ——
     //    之前有 12 个重载（4 个 Middleware + 4 个 Result + 4 个 Aspect），
     //    逻辑完全一样，只是最后一步「把 callable 转成 Middleware」不同。
     //
@@ -6044,13 +5705,11 @@ public:
 
     // ---- 底层 App 访问 ----
     //
-    // 用途：跨线程的 ws 广播必须走 uWS 的 TopicTree
-    //（App::publish / App::numSubscribers），
-    // 这些是**唯一**线程安全的 ws 投递接口。
+    // 跨线程 ws 广播必须走 uWS 的 TopicTree（App::publish / numSubscribers），
+    // 这是唯一线程安全的 ws 投递接口。
     //
-    // 返回 nullptr 表示还没 setup_app()（或者已经 stop()）。
-    // 调用方**必须**判空 —— 拿到引用之后也不保证一直有效
-    //（stop() 会 reset app_）。
+    // 返回 nullptr 表示还没 setup_app() 或已经 stop()。调用方必须判空，
+    // 且引用不保证长期有效（stop() 会 reset app_）。
     uWS::App* app() noexcept { return app_.get(); }
     const uWS::App* app() const noexcept { return app_.get(); }
 
@@ -6065,81 +5724,48 @@ public:
     // =========================================================================
     // 跨线程投递（defer）
     //
-    // 用途：把一段代码放到**事件循环线程**上执行。
-    //
-    // 为什么需要？
-    //   uWS 的 socket 写操作（write / end / cork 缓冲）**不是线程安全的**。
-    //   业务线程直接往 socket 写，会破坏 uWS 的 cork 缓冲
-    //   （表现：响应体乱序，或者 uWS 直接 terminate：
-    //    "Cork buffer must not be held across event loop iterations!"）。
-    //
-    //   WebSocket 已经有对应的机制（App::publish 走 TopicTree），
-    //   但 HTTP / SSE 没有 —— 所以这里补一个通用的。
+    // 把一段代码放到事件循环线程上执行。uWS 的 socket 写（write / end /
+    // cork 缓冲）不是线程安全的；WebSocket 有 App::publish，HTTP / SSE 没有。
     //
     // 用法：
-    //   srv.defer([sse = std::move(sse)]() {
-    //       sse->send("hello");     // 现在在事件循环线程上，安全
-    //   });
+    //   srv.defer([sse = std::move(sse)]() { sse->send("hello"); });
     //
-    // 线程安全：defer() 可以从任意线程调用。
+    // 线程安全：可从任意线程调用。任务在下一轮事件循环执行；
+    // stop() 之后的任务会被丢弃。
     //
-    // ⚠️ 注意：
-    //   * 任务在**下一轮**事件循环才执行（不是立即执行）。
-    //   * stop() 之后 defer() 会**丢弃**任务（不执行）——
-    //     因为已经没有事件循环在跑了，执行了也没意义。
+    // 有些任务绝对不能丢（例如 SSE 的 done()，丢了 socket 永远不结束）：
+    //   * defer(fn)          普通任务，可丢弃
+    //   * defer_critical(fn) 关键任务，不参与容量淘汰
     //
-    // ⚠️ **「不可丢弃」任务**：
-    //
-    //   有些任务**绝对不能丢** —— 比如 SSE 的 `done()`
-    //   （结束 chunked 响应）。丢了它，socket 就永远不结束，
-    //   客户端会一直挂着等（连接泄漏）。
-    //
-    //   所以有两个入口：
-    //     * defer(fn)           —— 普通任务（可丢弃）
-    //     * defer_critical(fn)  —— 关键任务（不参与普通队列的容量限制）
-    //
-    //   关键任务走**单独的队列**，永远优先执行。✓
+    // 两者共用同一个队列以保持 FIFO 顺序。
     // =========================================================================
     void defer(std::function<void()> fn) {
         if (!fn) return;
         {
             std::lock_guard<std::mutex> lk(defer_mtx_);
-            if (stop_requested_.load(std::memory_order_acquire)) return;            // ⚠️ 队列**必须有上限**。
-            //
-            // 如果生产者比消费者快（死循环广播、或者事件循环被卡住），
-            // 队列会无限增长 -> 内存被撑爆（每个 std::function 几十字节，
-            // 几百万个就是几百 MB）。
-            //
-            // 超过上限时丢**最旧的、且可丢弃的**任务
-            // （见 drop_oldest_droppable_locked 的注释）。
+            if (stop_requested_.load(std::memory_order_acquire)) return;
+            // 队列必须有上限：生产者比消费者快时会撑爆内存。
+            // 超过上限时丢最旧的、且可丢弃的任务。
             if (defer_q_.size() >= kDeferQueueMax) {
                 drop_oldest_droppable_locked();
             }
             defer_q_.push_back(DeferTask{std::move(fn), false});
         }
-        // 唤醒事件循环，让任务尽快被执行
-        // （否则要等最多 1ms 的轮询间隔）。
+        // 唤醒事件循环，否则要等最多 1ms 的轮询间隔。
         wake_loop();
     }
 
-    // 排一个**不可丢弃**的任务（关键任务）
+    // 排一个不可丢弃的任务（关键任务）
     //
-    // ⚠️ 和 defer() 的区别：
-    //   * **不可丢弃** —— 队列满了也不会被挤掉
-    //   * 和普通任务在**同一个队列**里（FIFO 顺序必须保持）
-    //
-    // 用途：SSE 的 done()（结束响应）、
-    //       以及任何「丢了会导致资源泄漏」的动作。
+    // 与 defer() 共用同一个队列以保持 FIFO，但队列满时不会被挤掉。
+    // 用途：SSE 的 done()（结束响应）以及任何「丢了会导致资源泄漏」的动作。
     void defer_critical(std::function<void()> fn) {
         if (!fn) return;
         {
             std::lock_guard<std::mutex> lk(defer_mtx_);
             if (stop_requested_.load(std::memory_order_acquire)) return;
-            // ⚠️ 关键任务**不参与**容量淘汰：
-            //   队列满了也照样排进去（否则丢了就泄漏连接）。
-            //
-            //   但要有兜底：全是关键任务时无限增长会 OOM。
-            //   到那一步只能丢最旧的（两害相权取其轻）。
+            // 关键任务不参与容量淘汰；但全是关键任务时也要有上限，避免 OOM，
+            // 到那一步只能丢最旧的。
             if (defer_q_.size() >= kDeferQueueMax + kDeferCriticalMax) {
                 defer_q_.pop_front();
             }
@@ -6150,20 +5776,18 @@ public:
 
     // 唤醒事件循环（从任意线程调用）。
     //
-    // ⚠️ 不能直接用 uWS::Loop::get()：它是 thread_local 的，
-    //   在非事件循环线程上调用会**惰性新建**一个没人 run 的 loop
-    //   （泄漏一套 fd/定时器），而且唤醒的是那个假 loop，真正的
-    //   事件循环根本没被唤醒。所以用 run_loop() 里存下的指针。
+    // 不能用 uWS::Loop::get()：它是 thread_local 的，在非事件循环线程上会
+    // 惰性新建一个没人 run 的 loop（泄漏 fd/定时器）并且唤醒错了对象。
+    // 所以用 run_loop() 里存下的指针。
     void wake_loop() {
         us_loop_t* raw = loop_ptr_.load(std::memory_order_acquire);
         if (raw) us_wakeup_loop(raw);
     }
 
-    // 丢掉队列里**最旧的、且可丢弃的**任务（调用方必须持有 defer_mtx_）
+    // 丢掉队列里最旧的、且可丢弃的任务（调用方必须持有 defer_mtx_）
     //
-    // ⚠️ 找不到可丢弃的任务时（队列里全是关键任务）——
-    //    退化成「丢最旧的」（宁可丢一个 end()，
-    //    也不能让队列无限增长把进程 OOM 掉）。
+    // 全是关键任务时退化为丢最旧的：宁可丢一个 end()，
+    // 也不能让队列无限增长把进程 OOM 掉。
     void drop_oldest_droppable_locked() {
         for (auto it = defer_q_.begin(); it != defer_q_.end(); ++it) {
             if (!it->critical) {
@@ -6179,52 +5803,24 @@ public:
 
     // 在事件循环线程上执行排队中的任务（内部使用）
     //
-    // ⚠️ **每轮最多执行 kDeferBatchMax 个任务** —— 不能一次排空。
+    // 每轮最多执行 kDeferBatchMax 个任务，不能一次排空：若生产者的速度
+    // 不低于消费速度，排空会永远结束不了，run_loop() 回不到 us_loop_pump()，
+    // 事件循环彻底饿死（新连接不被 accept、请求不被解析）。
+    // 限量执行给事件循环喘息机会；队列长度也有上限，超出就丢弃最旧的任务。
     //
-    // 为什么？
-    //
-    // 假设有个业务线程在死循环里调 defer()（比如 SSE 广播线程
-    // 以极限速度推送）。如果 drain_deferred() 每次都把队列**排空**，
-    // 那么：
-    //
-    //   广播线程 push 的速度 >= 事件循环消费的速度
-    //   -> drain_deferred() 永远「排不完」
-    //   -> run_loop() 永远回不到 us_loop_pump()
-    //   -> **事件循环彻底饿死**：
-    //      * 新连接不被 accept
-    //      * 新请求不被解析
-    //      * 已连接但没数据的客户端永远收不到响应
-    //
-    // 实测症状：SSE 生命周期测试里 15 个 SSE 请求只到了 1 个，
-    // 测试从 8 秒变成 107 秒（最后超时被杀）。
-    //
-    // 修法：**限量**。
-    //   * 每轮最多执行 N 个任务，剩下的留到下一轮
-    //   * 队列长度有上限（超出就丢弃最旧的），防止内存被撑爆
-    //
-    // 这样事件循环就有了「喘息机会」——
-    // 每轮都留一点时间给 us_loop_pump()，
-    // 网络事件就能被正常处理。
-    //
-    // ⚠️ 丢弃策略：**丢最旧的、且可丢弃的**任务。
-    //   跨线程任务通常是「推送一条消息」这种瞬时动作，
-    //   丢掉最旧的和丢最新的效果差不多（客户端都会少收几条），
-    //   但丢最旧的能保证「最新的状态」一定送出去
-    //   （比如「房间已解散」这种终结状态比「又来了一条消息」更重要）。
-    //
-    //   ⚠️ **关键任务（defer_critical）不参与淘汰** ——
-    //      丢了就等于泄漏一条连接，比丢一条消息严重得多。
+    // 丢弃策略：丢最旧的、且可丢弃的任务。跨线程任务多是「推送一条消息」，
+    // 丢最旧和丢最新对客户端差别不大，但丢最旧能保证最新的状态一定送出
+    // （比如「房间已解散」比「又来了一条消息」更重要）。
+    // 关键任务（defer_critical）不参与淘汰：丢了等于泄漏一条连接。
     void drain_deferred() {
         constexpr size_t kDeferBatchMax = 256;
 
         std::deque<DeferTask> batch;
         {
             std::lock_guard<std::mutex> lk(defer_mtx_);
-            // 只取前 kDeferBatchMax 个，剩下的留在队列里等下一轮。
-            //
-            // ⚠️ FIFO 顺序必须严格保持 ——
-            //    SSE 的「写数据」和「结束响应」在同一个队列里，
-            //    顺序错了客户端就收不到数据。
+            // 只取前 kDeferBatchMax 个，剩下的留到下一轮。
+            // FIFO 顺序必须严格保持：SSE 的「写数据」和「结束响应」
+            // 在同一个队列里，顺序错了客户端就收不到数据。
             size_t n = std::min(kDeferBatchMax, defer_q_.size());
             for (size_t i = 0; i < n; ++i) {
                 batch.push_back(std::move(defer_q_.front()));
@@ -6245,31 +5841,18 @@ public:
     // =========================================================================
     // SSE 存活探测
     //
-    // 背景：uWS **不会**通知「客户端断开」。
-    //   * onAborted 只在**服务器自己**关闭 socket 时触发
-    //   * 客户端断开时 uWS 直接关掉 socket（onAborted 已被 markDone() 置空）
+    // uWS 不会在客户端断开时触发 onAborted（它只在服务器自己关 socket 时触发），
+    // 所以必须主动探测，否则订阅者永远摘不掉（泄漏）、还会往死 socket 写。
     //
-    //   结果：SSE 订阅者永远摘不掉（内存泄漏），推送还在往死 socket 上写。
-    //
-    // 解法：定期问 uSockets「这个 socket 关了吗」
-    //   （us_socket_is_closed —— 只读内部状态，不碰 socket，绝对安全）。
-    //
-    // ⚠️ 探测必须在**事件循环线程**上做：
-    //   us_socket_is_closed 文档说「Only valid if memory has not yet
-    //   been released」。uWS 释放 socket 内存是在 on_close 里，
-    //   而 on_close 跑在事件循环线程上 ——
-    //   所以在事件循环线程上问，一定问在释放之前。✓
+    // 用 us_socket_is_closed 只读内部状态，不碰 socket。它只在内存释放前有效，
+    // 而 uWS 在事件循环线程的 on_close 里释放 socket，所以探测也必须在
+    // 事件循环线程上做。
     // =========================================================================
 
     // 登记一个 SSE 会话到探测名单
     //
-    // ⚠️ 用 **weak_ptr** 而不是裸指针：
-    //   会话随时可能被业务线程销毁（close() 订阅、Res 析构）。
-    //   裸指针会悬垂 -> 探测时访问已释放内存。
-    //
-    //   weak_ptr 的做法：SseSession 内部持有一个 shared_ptr<SseProbeEntry>，
-    //   Server 只持 weak_ptr。session 死了 -> shared_ptr 计数归零 ->
-    //   entry 销毁 -> weak_ptr 自动失效（expired()）。
+    // 用 weak_ptr 而不是裸指针：会话随时可能被业务线程销毁，
+    // 裸指针会悬垂。Server 只持 weak_ptr，session 死了 entry 就失效。
     void register_sse_probe(SseSession* s) {
         if (!s) return;
         std::weak_ptr<SseProbeEntry> entry = s->probe_entry();
@@ -6282,7 +5865,7 @@ public:
 
     // 清理失效条目（调用方必须持有 sse_probe_mtx_）
     //
-    // ⭐ 用 std::erase_if（C++20）而不是手写
+    // 用 std::erase_if（C++20）而不是手写
     //    erase(remove_if(begin, end, pred), end)：
     //    手写版里 erase 和 remove_if 的参数必须**配对**，
     //    漏掉中间的 remove_if 会变成「什么都没删」（静默 bug），
@@ -6296,7 +5879,7 @@ public:
 
     // 探测所有活着的 SSE 会话，找出已经断开的
     //
-    // ⚠️ **必须在事件循环线程上调用**（见上面的说明）。
+    // **必须在事件循环线程上调用**（见上面的说明）。
     void probe_sse_sessions() {
         std::vector<std::shared_ptr<SseProbeEntry>> entries;
         {
@@ -6402,7 +5985,7 @@ public:
     // 非标准动词（WebDAV 的 PROPFIND/MKCOL、Redis 的 PURGE 等）
     // 用这个。
     //
-    // ⚠️ 为什么要有它：
+    // 为什么要有它：
     //    之前只能用 register_route("PURGE", ...) —— 能用，
     //    但 register_route 是**内部实现**（签名和参数顺序会变），
     //    把它当公开 API 用有风险。
@@ -6467,7 +6050,7 @@ public:
     //
     // 调用时机：record_meta() 之后（这样 route_meta_.back() 就是刚登记的那条）。
     //
-    // ⚠️ 之前的实现有个恒假守卫：
+    // 之前的实现有个恒假守卫：
     //
     //     void apply_meta(const RouteBuilder& meta, const std::string& path) {
     //         if (route_meta_.empty()) return;
@@ -6588,7 +6171,7 @@ public:
         while (!stop_requested_.load(std::memory_order_acquire)) {
             // ---- 1. 先处理排队中的跨线程任务（defer）----
             //
-            // ⚠️ 顺序很重要：**defer 必须在 pump 之前**。
+            // 顺序很重要：**defer 必须在 pump 之前**。
             //
             // 原因：drain_deferred() 是**限量**的（每轮最多 256 个，
             // 见 drain_deferred 的注释）。如果放在 pump 之后，
@@ -6608,11 +6191,11 @@ public:
             // uWS 不会通知「客户端断开」，所以要自己定期问
             // uSockets「这个 socket 关了吗」。
             //
-            // ⚠️ 必须在**事件循环线程**上做 ——
+            // 必须在**事件循环线程**上做 ——
             //    us_socket_is_closed 的文档说「Only valid if memory
             //    has not yet been released」，而 uWS 释放 socket 内存
             //    是在 on_close 里（跑在事件循环线程上）。
-            //    在这里问，一定问在释放之前。✓
+            //    在这里问，一定问在释放之前。
             //
             // 用时间间隔控制频率（不是每轮都探）——
             // 每轮都探的话，连接数多时开销明显。
@@ -6724,7 +6307,7 @@ private:
         auto segs = detail_route::parse_path(e.raw_pattern);
         for (auto& s : segs) {
             if (!s.is_param) continue;
-            // ⚠️ 约束串里的类型名打错了 -> 约束**完全失效**。
+            // 约束串里的类型名打错了 -> 约束**完全失效**。
             //    比如 ":id<bogus>" 会被当成"无约束"，任何值都能匹配。
             //    这里告警一次（注册期），比上线后排查半天强。
             if (!s.constraint.unknown_type.empty()) {
@@ -6772,45 +6355,19 @@ private:
 
     // ---- handler 分派 ----
     //
-    // Rest... 可以是：
-    //   * 空            —— 普通路由
-    //   * 若干 Aspect   —— per-route 切面（按注册顺序附加）
-    //   * 一个 RouteBuilder —— 路由元数据（tag / summary / description）
+    // Rest... 可以是：空（普通路由）、若干 Aspect（per-route 切面）、
+    // 或一个 RouteBuilder（路由元数据：tag / summary / description）。
     //
-    // 三种形态共用这一份实现 —— 之前是三份几乎一样的代码。
+    // handler 有三种返回形态，自动识别：
     //
-    // ---------------------------------------------------------------------------
-    // handler 的三种返回形态（自动识别，不用显式指定）：
+    //   1) void       传统模式，handler 自己写响应
+    //   2) Result<T>  自动模式：失败写统一错误 envelope，
+    //                 成功写 {"ok":true,"data":<T>}
+    //   3) Result<void> 只判成败，响应自己写
     //
-    //   1) void            —— 传统模式，handler 自己写响应
-    //        [](const Req& req, Res& res) { res.json(obj); }
-    //
-    //   2) Result<T>       —— 自动模式
-    //        [](const Req& req) -> Result<User> {
-    //            if (!ok) return Err::not_found("USER_NOT_FOUND", "用户不存在");
-    //            return user;                    // 隐式转 Result<User>
-    //        }
-    //        失败 -> 统一错误 envelope
-    //        成功 -> 统一成功 envelope {"ok":true,"data":<T>}
-    //
-    //   3) Result<void>    —— 自动模式，只判成败，响应自己写
-    //        [](const Req& req, Res& res) -> Result<void> {
-    //            if (!ok) return Err::forbidden("NO_PERM");
-    //            res.text("done");
-    //            return {};
-    //        }
-    //
-    // ⚠️ 为什么不用「多一个重载/模板参数」来区分？
-    //    因为 handler 的返回类型在 C++ 里是**擦除**的 ——
-    //    RouteEntry 存的是 MoveOnlyFn<void(const Req&, Res&)>，
-    //    框架调用时已经看不到原始返回类型了。
-    //    所以必须在**注册时**（模板还没擦除）就把返回值处理掉：
-    //    包装成一个 void lambda，内部调用 apply_result()。
-    //
-    //    这样：
-    //      * RouteEntry 结构不变（不用加字段、不用改类型系统）
-    //      * 运行期零额外开销（void 路径的代码完全没变）
-    //      * 中间件/切面链也不受影响
+    // 返回类型必须在注册时（模板尚未擦除）处理掉：RouteEntry 存的是
+    // MoveOnlyFn<void(const Req&, Res&)>，调用时已看不到原始返回类型。
+    // 所以包装成 void lambda，内部调用 apply_result()。
     template <typename F, typename... Rest>
     void register_route(std::string method, std::string pattern, F&& f,
                         Rest&&... rest) {
@@ -6843,7 +6400,7 @@ private:
                 };
             }
         } else {
-            // ⚠️ handler 的参数可以是 (Req) / (Req, Res) ——
+            // handler 的参数可以是 (Req) / (Req, Res) ——
             //    返回值探测用 handler_result_t（自动适配各种 arity）。
             using Ret = handler_result_t<Fn>;
             if constexpr (is_result_type_v<Ret>) {
@@ -6869,7 +6426,7 @@ private:
         //   * Aspect     -> 挂到路由的切面链
         //   * RouteBuilder -> 写进路由元数据
         //
-        // ⚠️ 为什么必须**一次** fold，不能分两次：
+        // 为什么必须**一次** fold，不能分两次：
         //   之前是
         //       (attach_aspect(e, std::forward<Rest>(rest)), ...);
         //       record_meta(e);
@@ -6896,7 +6453,7 @@ private:
 
         // ---- 记住「用户自己注册过 HEAD 路由」----
         //
-        // ⚠️ 为什么需要记这个：
+        // 为什么需要记这个：
         //   setup_app() 里，兜底路由（fallback）会注册一个
         //   `app_->head("/*", catch_all)` —— 让 HEAD 请求也能走到兜底。
         //
@@ -6927,7 +6484,7 @@ private:
     void attach_tail(RouteEntry& e, X&& x) {
         using Xx = std::remove_cvref_t<X>;
         if constexpr (AspectLike<Xx>) {
-            // ⚠️ 切面返回 Result<void> 时走 Result 适配器 ——
+            // 切面返回 Result<void> 时走 Result 适配器 ——
             //    返回错误时框架统一写错误响应。
             if constexpr (returns_result_v<Xx&, const Req&, Res&, const Next&>) {
                 e.aspects.push_back(as_result_middleware(std::forward<X>(x)));
@@ -7061,7 +6618,7 @@ private:
 
         // ---- 全局中间件链：只构建一次，所有路由共享 ----
         //
-        // ⚠️ 关键设计：全局中间件（prefix 为空的那些）是**所有路由共用**的。
+        // 关键设计：全局中间件（prefix 为空的那些）是**所有路由共用**的。
         //    如果每条路由各自 copy 一份到自己的 chain 里：
         //      * Middleware 是 MoveOnlyFn -> 不能 copy
         //      * 即使能 copy（比如改成 shared_ptr 包装），
@@ -7069,7 +6626,7 @@ private:
         //
         //    所以：全局链构建一次，所有路由共享这一个链。
         //
-        // ⚠️⚠️ 关键：全局链存的是**指针**，不是 Middleware 对象！
+        // 关键：全局链存的是**指针**，不是 Middleware 对象！
         //
         //    如果这里写成 `g->push_back(std::move(mw->fn))`：
         //      * mws_ 里那份 Middleware 被 move 走，变成**空**的
@@ -7120,7 +6677,7 @@ private:
             bool want_body = e.wants_body;
             bool streaming = e.streaming;
 
-            // ⚠️ 带 body 的 HTTP 方法（POST/PUT/PATCH）**一律要收 body**，
+            // 带 body 的 HTTP 方法（POST/PUT/PATCH）**一律要收 body**，
             // 即使 handler 签名是 (req, res)（wants_body == false）。
             //
             // 为什么？
@@ -7252,7 +6809,7 @@ private:
                     if (constraint_failed) {
                         // 路径形状对，但类型约束不满足 -> 400
                         //
-                        // ⚠️ 这里直接操作 uWS 的 res（没有 Res 包装），
+                        // 这里直接操作 uWS 的 res（没有 Res 包装），
                         //    所以要手写 envelope —— 用同一个构造函数，
                         //    保证格式和 Res::fail() 完全一致。
                         detail::write_error_envelope(
@@ -7282,7 +6839,7 @@ private:
 
                 // 没有兜底路由 -> 404
                 //
-                // ⚠️ 统一 envelope：以前这里是空 body，
+                // 统一 envelope：以前这里是空 body，
                 //    客户端拿到 404 什么信息都没有。
                 //    现在和其他错误一样是 {"ok":false,"error":{...}}。
                 detail::write_error_envelope(
@@ -7297,7 +6854,7 @@ private:
 
             // HEAD 也走兜底 / 自定义方法的 catch-all
             //
-            // ⚠️ 只有在用户**没有**自己注册过 HEAD 路由时才装这个。
+            // 只有在用户**没有**自己注册过 HEAD 路由时才装这个。
             //
             // uWS 的 HttpRouter::add() 开头是：
             //     remove(methods[0], pattern, priority);
@@ -7367,7 +6924,7 @@ private:
         bool prefix_mode = false;
         // 匹配的中间件在 sorted_mws_ 里的下标（升序）
         //
-        // ⚠️ 用 uint32_t 而不是 uint16_t：
+        // 用 uint32_t 而不是 uint16_t：
         //    uint16_t 最多表示 65535，下标超过时会**截断**
         //    （65536 -> 0），导致跑到完全错误的中间件上。
         //    注册时就限制中间件数量不超过 uint16_t 上限也可以，
@@ -7379,7 +6936,7 @@ private:
 
     // 把运行时钩子注入 Res
     //
-    // ⚠️ 普通分发路径和流式分发路径**共用**这一份实现 ——
+    // 普通分发路径和流式分发路径**共用**这一份实现 ——
     //    以前两边各写一遍，于是：
     //      * 改一个漏了另一个 -> 两条路径行为不一致
     //        （比如流式路径忘了注入 keep-alive 超时，
@@ -7520,7 +7077,7 @@ private:
                 // 所以直接问 res.expect_continue()，
                 // 不用再在本地存一份。
                 //
-                // ⚠️ 重要：uWS 在调用 handler **之前**就自动回了
+                // 重要：uWS 在调用 handler **之前**就自动回了
                 //    100 Continue（见 HttpContext::onHttp 里硬编码的
                 //    writeContinue）。所以：
                 //      * 我们拦不住「自动回 100」这件事本身
@@ -7568,7 +7125,7 @@ private:
                 }
                 collect_body(ctx->res, res, [this, ctx](std::string body) mutable {
                     ctx->body = std::move(body);
-                    // ⚠️ 必须把 body 同步到 req 上！
+                    // 必须把 body 同步到 req 上！
                     //
                     // handler 签名是 (req, res)（wants_body == false）时，
                     // body 只会存在 ctx->body 里，req.body() 会返回空字符串。
@@ -7593,49 +7150,25 @@ private:
     // 流式请求处理
     //
     // 与 collect_body 的区别：
-    //   * collect_body：body **整体缓冲**到内存，收齐后才跑 handler
-    //   * 流式：handler **先跑**，body 边收边交给 handler 挂的回调
-    //
-    // 为什么要分开？
-    //   文件上传场景，buffered 模式 1GB 文件 = 1GB 内存。
-    //   流式模式下内存占用恒定，而且可以边收边落盘 / 边收边校验。
+    //   * collect_body：body 整体缓冲到内存，收齐后才跑 handler
+    //   * 流式：handler 先跑，body 边收边交给 handler 挂的回调
+    //     （上传大文件时内存占用恒定，可边收边落盘 / 校验）
     //
     // 流程：
     //   1. 跑链 -> handler 里调 req.body_stream(cb) 挂上回调
     //   2. 挂 onData，把收到的每块喂给回调
-    //   3. body 收完后，**再**跑一次「收尾回调」把响应发出去
+    //   3. body 收完后，再跑一次「收尾回调」把响应发出去
     //
-    // 关键设计：响应在 body 收完之前**不能**发出去。
-    //   uWS 的规则是：响应一旦 end()，就不会再收 body 了。
-    //   所以流式 handler 里如果直接 res.text("ok")，body 就收不到。
-    //
-    //   正确用法（handler 里不直接响应）：
-    //     srv.stream_post("/upload", [](const mws::Req& req, mws::Res& res) {
-    //         req.body_stream([](std::string_view chunk, bool last) {
-    //             fwrite(chunk.data(), 1, chunk.size(), fp);
-    //             return true;
-    //         });
-    //         req.on_stream_end([](const mws::Req& req, mws::Res& res) {
-    //             res.text("uploaded");      // 这里才响应
-    //         });
-    //     });
-    //
-    //   但这样太啰嗦。所以提供更方便的写法：
-    //   - handler 里不调任何 res 响应函数 -> 框架在 body 收完后自动回 200
-    //   - req.on_stream_end(cb) -> 收完时执行 cb（可以自定义响应）
+    // 响应在 body 收完之前不能发出去：uWS 一旦 end() 就不再收 body。
+    // 所以流式 handler 里不要直接响应；不调任何响应函数时框架在收完后自动回 200，
+    // req.on_stream_end(cb) 可自定义收尾响应。
     // =========================================================================
     // =========================================================================
     // 把「请求相关的头」注入 Res
     //
-    // Res 里的这些方法（file() / content_provider() 的 Range 支持、
-    // 条件请求的 304、Expect 的判断）都需要请求头的信息，
-    // 但 uWS 的 HttpResponse 上没有 —— 只能在分发时从 request 拿一份塞进去。
-    //
-    // 为什么要抽出来？
-    //   普通分发和流式分发都要做这一套。
-    //   之前是抄了两份，结果**流式那份漏了 Expect** ——
-    //   导致 res.expect_continue() 在流式请求里永远返回 false。
-    //   抄一份漏一份，正是抽函数的理由。
+    // file() / content_provider() 的 Range 支持、条件请求 304、Expect 判断
+    // 都需要请求头，而 uWS 的 HttpResponse 上没有，只能在分发时塞进去。
+    // 普通分发和流式分发共用，避免两份拷贝出现遗漏。
     // =========================================================================
     static void inject_request_headers(Res& res, uWS::HttpRequest* req) {
         // Range 头（content_provider() / file() 会用它）
@@ -7652,7 +7185,7 @@ private:
         // 这里只是把「这次请求带没带 Expect」告诉 handler，
         // 让用户知道可以主动回 417 拒绝。
         std::string_view expect_hdr = req->getHeader("expect");
-        // ⭐ starts_with（C++20）而不是
+        // starts_with（C++20）而不是
         //    `size() >= 15 && compare(0, 15, "100-continue") == 0`：
         //    * starts_with 自带长度检查，短字符串安全 —— 不需要额外守卫
         //    * 原来那个 `15` 是手数的，和字面量长度重复 —— 改字面量就可能漏改
@@ -7666,7 +7199,7 @@ private:
         if (!ctx) return;
         // ---- 挂 onAborted（必须在 handler 返回前挂，否则 uWS 会 terminate）----
         //
-        // ⚠️ **不能**用 res->onAborted(...)：
+        // **不能**用 res->onAborted(...)：
         //
         //   uWS 的 onAborted 是**单槽**（赋值语义）：
         //       httpResponseData->onAborted = std::move(handler);
@@ -7829,7 +7362,7 @@ private:
     // 就必须已经挂上 onAborted 回调，否则 std::terminate()」。
     // 带 body 的请求属于「延迟响应」，所以这里必须挂 onAborted。
     //
-    // ⚠️ **不能**直接用 res->onAborted(...)：
+    // **不能**直接用 res->onAborted(...)：
     //
     //   uWS 的 onAborted 是**单槽**（赋值，不是追加）：
     //       httpResponseData->onAborted = std::move(handler);
@@ -7861,7 +7394,7 @@ private:
 
         // 客户端中途断开时，丢弃这次请求（避免往已关闭的 socket 写）
         //
-        // ⚠️ 用 on_abort()（追加语义），不要用 res->onAborted()（单槽，会覆盖）。
+        // 用 on_abort()（追加语义），不要用 res->onAborted()（单槽，会覆盖）。
         res_obj.on_abort([finished]() { *finished = true; });
 
         res->onData([buffer, done, finished, limit, res, body_start,
@@ -7946,7 +7479,7 @@ private:
         } else {
             // 慢路径：有前缀中间件 -> 需要按路径过滤
             //
-            // ⚠️ 这里必须构建「自己的」链 —— 因为前缀过滤的结果
+            // 这里必须构建「自己的」链 —— 因为前缀过滤的结果
             //    因路径而异，不能用共享的全局链。
             //
             //    但是 Middleware 是 MoveOnlyFn（不可拷贝）！
@@ -7990,7 +7523,7 @@ private:
         // 后置切面（after）也需要延迟响应 —— 它要在响应写出**之前**
         // 改 header / 状态码，否则改了也没用。
         //
-        // ⚠️ per-route 切面要看 **own_chain**（真正会被执行的那条链），
+        // per-route 切面要看 **own_chain**（真正会被执行的那条链），
         //    不要看 entry.aspects：
         //
         //    setup_app() 里构建 own_chain 时是这么写的：
@@ -8033,7 +7566,7 @@ private:
         // 快路径：没有任何带前缀的后置切面 -> 全部匹配，
         // 省掉每个切面一次的 starts_with 判断。
         //
-        // ⚠️ 这和 has_prefix_mw_ 是**对称**的：
+        // 这和 has_prefix_mw_ 是**对称**的：
         //    中间件链有「无前缀 = 走预拼好的共享链」快路径，
         //    后置切面链有「无前缀 = 不用过滤」快路径。
         if (!has_prefix_after_) {
@@ -8114,7 +7647,7 @@ private:
             // 现在用 Next 的「无分配构造」：
             //   * ctx_ / fn_  是两个指针
             //
-            // ⚠️ ctx_ 是 void*，指向栈上的一个 InvokeState ——
+            // ctx_ 是 void*，指向栈上的一个 InvokeState ——
             //    那个结构体在 invoke() 的栈帧里，
             //    中间件调用期间一直有效（next() 只能在调用期间调）。
             //
@@ -8160,7 +7693,7 @@ private:
     }
 
     void handle_exception(const Req& r, Res& rs, std::exception_ptr eptr) {
-        // ⚠️ 响应已经写出去了就不要再写错误响应 ——
+        // 响应已经写出去了就不要再写错误响应 ——
         //    否则 uWS 会在「已发出的响应上再 end()」，直接崩。
         //
         //    典型场景：handler 写了响应之后又抛异常
@@ -8211,7 +7744,7 @@ private:
     //   deque 的 push_back 不会让已有元素的引用/指针失效
     //   （vector 扩容会 —— 那会让排队中的 std::function 全部搬家）。
     //
-    // ⚠️ 用 DeferTask（带 critical 标记）而不是裸 std::function：
+    // 用 DeferTask（带 critical 标记）而不是裸 std::function：
     //    关键任务（defer_critical）**不参与**容量淘汰，
     //    但和普通任务在**同一个队列**里（FIFO 顺序必须保持）。
     std::deque<DeferTask> defer_q_;
@@ -8243,7 +7776,7 @@ private:
     //
     // 存放待探测的 SSE 会话（弱引用）。
     //
-    // ⚠️ 弱引用（weak_ptr）而不是强引用：
+    // 弱引用（weak_ptr）而不是强引用：
     //   Server 绝不能因为探测而「钉住」会话 ——
     //   SSE 会话可能活很久（甚至直到服务器关闭），
     //   强引用会导致会话永远不被回收 -> 内存泄漏。
@@ -8272,7 +7805,7 @@ private:
     // 排序后的中间件指针（setup_app 时构建，避免每请求排序）
     // sorted_mws_ 里存的是指向 mws_ 元素的裸指针。
     //
-    // ⚠️ 不是 const：setup_app() 之后 mws_ 里的中间件**本体**仍然保留
+    // 不是 const：setup_app() 之后 mws_ 里的中间件**本体**仍然保留
     //    （全局链存的是指向它们的指针，不是 move 走）。
     //    所以排序结果必须一直有效，不能被重新排序。
     //
@@ -8358,7 +7891,7 @@ private:
         // 尾部通配
         if (!pattern.empty() && pattern.back() == '*') {
             std::string_view prefix = pattern.substr(0, pattern.size() - 1);
-            // ⭐ starts_with（C++20）—— 自带长度检查，
+            // starts_with（C++20）—— 自带长度检查，
             //    不用手写 `url.size() >= prefix.size() &&`。
             return url.starts_with(prefix);
         }

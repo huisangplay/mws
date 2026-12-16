@@ -6,30 +6,17 @@
 // 路由约束让「参数类型」成为路由的一部分：
 //
 //   srv.get("/users/:id<int>", [](const mws::Req& req, mws::Res& res) {
-//       // req.param_int("id") 保证是整数
 //       int id = req.param_int("id").value_or(0);
 //       res.text("user " + std::to_string(id));
 //   });
 //
-// 支持的约束类型：
-//   <int>     整数（可负）
-//   <uint>    无符号整数
-//   <float>   浮点数
-//   <bool>    true / false / 0 / 1
-//   <uuid>    UUID 格式（8-4-4-4-12）
-//   <hex>     十六进制字符串
-//   <slug>    小写字母数字加连字符
-//   <alnum>   字母数字
-//   <len=N>   长度正好 N
-//   <min=N>   长度至少 N
-//   <max=N>   长度最多 N
-//   <min=1,max=10> 组合（用逗号分隔）
+// 约束类型：<int> <uint> <float> <bool> <uuid> <hex> <slug> <alnum>
+//           <len=N> <min=N> <max=N>，可组合（逗号分隔，如 <min=1,max=10>）。
 //
-// 约束不满足时，请求不会进入 handler，而是返回 400。
-// **不同约束的同名参数是不同的路由**，所以下面两条可以共存：
+// 约束不满足时请求不进 handler，直接返回 400。
+// 不同约束的同名参数是不同的路由，所以下面两条可以共存：
 //   srv.get("/items/:id<int>",  ...);
 //   srv.get("/items/:code<slug>", ...);
-//
 // ===========================================================================
 #pragma once
 
@@ -76,51 +63,24 @@ struct ParamConstraint {
     size_t max_len = 0;
     bool has_len = false;
     // max_len 是否已显式设置。
-    //
-    // 为什么需要这个标志？
-    //   之前用「max_len == 0 表示不限」来区分，但这样一来
-    //   "<len=0>"（长度正好 0）就变成了「长度不限」——
-    //   结果 ":id<len=0>" 会匹配**任意长度**，完全失效。
-    //
-    // 现在「是否设置」和「设成什么值」是两件事：
-    //   has_max_len == false -> 不限
-    //   has_max_len == true  -> 严格不超过 max_len（包括 max_len == 0）
+    // 不能用「max_len == 0 表示不限」来区分，否则 "<len=0>"（长度正好 0）
+    // 会变成「长度不限」，":id<len=0>" 就匹配任意长度了。
+    // has_max_len == false -> 不限；true -> 严格不超过 max_len（含 0）。
     bool has_max_len = false;
-    // 这个参数**允许**取空值（长度为 0）。
+    // 这个参数允许取空值（长度为 0）。
     //
-    // 为什么要单独一个标志？
-    //   路由器在切段时会**跳过空段**（"/a//b" -> 2 段 "/a" "/b"）。
-    //   这意味着「参数值为空」这件事在普通路由里**根本无法表达** ——
-    //   "/x/:id" 永远匹配不到 "/x/"。
-    //
-    //   于是 "<len=0>" 这个约束就变成了**永远匹配不上**的死约束：
-    //   用户写了 "/x/:id<len=0>"，以为能匹配空串，实际上 100% 404。
-    //
-    // 现在：只有显式允许空值的参数（min_len == 0 且设了长度约束）
-    // 才参与「空段也算一段」的匹配逻辑，其他参数保持原有语义不变。
+    // 路由器切段时会跳过空段（"/a//b" -> 2 段），所以 "/x/:id" 永远匹配不到
+    // "/x/"，「参数值为空」在普通路由里无法表达。于是 "<len=0>" 就成了永远
+    // 匹配不上的死约束。只有显式允许空值的参数（min_len == 0 且设了长度约束）
+    // 才参与「空段也算一段」的匹配。
     bool may_be_empty = false;
     std::string pattern;           // 原始约束串（用于文档）
-    // 约束串里出现了**不认识**的类型名时，记下来。
-    //
-    // 为什么要记？
-    //   之前未知类型名（比如 ":id<bogus>"）会被**完全静默忽略** ——
-    //   约束失效，路由照样匹配，"看起来生效了"其实是没生效。
-    //   这种"打错字 = 约束消失"的行为在生产里非常危险。
-    //
-    // 现在保留下来，由 Server 在注册路由时告警（见 register_route_meta）。
+    // 约束串里出现了不认识类型名时记下来，由 Server 注册路由时告警。
+    // 不能静默忽略：":id<bogus>" 会变成无约束，打错一个字的代价是整条路由失去防护。
     std::string unknown_type;      // 空 = 没有未知类型名
 
-    // 校验一个值是否满足约束
-    //
-    // 结构：**类型检查 + 长度检查**（两者都要过）。
-    //
-    // 为什么不是二选一？
-    //   约束串可以同时带类型和长度：":id<int,min=1,max=10>"。
-    //   之前类型检查是直接 `return` 的 —— 长度限制被跳过。
-    //   现在拆成两个独立步骤：
-    //     1. 类型不匹配 -> false
-    //     2. 长度不满足 -> false
-    //   都没问题才 true。
+    // 校验一个值是否满足约束（类型检查 + 长度检查，两者都要过）。
+    // 约束串可以同时带类型和长度（":id<int,min=1,max=10>"），所以不是二选一。
     [[nodiscard]] bool matches(std::string_view v) const {
         if (!matches_type(v)) return false;
 
@@ -281,14 +241,13 @@ struct RouteMeta {
 // ===========================================================================
 namespace detail_route {
 
-// 解析 "int" / "uint" / "len=3" / "min=2,max=8" 这类约束串
+// 解析 "int" / "uint" / "len=3" / "min=2,max=8" 这类约束串。
 //
 // 语法：<类型名> [, <key>=<数字> ...]
-//   类型名（可选，可识别）：int / uint / float|double|number / bool|boolean
-//                          / uuid / hex / slug / alnum
-//   key=value（可选）：len=N（精确长度）/ min=N（最小长度）/ max=N（最大长度）
-//
-// 注意：没写类型名时，len/min/max 会自动把类型设成 length。
+//   类型名（可选）：int / uint / float|double|number / bool|boolean
+//                   / uuid / hex / slug / alnum
+//   key=value：len=N（精确长度）/ min=N（最小）/ max=N（最大）
+// 没写类型名时，len/min/max 会自动把类型设成 length。
 inline bool parse_constraint_spec(std::string_view spec,
                                   ParamConstraint& out) {
     if (spec.empty()) return true;
@@ -296,16 +255,9 @@ inline bool parse_constraint_spec(std::string_view spec,
     // 先按逗号拆开：类型名 + 若干 key=value
     size_t start = 0;
     bool first = true;
-    //
-    // 记住「有没有显式指定类型名」。
-    //
-    // 为什么需要这个标记？
-    //   约束串可以是 "<int,min=1>" —— 既有类型又有长度限制。
-    //   如果 len/min/max 的处理里无条件把 kind 设成 length，
-    //   就会把 int 的类型检查**覆盖掉**：
-    //     ":id<int,min=1>" -> 变成纯长度约束 -> "abc" 也能通过！
-    //
-    // 所以：只有「没写类型名」时，len/min/max 才把类型设成 length。
+    // 有没有显式指定类型名。约束串可以既有类型又有长度（"<int,min=1>"），
+    // 只有「没写类型名」时 len/min/max 才把类型设成 length，否则会覆盖掉
+    // int 的类型检查（"abc" 也能通过 ":id<int,min=1>"）。
     bool has_explicit_kind = false;
     while (start <= spec.size()) {
         size_t comma = spec.find(',', start);
@@ -334,12 +286,9 @@ inline bool parse_constraint_spec(std::string_view spec,
                     return true;
                 };
 
-                // 没有 '=' 的字段才可能是类型名
-                //
-                // ⚠️ 未知类型名不能静默忽略：
-                //    ":id<bogus>" 如果被忽略，约束就消失了，
-                //    路由会匹配任何值 —— 打错一个字的代价是整条路由失去防护。
-                //    所以这里记下来，交给 Server 注册时告警。
+                // 没有 '=' 的字段才可能是类型名。
+                // 未知类型名不能静默忽略：":id<bogus>" 会变成无约束，
+                // 所以记下来交给 Server 注册时告警。
                 if (part.find('=') == std::string_view::npos) {
                     if (apply_type(part)) {
                         if (comma == std::string_view::npos) break;
@@ -364,16 +313,11 @@ inline bool parse_constraint_spec(std::string_view spec,
                 long long n = 0;
                 auto [ptr, ec] = std::from_chars(val.data(),
                                                 val.data() + val.size(), n);
-                // ⚠️ 必须检查 n >= 0：
-                //    (size_t)(-5) 是个巨大的数（1.8e19），
-                //    min_len 变成它之后 `v.size() < min_len` 永远成立
-                //    -> 路由**永远匹配不上**（静默失效，很难查）。
-                //    负数长度约束直接当无效规格忽略。
+                // 必须检查 n >= 0：(size_t)(-5) 是个巨大的数，
+                // min_len 变成它之后 `v.size() < min_len` 永远成立，
+                // 路由会静默地永远匹配不上。负数长度约束直接当无效规格忽略。
                 if (ec == std::errc{} && n >= 0) {
-                    // 注意：**不覆盖**已显式指定的类型
-                    // （"<int,min=1>" 里的 int 要保留 ——
-                    //   否则类型检查会被长度检查顶掉，
-                    //   "abc" 就能通过 :id<int,min=1>）
+                    // 不覆盖已显式指定的类型（"<int,min=1>" 里的 int 要保留）。
                     auto set_kind_length = [&]() {
                         if (!has_explicit_kind) {
                             out.kind = ParamConstraint::Kind::length;
@@ -386,8 +330,7 @@ inline bool parse_constraint_spec(std::string_view spec,
                         out.min_len = static_cast<size_t>(n);
                         out.max_len = static_cast<size_t>(n);
                         out.has_max_len = true;
-                        // len=0 表示「长度正好 0」——
-                        // 也就是这个参数**允许取空值**。
+                        // len=0 表示长度正好 0，即允许取空值。
                         // 不标记的话路由器会跳过空段，这条路由永远匹配不上。
                         out.may_be_empty = (n == 0);
                     } else if (key == "min") {
@@ -395,8 +338,7 @@ inline bool parse_constraint_spec(std::string_view spec,
                         out.has_len = true;
                         out.min_len = static_cast<size_t>(n);
                         // min=0 同样允许空值（长度下界是 0）。
-                        if (n == 0) out.may_be_empty = true;
-                    } else if (key == "max") {
+                        if (n == 0) out.may_be_empty = true;                    } else if (key == "max") {
                         set_kind_length();
                         out.has_len = true;
                         out.max_len = static_cast<size_t>(n);
@@ -463,13 +405,10 @@ inline std::vector<PathSegment> parse_path(std::string_view path) {
 
 // 生成「给 uWS 用的」路径（去掉约束语法，uWS 只认 :name）
 //
-// 注意：uWS 的路由是按「段的个数 + 字面量」匹配的，
-// 所有的 ":xxx" 参数段都被当成同一个东西（uWS 内部把参数名抹成 ":"）。
-// 所以 "/users/:id<int>" 和 "/users/:name<slug>" 在 uWS 看来是**同一条路由**。
-//
-// 解决：带约束的路由**不走 uWS 的路由表**，而是由 mws 自己的约束路由器
-//       处理（见 Server::dispatch_constraint_routes）。
-//       只有**没有约束**的路由才注册到 uWS。
+// uWS 把所有的 ":xxx" 参数段都当成同一个东西（内部把参数名抹成 ":"），
+// 所以 "/users/:id<int>" 和 "/users/:name<slug>" 在 uWS 看来是同一条路由。
+// 解决：带约束的路由不走 uWS 的路由表，由 mws 自己的约束路由器处理
+// （见 Server::dispatch_constraint_routes），只有无约束的路由才注册到 uWS。
 inline std::string uws_pattern(std::string_view path) {
     std::string out;
     out.reserve(path.size());
@@ -586,9 +525,7 @@ public:
     //
     // 生成一个简单的 JSON（不是完整 OpenAPI，但足够做接口列表 / 调试用）。
     [[nodiscard]] std::string openapi_json() const {
-        // 用 mws_json.hpp 的转义，不自己拼字符串 ——
-        // 之前这里有一份自己的 escape_json，和 json_escape 重复，
-        // 而且两边对控制字符的处理不完全一致，容易写出非法 JSON。
+        // 用 mws_json.hpp 的 json_escape，不自己拼字符串。
         std::string out;
         out.reserve(256 + route_meta_.size() * 256);
         out += "{\n  \"routes\": [\n";

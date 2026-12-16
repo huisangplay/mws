@@ -4,18 +4,13 @@
 #define MWS_MOD_STR
 
 // ===========================================================================
-// mws_str.hpp —— SDK 内部共用的字符串工具
+// mws_str.hpp -- SDK 内部共用的字符串工具
 //
 //   #include "mws.hpp"     // 已经自动包含本文件
 //
-// 为什么单独一个文件：
-//   mws_router.hpp / mws_multipart.hpp 是**不依赖 mws.hpp** 的独立头
-//   （避免循环依赖），但它们和其它模块又共用同一批小工具函数。
-//   把这些函数放在这里，任何模块 include 一下就能用，不必各写一份。
-//
-// 这里的函数全部满足：
-//   * 不分配堆内存（返回 string_view 或写入调用方给的缓冲区）
-//   * 只依赖标准库
+// 独立头（不依赖 mws.hpp）共用这批小工具，放在这里避免各写一份。
+// 所有函数都不分配堆内存（返回 string_view 或写入调用方给的缓冲区），
+// 只依赖标准库。
 // ===========================================================================
 
 
@@ -27,6 +22,8 @@
 #include <cmath>
 #include <concepts>
 #include <cstdlib>
+#include <ctime>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -44,14 +41,8 @@ namespace mws {
 // 状态码
 // ===========================================================================
 //
-// ⚠️ 定义在 mws_str.hpp（不是 mws.hpp）——
-//    因为 mws_result.hpp（ApiError / Err 工厂）也要用它们，
-//    而 mws_result.hpp 是比 mws.hpp **更低层**的独立头
-//    （它只依赖 mws_json.hpp，不能拖进整个服务端）。
-//
-//    以前 status:: 在 mws.hpp 里，mws_result.hpp 只能用裸数字
-//    （make(404, ...)），于是同一个状态码在两处各写一遍 ——
-//    改一处忘了另一处就会漂移。
+// 定义在 mws_str.hpp（不是 mws.hpp）：mws_result.hpp（ApiError / Err 工厂）
+// 也要用它们，而 mws_result.hpp 是更低层的独立头（只依赖 mws_json.hpp）。
 namespace status {
 // 按数值升序排列，便于查阅。
 inline constexpr int OK = 200;
@@ -107,7 +98,7 @@ inline constexpr int INSUFFICIENT_STORAGE = 507;
 // MIME
 // ===========================================================================
 //
-// ⚠️ 同样定义在 mws_str.hpp —— 理由同上（低层头也要用）。
+// 同样定义在 mws_str.hpp（理由同上：低层头也要用）。
 namespace mime {
 inline constexpr std::string_view JSON = "application/json; charset=utf-8";
 inline constexpr std::string_view HTML = "text/html; charset=utf-8";
@@ -132,34 +123,20 @@ struct TransparentStringHash {
 // ===========================================================================
 // 安全的 double -> long long 转换
 //
-// 为什么需要这个函数：
-//   `static_cast<long long>(d)` 在 d 超出 long long 范围时是 **UB**
-//   （C++ 标准 [conv.fpint]/1：值不能被表示时行为未定义）。
-//   典型触发值：1e300、1e19、inf、-inf、NaN。
+// `static_cast<long long>(d)` 在 d 超出 long long 范围时是 UB
+// （[conv.fpint]/1），典型触发值：1e300、inf、NaN。
 //
-//   反模式（先转换再比较）：
-//     if (d == static_cast<long long>(d)) { ... }
-//   ↑ 这个写法**转换本身就已经是 UB 了** —— 比较结果如何无关紧要。
-//     正确做法是先判范围，再转换。
+// 反模式：`if (d == static_cast<long long>(d))` —— 转换本身已经是 UB。
+// 必须先判范围，再转换。
 //
-//   在 x86-64 上实测：
-//     d=1e300 -> converted=-9223372036854775808 (LLONG_MIN)
-//     d=inf   -> converted=-9223372036854775808
-//     d=nan   -> converted=-9223372036854775808
-//   转换结果「看起来」像个合理值，但它是未定义行为 ——
-//   换一个目标架构 / 编译优化等级，结果可能不同，
-//   进而导致校验规则给出错误结论。
-//
-// 用法：
 //   long long n;
 //   if (detail::double_to_ll(d, n)) { /* n 是可信的整数 */ }
 // ===========================================================================
 [[nodiscard]] inline bool double_to_ll(double v, long long& out) noexcept {
-    // NaN / inf 直接排除（isfinite 同时排除两者）
+    // NaN / inf 直接排除
     if (!std::isfinite(v)) return false;
 
-    // long long 的精确范围。注意 2^63 本身不能被 long long 表示，
-    // 所以上界用 (2^63 - 1) 的近似值。
+    // long long 的范围。2^63 本身不能被表示，上界用近似值。
     constexpr double kMin = -9.2233720368547758e18;  // LLONG_MIN
     constexpr double kMax =  9.2233720368547758e18;  // LLONG_MAX
     if (v < kMin || v > kMax) return false;
@@ -178,15 +155,10 @@ struct TransparentStringHash {
 // ===========================================================================
 // 饱和转换：double -> long long（越界钳到边界）
 //
-// 为什么需要：
-//   double_to_ll() 遇到越界会**拒绝**（返回 false），
-//   但有些场景需要的是「钳到边界」而不是「拒绝」——
-//   比如限流器的 Retry-After：
-//     * 拒绝 -> 拿不到值 -> 要另外决定 fallback
-//     * 钳位 -> 永远有个合理值（LLONG_MAX），逻辑更简单
+// 和 double_to_ll() 的区别：后者越界时拒绝，这里钳到边界。
+// 限流器的 Retry-After 需要「永远有个合理值」，钳位比拒绝更简单。
 //
-//   NaN / inf 也钳到边界（inf -> LLONG_MAX，-inf -> LLONG_MIN，
-//   NaN -> 0，因为 NaN 没有「大小」）。
+// NaN / inf 也钳位：inf -> LLONG_MAX，-inf -> LLONG_MIN，NaN -> 0。
 // ===========================================================================
 [[nodiscard]] inline long long double_to_ll_sat(double v) noexcept {
     if (std::isnan(v)) return 0;
@@ -198,17 +170,10 @@ struct TransparentStringHash {
 // ===========================================================================
 // 安全的 double -> 任意算术类型 转换
 //
-// 为什么需要：
-//   `static_cast<int>(d)` 在 d 超出 int 范围时是 UB。
-//   JSON 里的数字可能是 1e300，用户却写 `j.value<int>("x")` ——
-//   直接转就是 UB（实测在 x86-64 上会得到 INT_MIN）。
+// `static_cast<int>(d)` 在越界时是 UB（JSON 里的 1e300 直接转就是 UB）。
 //
-// 做法：
-//   1. 先用 double_to_ll() 判是否在 long long 范围内；
-//   2. 再用目标类型的上下界做二次检查；
-//   3. 都通过才转换。
-//
-// 越界时返回 false（调用方决定用 fallback）。
+// 做法：先用 double_to_ll() 判 long long 范围，再用目标类型的上下界
+// 做二次检查，都通过才转换。越界返回 false（调用方决定 fallback）。
 // ===========================================================================
 template <typename T>
 [[nodiscard]] inline bool double_to_arith(double v, T& out) noexcept {
@@ -243,45 +208,17 @@ template <typename T>
 // ===========================================================================
 // 自适应退避（等待网络事件时用）
 //
-// ---------------------------------------------------------------------------
-// 问题
-// ---------------------------------------------------------------------------
-// 「等某个网络事件发生」的经典写法是忙等：
+// 固定 1ms sleep 的两个毛病：延迟高（平均多等 0.5ms），
+// 且每次醒来都是一次系统调用。
 //
-//     while (!done) {
-//         pump_loop();
-//         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-//     }
-//
-// 固定 1ms 的 sleep 有两个毛病：
-//
-//   1) **延迟高**
-//      响应在 sleep 结束后的 1µs 到达，也要等这一轮 sleep 走完才发现。
-//      平均多等 0.5ms —— 在高频调用（每秒几千次）下是明显的吞吐损失。
-//
-//   2) **CPU 浪费**
-//      每次醒来都是一次系统调用（Windows 上是 WaitForSingleObject），
-//      而这段时间里什么也没发生。
-//
-// ---------------------------------------------------------------------------
-// 解法
-// ---------------------------------------------------------------------------
-// 先快后慢：
-//   * 前 N 轮**纯自旋**（不 sleep）—— 本机/内网响应通常在微秒级到达，
-//     自旋能立刻发现，延迟接近 0
-//   * 之后逐步加大 sleep：50µs -> 100 -> 200 -> 400 -> 800 -> 1ms（封顶）
-//     长时间等待时不会白烧 CPU
-//
-// 退避序列的总等待量是有界的：
-//   3 轮自旋 + 50 + 100 + 200 + 400 + 800 + 1000*n 微秒
-//   1 秒之后每轮只浪费 1ms —— 可以接受。
+// 做法：先快后慢 --
+//   * 前 N 轮纯自旋（本机/内网响应通常是微秒级）
+//   * 之后逐步加大 sleep：50us -> 100 -> 200 -> 400 -> 800 -> 1ms（封顶）
 // ===========================================================================
 class AdaptiveBackoff {
 public:
-    // 每轮调用一次：决定这一轮要不要 sleep、睡多久。
-    //
-    // 返回 true 表示应该 sleep（调用方执行 sleep）。
-        [[nodiscard]] bool should_sleep() {
+    // 每轮调用一次：决定这一轮要不要 sleep（返回 true 表示调用方应 sleep）。
+    [[nodiscard]] bool should_sleep() {
         if (spin_ < kSpinRounds) {
             ++spin_;
             return false;   // 纯自旋
@@ -295,10 +232,9 @@ public:
     }
 
     // 这一轮应该睡多久（只在 should_sleep() 返回 true 时有意义）
-        [[nodiscard]] std::chrono::microseconds delay() const {
+    [[nodiscard]] std::chrono::microseconds delay() const {
         return std::chrono::microseconds(backoff_us_);
     }
-
     // 重置（请求结束后复用同一个对象时用）
     void reset() {
         spin_ = 0;
@@ -317,9 +253,8 @@ private:
 };
 
 
-// 转小写（返回新 string —— 会分配）。
-//
-// HTTP 头名归一化用；热路径请改用 to_lower_into()。
+// 转小写（返回新 string，会分配）。
+// HTTP 头名归一化用；热路径请用 lower_inplace() / to_lower_into()。
 [[nodiscard]] inline std::string to_lower(std::string_view s) {
     std::string out(s);
     std::transform(out.begin(), out.end(), out.begin(),
@@ -327,7 +262,7 @@ private:
     return out;
 }
 
-// 就地转小写（已持有 std::string 时用 —— 不产生第二份拷贝/分配）。
+// 就地转小写（已持有 std::string 时用，不产生第二份拷贝）。
 inline void lower_inplace(std::string& s) noexcept {
     for (auto& c : s) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -343,8 +278,7 @@ inline void append_int(std::string& out, I v) {
     out.append(buf, p);
 }
 
-// 浮点最短往返追加（与 JsonValue::write_number 同一规则：0.5 -> "0.5"，
-// 不是 std::to_string(double) 的固定六位小数 "0.500000"）。
+// 浮点最短往返追加（0.5 -> "0.5"，不是 std::to_string 的 "0.500000"）。
 inline void append_double(std::string& out, double v) {
     char buf[48];
     auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v);
@@ -355,10 +289,7 @@ inline void append_double(std::string& out, double v) {
     }
 }
 
-// 大小写不敏感比较（ASCII）—— 不分配。
-//
-// 只比较不产生新字符串，热路径（逐个比对已存在的 header 名）用这个
-// 比「先 to_lower 再 ==」少一次堆分配。
+// 大小写不敏感比较（ASCII），不分配。
 [[nodiscard]] inline bool iequals(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -370,15 +301,12 @@ inline void append_double(std::string& out, double v) {
     return true;
 }
 
-// 大小写不敏感前缀比较（ASCII）—— 不分配。
-//   istarts_with("HTTP://x", "http://") == true
+// 大小写不敏感前缀比较（ASCII），不分配。
 [[nodiscard]] inline bool istarts_with(std::string_view s, std::string_view prefix) {
     return s.size() >= prefix.size() && iequals(s.substr(0, prefix.size()), prefix);
 }
 
-// 把 s 转成小写写进 buf（buf 至少要 s.size() + 1 字节）。
-//
-// 返回 buf 的 string_view —— 不分配堆内存。
+// 把 s 转成小写写进 buf（至少 s.size() + 1 字节），返回 buf 的 view，不分配。
 [[nodiscard]] inline std::string_view to_lower_into(std::string_view s, char* buf) {
     for (size_t i = 0; i < s.size(); ++i) {
         buf[i] = char(std::tolower(static_cast<unsigned char>(s[i])));
@@ -387,7 +315,93 @@ inline void append_double(std::string& out, double v) {
     return std::string_view(buf, s.size());
 }
 
-// 去掉首尾空白（空格 / 制表符）—— 返回 string_view，不分配。
+// 头名小写键：短名走栈上缓冲 + SSO，避免堆分配（头名查找热路径用）。
+[[nodiscard]] inline std::string lower_key(std::string_view key) {
+    char buf[64];
+    if (key.size() < sizeof(buf)) return std::string(to_lower_into(key, buf));
+    return to_lower(key);
+}
+
+// 从已小写化的头名 map 中按大小写不敏感方式擦除一个键（零分配短路径）。
+// 要求 map 的比较器支持 std::string_view 查找（std::less<>）。
+template <typename Map>
+inline void erase_lower_key(Map& m, std::string_view key) {
+    char buf[64];
+    if (key.size() < sizeof(buf)) m.erase(to_lower_into(key, buf));
+    else m.erase(lower_key(key));
+}
+
+// JSON 字符串转义：往 out 追加一个带引号的 JSON 字符串字面量。
+// 全库唯一实现（mws_json / mws_config / mws_validate / mws_result 共用）。
+inline void json_escape(std::string& out, std::string_view s) {
+    out += '"';
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t run = i;
+        while (run < s.size()) {
+            const auto c = static_cast<unsigned char>(s[run]);
+            if (c == '"' || c == '\\' || c < 0x20) break;
+            ++run;
+        }
+        if (run > i) { out.append(s.data() + i, run - i); i = run; }
+        if (i >= s.size()) break;
+        const auto c = static_cast<unsigned char>(s[i++]);
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: {  // c < 0x20
+                static constexpr char kHex[] = "0123456789abcdef";
+                char buf[7] = {'\\', 'u', '0', '0',
+                               kHex[(c >> 4) & 0xF], kHex[c & 0xF], '\0'};
+                out.append(buf, 6);
+            }
+        }
+    }
+    out += '"';
+}
+
+// 一次读完已打开的文件流（替代 istreambuf_iterator 逐字符读）。
+inline std::string read_file_text(std::ifstream& f) {
+    std::string text;
+    f.seekg(0, std::ios::end);
+    if (f) {
+        auto size = f.tellg();
+        if (size > 0) {
+            text.resize(static_cast<size_t>(size));
+            f.seekg(0, std::ios::beg);
+            f.read(text.data(), static_cast<std::streamsize>(text.size()));
+            text.resize(static_cast<size_t>(f.gcount()));
+            return text;
+        }
+        f.clear();
+        f.seekg(0, std::ios::beg);
+    }
+    char buf[8192];
+    while (f) {
+        f.read(buf, sizeof(buf));
+        if (auto n = f.gcount(); n > 0) text.append(buf, static_cast<size_t>(n));
+    }
+    return text;
+}
+
+// 把 time_t 转成本地时间 tm（封装 Windows localtime_s / POSIX localtime_r）。
+// logger 的高频路径有自己的按秒缓存，这里只给低频调用点（目录列表等）用。
+[[nodiscard]] inline std::tm localtime_of(std::time_t tt) noexcept {
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &tt);
+#else
+    localtime_r(&tt, &tm);
+#endif
+    return tm;
+}
+
+// 去掉首尾空白（空格 / 制表符），返回 view，不分配。
 [[nodiscard]] inline std::string_view trim(std::string_view s) {
     auto is_space = [](char c) { return c == ' ' || c == '\t'; };
     while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
@@ -395,7 +409,7 @@ inline void append_double(std::string& out, double v) {
     return s;
 }
 
-// 去掉首尾空白（含 \r \n）—— 用于 HTTP 头部值这类可能带 CRLF 的场景。
+// 去掉首尾空白（含 \r \n），用于 HTTP 头部值这类可能带 CRLF 的场景。
 [[nodiscard]] inline std::string_view trim_crlf(std::string_view s) {
     size_t b = s.find_first_not_of(" \t\r\n");
     if (b == std::string_view::npos) return {};
@@ -407,24 +421,17 @@ inline void append_double(std::string& out, double v) {
 // HTTP 头部块迭代器
 // ===========================================================================
 //
-// 用途：把一整块 HTTP 响应头（"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\n"）
-// 拆成一个个 (名字, 值) 对。
+// 把一整块 HTTP 响应头（"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\n"）
+// 拆成一个个 (名字, 值) 对。HTTP 客户端和 WS 客户端共用这一份。
 //
-// 为什么要有：
-//   HTTP 客户端（mws_client.hpp）和 WS 客户端（mws_ws_client.hpp）
-//   **各写了一份**几乎一样的「按 CRLF 切行 + 找冒号」循环 ——
-//   连注释都差不多。改一处忘另一处的风险很高。
+// 语义（RFC 9110 §5）：
+//   * 第一行是状态行 / 请求行 -- 跳过
+//   * 每行是 "名字: 值"，冒号后可以有 OWS
+//   * 名字保持原样（不转小写），比较时用 iequals()
+//   * 值去掉首尾空白
+//   * 没有冒号的行跳过
+//   * 折行（obs-fold）不展开 -- RFC 9112 已废弃
 //
-// 语义（和 RFC 9110 §5 对齐）：
-//   * 第一行是状态行 / 请求行 —— 跳过
-//   * 每行是 "名字: 值"，冒号后可以有空格（OWS）
-//   * 名字**保持原样**（不转小写）—— HTTP 头本来不区分大小写，
-//     用 iequals() 比较更直观，也避免给每个头名分配一个新 string
-//   * 值去掉首尾空白（OWS）
-//   * 没有冒号的行跳过（畸形行）
-//   * 折行（obs-fold，以空格续行）不展开 —— RFC 9112 已废弃
-//
-// 用法：
 //   for (auto& h : mws::detail::HeaderBlock(resp_head)) {
 //       if (mws::detail::iequals(h.name, "content-length")) { ... }
 //   }
@@ -435,9 +442,7 @@ struct HeaderField {
 };
 
 // 头部块迭代器。
-//
-// 只处理**已经切好的头部块**（不含结尾的空行 ——
-// 调用方自己决定要不要把空行算进去）。
+// 只处理已经切好的头部块（不含结尾的空行，由调用方决定）。
 class HeaderBlock {
 public:
     explicit HeaderBlock(std::string_view block) {
@@ -456,14 +461,8 @@ public:
         iterator() = default;
 
         bool operator!=(const iterator& o) const noexcept {
-            // finished_ = 「已经没有更多头要产出了」
-            //
-            // 注意区分两个状态：
-            //   rest_   —— 还没解析的原始文本
-            //   finished_ —— 迭代已经结束（没有下一个头了）
-            //
-            // 解析完最后一行时，rest_ 会变空，但**迭代还没结束** ——
-            // 当前这个头仍然要产出给调用方。
+            // 只比较 finished_：解析完最后一行时 rest_ 变空，但迭代还没结束
+            // （当前这个头仍要产出给调用方）。
             return finished_ != o.finished_;
         }
 
@@ -474,10 +473,8 @@ public:
 
         const HeaderField& operator*() const noexcept { return cur_; }
 
-        // 定位到下一个**有效**字段（跳过没有冒号的畸形行）
-        //
-        // 契约：迭代器**只产出合法头**（名字非空）。
-        // 畸形行直接跳过 —— 调用方不用每次都判空。
+        // 定位到下一个有效字段（跳过没有冒号的畸形行）。
+        // 契约：迭代器只产出合法头（名字非空）。
         void advance() {
             while (!finished_) {
                 if (rest_.empty()) {
@@ -485,8 +482,8 @@ public:
                     break;
                 }
 
-                // parse() 解析当前行，**并且**把 rest_ 推进到下一行。
-                // 返回 false = 这一行畸形（没有冒号）—— 继续试下一行。
+                // parse() 解析当前行并把 rest_ 推进到下一行；
+                // 返回 false 表示畸形行（没有冒号），继续试下一行。
                 if (parse()) return;
 
                 // rest_ 空了 = 没有更多行了
@@ -498,8 +495,8 @@ public:
             cur_ = HeaderField{};
         }
 
-        // 解析当前位置的字段，并把 rest_ 推进到下一行。
-        // 返回 false = 这一行畸形（没有冒号），调用方应该跳过。
+        // 解析当前位置的字段并把 rest_ 推进到下一行。
+        // 返回 false 表示这一行畸形（没有冒号），调用方应跳过。
         bool parse() {
             cur_ = HeaderField{};
             if (rest_.empty()) return false;
@@ -513,7 +510,7 @@ public:
             if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
 
             size_t colon = line.find(':');
-            // 推进 rest_（不管这一行是不是畸形，都要往前走）
+            // 不管这一行是不是畸形，都要推进 rest_
             if (eol == std::string_view::npos) {
                 rest_ = {};
             } else {
@@ -551,19 +548,9 @@ private:
 };
 // 在逗号分隔的列表里找某个 token（大小写不敏感）。
 //
-// HTTP 里好多头是「逗号分隔的 token 列表」：
-//   Connection: keep-alive, close
-//   Accept-Encoding: gzip, deflate, br
-//   Transfer-Encoding: chunked
-//
-// 直接 find("close") 是不够的：
-//   * 大小写不对（"Close"、"CLOSE"）
-//   * 会误匹配子串（"xclose"、"notclosed"）
-//
-// 用法：
+// 不能直接 find("close")：大小写不对，且会误匹配子串（"xclose"）。
 //   has_token("keep-alive, Close", "close")   -> true
 //   has_token("xclose", "close")               -> false
-//   has_token("chunked", "chunked")            -> true
 [[nodiscard]] inline bool has_token(std::string_view list, std::string_view token) {
     if (token.empty()) return false;
     size_t pos = 0;
@@ -580,33 +567,22 @@ private:
 }
 
 // Base64 编码（RFC 4648 标准字母表 + '=' 补位）。
-//
 // 用途：HTTP Basic 认证、WS 握手 key、SHA-1 摘要。
 //
-// ⚠️ 用 std::span<const unsigned char> 而不是 (const unsigned char*, size_t)：
-//
-//    1) 长度和指针**绑在一起** —— 不会再出现「传了 ptr 忘了传 len」
-//       或者「len 算错」这类越界。
-//
-//    2) 不用 reinterpret_cast 就能从 char 缓冲区喂进来：
-//       std::span<const std::byte> / std::as_bytes 可以安全转换，
-//       而 (const unsigned char*, size_t) 每次都要 cast。
-//
-//    3) 调用点更短：base64_encode(buf) 而不是 base64_encode(buf, 16)。
+// 用 std::span<const unsigned char> 而不是 (ptr, len)：
+// 长度和指针绑在一起，不会「传了 ptr 忘了 len」；调用点也更短。
 [[nodiscard]] inline std::string base64_encode(std::span<const unsigned char> data) {
     static const char* table =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
     const size_t len = data.size();
-    // ⚠️ ((len + 2) / 3) * 4 在 len 接近 SIZE_MAX 时会**溢出**
-    //   （len + 2 本身就绕回了）。base64 编码后的长度是 len/3*4 + 尾数，
-    //   最大约 len * 4/3 + 4。
-    //   做法：先算「不溢出」的除法，再加余数。
+    // ((len + 2) / 3) * 4 在 len 接近 SIZE_MAX 时溢出；
+    // 先算不溢出的除法，再加余数。
     size_t groups = len / 3;
     size_t rem = len % 3;
     size_t need = groups * 4 + (rem ? rem + 1 : 0);
-    // groups * 4 本身也可能溢出（len > SIZE_MAX * 3/4）——
-    // 那种输入不可能真的存在（早就 OOM 了），但至少不要绕回成小数。
+    // groups * 4 本身也可能溢出（那种输入实际上不可能存在），
+    // 但至少不要绕回成小数。
     if (need < groups) need = SIZE_MAX;   // 溢出保护
     out.reserve(need);
     size_t i = 0;
@@ -641,11 +617,10 @@ private:
     return out;
 }
 
-// char 缓冲区 -> span 的安全转换（不做 reinterpret_cast）。
+// char 缓冲区 -> span 的安全转换。
 [[nodiscard]] inline std::span<const unsigned char> as_bytes(std::string_view s) noexcept {
-    // ⚠️ 用 std::as_bytes 而不是 reinterpret_cast：
-    //    as_bytes 是标准定义的、逐字节的表示转换，
-    //    reinterpret_cast 是 UB（严格别名规则）。
+    // 标准库没有 string_view -> span<unsigned char> 的直接转换，
+    // 这里必须做一次 reinterpret_cast；span 只是视图，不拥有数据。
     return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
 }
 
@@ -656,40 +631,15 @@ private:
 // ===========================================================================
 // Cookie 值编码（RFC 6265 §4.1.1）
 //
-// 为什么需要编码？
+// cookie-octet 不允许控制字符、空格、双引号、逗号、分号、反斜杠、DEL。
+// 不编码的话，值里的 ';' 会截断 cookie，而 CR / LF 会造成
+// HTTP 响应头注入（res.cookie("a", "b\r\nX-Injected: evil")）。
 //
-//   cookie-value = *cookie-octet / ( DQUOTE *cookie-octet DQUOTE )
-//   cookie-octet = %x21 / %x23-2B / %x2D-3A / %x3C-5B / %x5D-7E
-//
-//   —— 也就是**不允许**这些字符：
-//      %x00-20  （控制字符和空格）
-//      %x22     （双引号）
-//      %x2C     （逗号）
-//      %x3B     （分号）
-//      %x5C     （反斜杠）
-//      %x7F     （DEL）
-//
-//   如果用户把 "abc; Path=/evil" 这种值传给 res.cookie()，
-//   不编码的话：
-//     * 分号会**截断** cookie（值变成 "abc"）
-//     * 更糟的是 **CR / LF** 会造成 **HTTP 响应头注入**：
-//         res.cookie("a", "b\r\nX-Injected: evil")
-//         -> Set-Cookie: a=b\r\nX-Injected: evil
-//         -> 攻击者可以往响应里插入任意头（甚至伪造一个响应体）
-//
-// 编码方式（RFC 6265 §4.1.1 推荐）：
-//   非 cookie-octet 范围的字节 -> %XX（% 后面是两位大写十六进制）
-//
-// 注意：**不编码** '=' 和 ';' 之外的普通字符 ——
-//   '=' 在 cookie-octet 范围内，是合法的。
-//   实际上 '=' 也不需要转义，但为了兼容性，
-//   很多实现会把 '=' 也转义（base64 风格的 cookie 就是这么干的）。
-//   这里保持规范最小集：只转义规范明确禁止的。
+// 编码方式：非 cookie-octet 的字节 -> %XX（两位大写十六进制）。
 // ===========================================================================
 inline void cookie_encode_into(std::string& out, std::string_view s) {
     static const char* kHex = "0123456789ABCDEF";
-    // ⚠️ 按字节判断 —— char 是 signed 的，高位字节要转成 unsigned
-    //    才能正确地和 0x7E / 0x7F 这些边界比较。
+    // 按字节判断：char 是 signed 的，高位字节要转成 unsigned 才能和边界比较。
     for (char ch : s) {
         const auto c = static_cast<unsigned char>(ch);
         bool ok = (c == 0x21) ||                     // !
@@ -716,16 +666,11 @@ inline void cookie_encode_into(std::string& out, std::string_view s) {
 //   Cookie: session=abc; theme=dark
 //   find_cookie(header, "session", val)  ->  true, val == "abc"
 //
-// ⚠️ 必须按「name=value」的**整段**匹配，不能用简单的 find(name) ——
-//    否则 find_cookie(header, "sess") 会匹配到 "session=abc"。
+// 必须按「name=value」整段匹配，不能简单 find(name) --
+// 否则 find_cookie(header, "sess") 会匹配到 "session=abc"。
 //
-// ⚠️ 为什么单独抽成函数？
-//
-//    Req::cookie() 和 Req::has_cookie() 需要**完全相同**的匹配规则
-//    —— 否则两个方法的答案会不一致（比如 cookie() 找不到，
-//    has_cookie() 却说找到了）。
-//
-//    以前这两处各写了一遍解析循环 —— 改一处忘了另一处就会分叉。
+// 单独抽成函数：Req::cookie() 和 Req::has_cookie() 需要完全相同的匹配
+// 规则，否则两者答案会不一致。
 //
 // 返回 true = 找到了（val 被填上）；false = 没找到（val 不动）。
 // ===========================================================================
@@ -755,18 +700,11 @@ inline bool find_cookie(std::string_view cookie_header,
     return false;
 }
 
-// 注意：这里**没有** cookie_encode / cookie_encode_name ——
-// 那两个只是 cookie_encode_into 的包装（一个多一层字符串拷贝，
-// 一个更是纯粹的别名），但全仓库没有任何地方调用它们。
+// 没有 cookie_encode / cookie_encode_name：它们只是 cookie_encode_into 的
+// 包装（其中一个还只是纯别名），且全仓库无人调用。
 // 需要编码时直接用 cookie_encode_into(out, s)。
 
-// HTML 转义（防 XSS）—— 写入 out。
-//
-//   &  ->  &amp;
-//   <  ->  &lt;
-//   >  ->  &gt;
-//   "  ->  &quot;
-//   '  ->  &#39;
+// HTML 转义（防 XSS）写进 out：& < > " ' 分别转成实体。
 inline void html_escape(std::string& out, std::string_view s) {
     for (char c : s) {
         switch (c) {
@@ -788,13 +726,10 @@ inline void html_escape(std::string& out, std::string_view s) {
     return out;
 }
 
-// 解析布尔字面量（大小写不敏感）。
+// 解析布尔字面量（大小写不敏感）：true/false/1/0/yes/no/on/off，
+// 无法解析返回 nullopt。
 //
-// 接受：true/false/1/0/yes/no/on/off
-// 不接受就无法解析的返回 nullopt。
-//
-// 这是全 SDK **唯一**的一份布尔字面量表 ——
-// query 参数、路由参数、校验规则、env 变量都走这里，行为完全一致。
+// 全 SDK 唯一的布尔字面量表（query 参数、路由参数、校验规则、env 都走这里）。
 [[nodiscard]] inline std::optional<bool> parse_bool(std::string_view s) {
     if (s.empty()) return std::nullopt;
     // 布尔字面量最长 5 个字符（"false"），超长的直接不是布尔值
@@ -811,25 +746,19 @@ inline void html_escape(std::string& out, std::string_view s) {
 // ===========================================================================
 // 数值解析
 //
-// 这是全 SDK **唯一**的一份数值解析实现 ——
-// query 参数、路由参数、校验规则、env 变量都走这里，行为完全一致。
+// 全 SDK 唯一的数值解析实现（query 参数、路由参数、校验规则、env 都走这里）。
 //
-// 关键约定：**必须消费完整个字符串**。
-//   "12"    -> 12
-//   "12abc" -> 失败（不是 12）
-//   ""      -> 失败
-//   " 12"   -> 失败（前导空白不合法）
-//
-// 不这么严格的话，"12abc" 会被静默解析成 12 ——
-// 用户拼错了参数却拿到一个看似合理的结果，是很难查的 bug。
+// 关键约定：必须消费完整个字符串。
+//   "12" -> 12；"12abc" / "" / " 12" -> 失败
+// 否则拼错的参数会被静默解析成看似合理的结果，很难排查。
 // ===========================================================================
 namespace num {
 
 // 整数解析（模板化，覆盖 int / long long / unsigned 等）。
 //
-//   parse_int<int>("42")       -> 42
-//   parse_int<int>("42abc")    -> nullopt
-//   parse_int<int>("-1")       -> -1（无符号类型会溢出，返回 nullopt）
+//   parse_int<int>("42")     -> 42
+//   parse_int<int>("42abc")  -> nullopt
+//   parse_int<int>("-1")     -> -1（无符号类型会溢出，返回 nullopt）
 template <typename T>
 [[nodiscard]] inline std::optional<T> parse_int(std::string_view s) {
     if (s.empty()) return std::nullopt;
@@ -843,20 +772,16 @@ template <typename T>
 
 // 浮点解析。
 //
-// 为什么不用 std::from_chars：
-//   libstdc++ 直到很晚才支持浮点的 from_chars，
-//   而且很多实现直接不支持（返回 errc::invalid_argument）。
-//   所以用 strtod + 严格检查。
+// 不用 std::from_chars：不少标准库实现不支持浮点的 from_chars。
+// 改用 strtod + 严格检查。
 [[nodiscard]] inline std::optional<double> parse_double(std::string_view s) {
     if (s.empty()) return std::nullopt;
 
-    // strtod 会**跳过前导空白**（"  12" -> 12），
-    // 但 parse_int 用 from_chars，前导空白是非法的。
-    // 两边行为必须一致 —— 这里先手动挡掉空白。
+    // strtod 会跳过前导空白，但 parse_int 用 from_chars（前导空白非法）--
+    // 两边行为必须一致，这里先挡掉空白。
     if (std::isspace(static_cast<unsigned char>(s.front()))) return std::nullopt;
 
-    // strtod 需要以 '\0' 结尾的字符串 —— string_view 不保证，
-    // 所以要复制一份。数字串都很短，这个拷贝可以接受。
+    // strtod 需要 '\0' 结尾，string_view 不保证，复制一份（数字串都很短）。
     std::string buf(s);
     errno = 0;
     char* end = nullptr;
@@ -870,19 +795,13 @@ template <typename T>
     return d;
 }
 
-// 解析端口号（1~65535）。
+// 解析端口号（1~65535），返回 nullopt 表示非法。
 //
-// 为什么不用 atoi：
-//   atoi 在溢出时是 **UB**（[c.atol]/4：行为未定义）。
-//   而端口号来自**用户提供的 URL** ——
-//   "http://host:99999999999999999999" 就能触发。
-//   实际后果：拿到一个垃圾端口，连接到了一个意外的服务。
-//
-// 返回 nullopt 表示「不是合法端口」。
+// 不用 atoi：atoi 溢出是 UB（[c.atol]/4），而端口来自用户提供的 URL，
+// "http://host:99999999999999999999" 就能触发。
 [[nodiscard]] inline std::optional<int> parse_port(std::string_view s) {
     if (s.empty()) return std::nullopt;
-    // 不允许符号（+/-）—— from_chars 对 unsigned 不接受 '-'，
-    // 这里显式拒绝 '+'（from_chars 也不接受）。
+    // 不允许符号（+/-）：from_chars 对 unsigned 不接受 '-'，这里显式拒绝 '+'。
     if (s.front() == '+' || s.front() == '-') return std::nullopt;
     int v = 0;
     auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
@@ -898,32 +817,19 @@ template <typename T>
 
 
 // ===========================================================================
-// MoveOnlyFn —— 只可移动的类型擦除函数对象
+// MoveOnlyFn -- 只可移动的类型擦除函数对象
 //
-// 为什么不用 std::function：
+// 不用 std::function：
+//   1) std::function 要求可调用对象可拷贝，捕获 move-only 资源
+//      （unique_ptr、socket、future）的 handler 根本存不进去。
+//   2) std::function 的 SBO 上限是 16 字节，超过必然堆分配；
+//      路由 handler 常捕获 {this, 对象指针, 配置} 轻松超过。
 //
-//   1) **std::function 要求可调用对象可拷贝构造**
-//      —— 捕获了 move-only 资源（unique_ptr、socket、future）的
-//         handler / middleware **根本存不进去**。
-//
-//   2) **std::function 的小对象优化（SBO）上限是 16 字节**
-//      超过就**必然堆分配**。
-//      路由 handler 经常捕获 {this, 服务对象指针, 少量配置}，
-//      再加上一个 std::string / std::vector 就轻松超过 16 字节。
-//
-//   3) **std::function 只能拷贝，不能移动**（C++20 起有 move 构造，
-//      但它内部还是拷贝语义上的重载解析）—— 存进容器时多一次拷贝。
-//
-// MoveOnlyFn 的设计：
-//   * 内联存储固定 48 字节（够装绝大多数 lambda），
-//     超过才堆分配 —— 大多数情况**零堆分配**
-//   * 只可移动，不可拷贝（符合「注册一次，之后不再改」的语义）
-//   * 支持 move-only 捕获
-//
-// ⚠️ 与 std::function 的兼容性差异：
-//    * 不能拷贝 -> 不能放进需要拷贝的容器
-//      （我们的 RouteEntry / MwEntry 都是 move 进容器的，OK）
-//    * 转移所有权用 `std::move`
+// MoveOnlyFn：
+//   * 内联存储 48 字节（够装绝大多数 lambda），超过才堆分配
+//   * 只可移动，不可拷贝，支持 move-only 捕获
+//   * 与 std::function 的差异：不能放进需要拷贝的容器，
+//     转移所有权用 std::move（RouteEntry / MwEntry 都是 move 进容器的）
 // ===========================================================================
 template <typename Sig>
 class MoveOnlyFn;
@@ -1000,7 +906,7 @@ public:
     void reset() noexcept {
         if (ops_) {
             // 内联：do_destroy 调 ~T()；堆：do_destroy 调 delete。
-            // 两个 Ops 的 destroy 语义不同，但都由 ops_ 自己决定。
+            // 语义由各自的 Ops 决定。
             ops_->destroy(impl_);
             ops_ = nullptr;
             impl_ = nullptr;
@@ -1046,17 +952,12 @@ private:
         if (ops_ && inlined_) {
             // 内联：把对象 move 构造到自己的存储区。
             //
-            // ⚠️ relocate 之后，**impl_ 必须重新指向自己的 storage_** ——
-            //    原来它指向 other.storage_（源的存储区），
-            //    源的对象已经被 move 走 + 析构了。
-            //
-            // ⚠️ 源对象是 moved-from 状态，**析构函数仍然要调用**
-            //    （moved-from 对象的析构必须合法）。
+            // relocate 之后 impl_ 必须重新指向自己的 storage_：
+            // 原来它指向 other.storage_，而源对象已经被 move 走。
+            // 源对象的析构仍然要调用（moved-from 对象的析构必须合法）。
             other.ops_->relocate(other.impl_, storage_);
-            // 析构源对象的存储（它是内联的，不是堆上的）
             other.ops_->destroy(other.impl_);
-            // ★ 关键修正：impl_ 指向自己的存储区 ★
-            impl_ = storage_;
+            impl_ = storage_;   // 关键：指向自己的存储区
             other.ops_ = nullptr;
             other.impl_ = nullptr;
             other.inlined_ = false;
@@ -1079,41 +980,18 @@ private:
 // 错误列表的公共实现
 // ===========================================================================
 //
-// 为什么要有这个？
-//
-//   「收集一批错误，然后统一报告」是配置校验 / 参数校验的通用模式。
-//   本库里有三处实现了同一套逻辑：
-//
-//     * mws::config::Config       （配置项缺失 / 非法）
-//     * mws::config::Result       （配置校验结果）
-//     * mws::validate::Validator  （请求字段校验）
-//
-//   三处的 API 几乎一样：
-//       ok() / error_count() / errors() / error_json() / error_text()
-//
-//   以前是**各写一遍** —— 于是：
-//     * 改一处忘了改另一处 -> 行为不一致
-//     * 三个文件里有三份几乎相同的代码
-//
-// 现在统一到这个模板 —— 行为一致，改一处就够。
-//
-// ---- 使用方式 ----
+// 「收集一批错误再统一报告」是配置校验 / 参数校验的通用模式，
+// config::Config、config::Result、validate::Validator 共用这一份，
+// 保证 ok() / error_count() / errors() / error_json() / error_text()
+// 的行为一致。
 //
 //   class Config : public detail::ErrorList<ConfigError> { ... };
 //
-//   基类提供：
-//       ok() / error_count() / errors()
-//       error_json() / error_text()
-//       first_message() / first_key()
-//       clear_errors() / push_error()
+// 基类提供：ok() / error_count() / errors() / error_json() / error_text() /
+//           first_message() / first_key() / clear_errors() / push_error()
 //
-// ---- 错误类型的要求 ----
-//
-//   E 需要有：
-//       std::string message;
-//       std::string to_json() const;
-//       以及「位置」字段 —— 默认 key，ValidationError 用 field
-//       （差异由 ErrorTraits 处理）。
+// E 需要有 message、to_json() 以及「位置」字段（默认 key，
+// ValidationError 用 field，差异由 ErrorTraits 处理）。
 namespace detail {
 
 // 错误类型的 traits —— 处理 key / field 的命名差异
@@ -1135,10 +1013,9 @@ class ErrorList {
 public:
     // ---- 状态 ----
 
-    // 没有错误
+    // 没有错误。
     //
-    // ⚠️ 派生类可以**覆盖**这个方法 —— 比如 validate::Validator
-    //    需要在读之前先确保「跑过」（懒执行）。
+    // 派生类可以覆盖（比如 validate::Validator 需要在读之前先确保跑过）。
     [[nodiscard]] bool ok() const noexcept { return errors_.empty(); }
     [[nodiscard]] size_t error_count() const noexcept { return errors_.size(); }
     [[nodiscard]] const std::vector<E>& errors() const noexcept {
@@ -1159,13 +1036,10 @@ public:
 
     // ---- 输出 ----
 
-    // 错误 JSON 数组
+    // 错误 JSON 数组：[{"key":"PORT","message":"..."}]
     //
-    //   [{"key":"PORT","message":"..."}]
-    //
-    // ⚠️ 这是**裸 JSON 数组**，不是完整响应。
-    //    不要再用它去填 res.fail() —— 那样会双重编码。
-    //    正确用法：res.fail(v.to_api_error()) 或 res.json_raw(v.error_json())
+    // 这是裸 JSON 数组，不是完整响应 -- 不要直接拿它填 res.fail()
+    // （会双重编码）。用 res.fail(v.to_api_error()) 或 res.json_raw(v.error_json())。
     [[nodiscard]] std::string error_json() const {
         std::string out = "[";
         for (size_t i = 0; i < errors_.size(); ++i) {
@@ -1176,9 +1050,7 @@ public:
         return out;
     }
 
-    // 错误文本（人读）
-    //
-    //   "PORT: 缺少必填配置项; HOST: 不是合法的 IP"
+    // 错误文本（人读）："PORT: 缺少必填配置项; HOST: 不是合法的 IP"
     [[nodiscard]] std::string error_text() const {
         std::string out;
         for (size_t i = 0; i < errors_.size(); ++i) {
@@ -1197,18 +1069,9 @@ public:
     void push_error(E e) { errors_.push_back(std::move(e)); }
 
 protected:
-    // 错误列表
-    //
-    // ⚠️ 声明成 **mutable** ——
-    //    因为「配置本身不可变，但读取失败要能记录错误」是通用模式
-    //    （config::Config 的 get_* 就是 const 的）。
-    //
-    //    这意味着在 const 对象上调 get_int 会改错误列表 ——
-    //    如果你在多线程里共享一个 const Config，这是**数据竞争**。
-    //    建议：主线程读完配置后拷一份，或者每个线程用自己的实例。
-    //
-    //    对不需要这种语义的类（Validator 等），mutable 也不影响正确性
-    //    —— 只是让错误列表可以在 const 方法里被追加。
+    // mutable：get_* 是 const 的，但读取失败要能记录错误。
+    // 注意：共享一个 const 实例并跨线程读取会构成数据竞争 --
+    // 建议每个线程用自己的实例。
     mutable std::vector<E> errors_;
 };
 

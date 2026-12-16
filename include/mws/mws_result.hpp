@@ -8,56 +8,32 @@
 //
 //   #include "mws_result.hpp"     // 独立可用，不依赖 mws.hpp
 //
-// 为什么需要这个文件：
-//   服务端代码里，「业务失败」和「技术错误」经常混在一起处理：
+// 提供：
+//   * ApiError  —— 结构化错误（状态码 + 错误码 + 消息 + 细节）
+//   * Result<T> —— 「成功带值」或「失败带错误」
+//   * Err::     —— 常见错误的便捷工厂
 //
-//     srv.get("/users/:id", [](const Req& req, Res& res) {
-//         auto id = req.param("id");
-//         if (!id) { res.not_found(); return; }              // 手写 1
-//         auto u = db.find(*id);
-//         if (!u) { res.not_found("用户不存在"); return; }   // 手写 2
-//         res.json(to_json(u));                              // 手写 3
-//     });
-//
-//   三个问题：
-//     1. **每个分支都要写一遍响应代码**，业务逻辑被淹没
-//     2. **错误信息只能是人读的字符串** —— 客户端没法按错误码分支处理
-//     3. **没法用 ? 表达式 / 早返回**，控制流被 if 撑爆
-//
-// 本文件提供：
-//   * `ApiError` —— 结构化错误（状态码 + 错误码 + 消息 + 细节）
-//   * `Result<T>` —— 「成功带值」或「失败带错误」
-//   * `Err::` 工厂 —— 常见错误的便捷构造
-//
-// ---------------------------------------------------------------------------
-// 用法一：handler 返回 Result<T>
-//
+// 用法一：handler 返回 Result<T>，框架自动把失败转成统一错误响应、
+//         把成功值转成 JSON。
 //   srv.get("/users/:id", [](const Req& req) -> Result<User> {
 //       auto id = req.param("id");
 //       if (!id) return Err::not_found("USER_ID_REQUIRED", "缺少 id");
 //       auto u = db.find(*id);
 //       if (!u)  return Err::not_found("USER_NOT_FOUND", "用户不存在");
-//       return u;                       // 隐式转成 Result<User>
+//       return u;
 //   });
 //
-//   框架自动把失败转成统一错误响应，把成功值转成 JSON。
-//
-// ---------------------------------------------------------------------------
-// 用法二：中间件 / 切面返回 Result<void>
-//
-//   srv.use([](const Req& req, Res& res, const Next& next) -> Result<void> {
+// 用法二：中间件返回 Result<void>。
+//   srv.use([](const Req&, Res&, const Next& next) -> Result<void> {
 //       if (!auth(req)) return Err::unauthorized("AUTH_REQUIRED", "需要登录");
 //       next();
 //       return {};
 //   });
 //
-// ---------------------------------------------------------------------------
-// 用法三：手动取值
-//
+// 用法三：手动取值。
 //   Result<int> r = compute();
 //   if (!r) { res.fail(r.error()); return; }
 //   use(r.value());
-//
 // ===========================================================================
 
 #include <cassert>
@@ -81,12 +57,11 @@ namespace mws {
 // ApiError —— 结构化错误
 //
 // 序列化后的形状：
-//
 //   {
-//     "code": "USER_NOT_FOUND",       // 机器可读的错误码
-//     "message": "用户不存在",          // 人读的消息
-//     "status": 404,                   // HTTP 状态码
-//     "details": [...]                 // 可选：字段级细节
+//     "code": "USER_NOT_FOUND",   // 机器可读的错误码
+//     "message": "用户不存在",     // 人读的消息
+//     "status": 404,              // HTTP 状态码
+//     "details": [...]            // 可选：字段级细节
 //   }
 // ===========================================================================
 
@@ -98,20 +73,11 @@ public:
     ApiError(int status, std::string code, std::string message)
         : status_(status), code_(std::move(code)), message_(std::move(message)) {}
 
-    // ⚠️ 拷贝构造：必须**深拷贝** details
+    // 拷贝构造：深拷贝 details。
     //
-    // 为什么需要显式写：
-    //   details_ 内部是 unique_ptr -> 默认的拷贝构造会被删掉，
-    //   ApiError 变成 move-only。
-    //   但 Result<T>::transform() / and_then() 是 **const 成员函数**，
-    //   它们在失败分支要 `Result<U>(error_)` —— 那是**拷贝**。
-    //
-    //   这两个 API 是 const 的（不修改自身），语义上必须保持可拷贝。
-    //   所以这里深拷贝 details，让 ApiError 保持「可拷贝 + 可移动」。
-    //
-    //   代价：拷贝 ApiError 会多一次堆分配 ——
-    //   但这只发生在**错误路径**上（正常路径没有 details_），
-    //   而且错误路径本来就不是性能关键。
+    // details_ 是 unique_ptr，默认拷贝会被删掉；但 Result<T>::transform() /
+    // and_then() 是 const 成员函数，失败分支要拷贝 error_，所以必须可拷贝。
+    // 代价是一次堆分配，只发生在错误路径上。
     ApiError(const ApiError& other)
         : status_(other.status_),
           code_(other.code_),
@@ -151,32 +117,20 @@ public:
     [[nodiscard]] const std::string& message() const noexcept { return message_; }
     void set_message(std::string m) { message_ = std::move(m); }
 
-    // 细节（可选）
-    //
-    // 典型用途：字段级校验错误
+    // 细节（可选），典型用途是字段级校验错误：
     //   details = {{"field", "query.page"}, {"message", "必须 >= 1"}}
     //
-    // ⚠️ 存储用 optional<unique_ptr<JsonValue>> 而不是内嵌 JsonValue：
-    //    JsonValue 有 160 字节（内含 string + 2 个 vector），
-    //    内嵌会让 ApiError 变成 240 字节 ——
-    //    而 ApiError 是 Result<T> 的一部分，
-    //    Result<T> 又是**每个 handler 的返回值**。
-    //    改成指针后 ApiError 只有 96 字节（-60%），
-    //    而且**没有 details 时不分配堆内存**。
-    //
-    //    为什么不是 optional<JsonValue>（不加指针）？
-    //    因为 optional 要额外存一个 bool + 对齐 padding ——
-    //    sizeof(optional<JsonValue>) = 168，**比直接存还大**。
-    //    而 optional<unique_ptr<JsonValue>> 只有 16 字节。
+    // 用 optional<unique_ptr<JsonValue>> 而不是内嵌 JsonValue：
+    // JsonValue 有 160 字节，内嵌会让 ApiError 变成 240 字节，而 ApiError
+    // 是每个 handler 返回值的一部分；用指针后 ApiError 只有 96 字节，
+    // 且没有 details 时不分配堆内存。也不能用 optional<JsonValue>
+    // （168 字节，比直接存还大）。
     [[nodiscard]] bool has_details() const noexcept {
         return details_.has_value();
     }
 
-    // 取 details（没有时返回**静态的空 JsonValue**）
-    //
-    // ⚠️ 返回静态对象而不是引用成员 ——
-    //    保证「调用方拿到引用后不会意外改到 ApiError 的内部状态」，
-    //    也避免「没有 details 时返回悬垂引用」。
+    // 取 details（没有时返回静态的空 JsonValue）：
+    // 返回静态对象而不是引用成员，避免调用方改到内部状态，也避免悬垂引用。
     [[nodiscard]] const detail::JsonValue& details() const noexcept {
         if (details_) return **details_;
         return empty_details();
@@ -193,10 +147,7 @@ public:
                 detail::JsonValue::make_array());
         }
         detail::JsonValue entry = detail::JsonValue::make_object();
-        // ⚠️ 用 string_view 而不是 string：
-        //    JsonValue 的 operator=(std::string) 是**歧义**的
-        //    （既匹配 operator=(string_view)，又匹配隐式构造函数 JsonValue(string)）。
-        //    显式转成 string_view 可以精确命中 operator=(string_view)。
+        // 显式用 string_view：JsonValue 的 operator=(std::string) 有歧义。
         entry["field"] = std::string_view(field);
         entry["message"] = std::string_view(message);
         (*details_)->array.push_back(std::move(entry));
@@ -223,8 +174,7 @@ private:
     int status_ = 500;
     std::string code_ = "INTERNAL_ERROR";
     std::string message_ = "internal server error";
-    // ⚠️ 用 unique_ptr 而不是直接内嵌 JsonValue：
-    //    见上面「细节（可选）」的说明 —— 省 144 字节。
+    // unique_ptr 而不是内嵌 JsonValue：省 144 字节（见上面「细节」的说明）。
     std::optional<std::unique_ptr<detail::JsonValue>> details_;
 };
 
@@ -233,20 +183,14 @@ private:
 //
 //   Err::not_found("USER_NOT_FOUND", "用户不存在")
 //   Err::bad_request("INVALID_ARG", "参数不合法")
-//   Err::unauthorized("AUTH_REQUIRED", "需要登录")
 //
-// 没给 code 时，用 HTTP 状态码派生一个默认 code
-// （"NOT_FOUND" / "BAD_REQUEST" / ...）。
+// 没给 code 时用 HTTP 状态码派生默认 code（"NOT_FOUND" / "BAD_REQUEST" / ...）。
 // ===========================================================================
 namespace Err {
 
 namespace detail {
 
-// 从状态码派生默认错误码
-//
-// ⚠️ 用 status:: 常量做 case 标签（不是裸数字）——
-//    这样「状态码改了」和「错误码字符串改了」能一起看到，
-//    不会出现 400 和 BAD_REQUEST 对不上的情况。
+// 从状态码派生默认错误码（用 status:: 常量做 case 标签，不写裸数字）。
 inline std::string default_code(int status) {
     switch (status) {
         case status::BAD_REQUEST: return "BAD_REQUEST";
@@ -386,7 +330,7 @@ inline ApiError expectation_failed(std::string message) {
     return make(status::EXPECTATION_FAILED, std::move(message));
 }
 
-// ⚠️ 名字和 Res::unprocessable_entity 对齐（HTTP 规范里的正式叫法）。
+// 名字和 Res::unprocessable_entity 对齐（HTTP 规范里的正式叫法）。
 inline ApiError unprocessable_entity(std::string code, std::string message) {
     return make(status::UNPROCESSABLE_ENTITY, std::move(code), std::move(message));
 }
@@ -394,10 +338,8 @@ inline ApiError unprocessable_entity(std::string message) {
     return make(status::UNPROCESSABLE_ENTITY, std::move(message));
 }
 
-// 校验失败（422 + VALIDATION_FAILED）
-//
-// ⚠️ 专用工厂 —— 校验错误的语义很常见（字段级 details），
-//    用统一的错误码方便客户端识别。
+// 校验失败（422 + VALIDATION_FAILED）。
+// 专用工厂：校验错误的语义很常见（字段级 details），统一错误码方便客户端识别。
 inline ApiError validation_failed(std::string message = "参数校验失败") {
     return make(status::UNPROCESSABLE_ENTITY, "VALIDATION_FAILED", std::move(message));
 }
@@ -416,7 +358,7 @@ inline ApiError header_fields_too_large(std::string message) {
     return make(status::REQUEST_HEADER_FIELDS_TOO_LARGE, std::move(message));
 }
 
-// ⚠️ 名字和 Res::internal_error 对齐。
+// 名字和 Res::internal_error 对齐。
 inline ApiError internal_error(std::string code, std::string message) {
     return make(status::INTERNAL_SERVER_ERROR, std::move(code), std::move(message));
 }
@@ -446,14 +388,8 @@ inline ApiError service_unavailable(std::string message) {
 // 成功: {"ok":true,"data":<业务数据>}
 // 失败: {"ok":false,"error":{"code":...,"message":...,"status":...}}
 //
-// ⚠️ 为什么用**手写字符串拼接**而不是 JsonValue？
-//   1. 热路径 —— 每个响应都要序列化，JsonValue 要分配 vector<pair<string,JsonValue>>
-//      再序列化，慢好几倍
-//   2. data 部分可以**直接用 to_json(obj)** —— 不需要先转成 DOM 再 dump
-//      （中间多一次转换）
-//   3. 手写拼接能精确控制输出格式（key 顺序、大小写）
-//
-// 所以这里是「手写外壳 + 复用 to_json 序列化 data」。
+// 用手写字符串拼接而不是 JsonValue：热路径上更快，data 部分可以直接
+// 用 json::to_json(obj)（不用先转 DOM 再 dump），且能精确控制输出格式。
 // ===========================================================================
 namespace detail {
 
@@ -486,7 +422,7 @@ inline std::string build_ok_envelope(const T& obj) {
     return out;
 }
 
-// 成功 envelope（无 data 字段）—— 用于 204 之类
+// 成功 envelope（无 data 字段）—— 用于 204 之类。
 inline std::string build_ok_envelope() {
     return "{\"ok\":true}";
 }
@@ -506,21 +442,8 @@ public:
 
     Result() = default;
 
-    // 成功（带值）
-    //
-    // ⚠️ 约束必须是「U 能**转换**成 T」，而不是「U 不是 void」：
-    //
-    //   以前写的是 `requires(!std::is_void_v<U>)` —— 那等于**不约束**，
-    //   于是这个模板构造能接受任何类型：
-    //     * Result<ApiError> 可以构造（ApiError 被当成「成功的值」）
-    //     * Result<Result<int>> 可以构造（套娃）
-    //     * Result<std::string>(some_api_error) 会选它而不是错误构造，
-    //       然后在 optional<T> 构造时报一堆看不懂的错误
-    //
-    //   现在要求 U **可转换到 T**，并且**排除 ApiError**：
-    //     * 正常值（User / string / int ...）-> 走成功构造
-    //     * ApiError -> 只能走下面的错误构造
-    //     * 套娃 / 不相关类型 -> 编译错误
+    // 成功（带值）。约束要求 U 能转换成 T，并排除 ApiError / Result：
+    // ApiError 只能走下面的错误构造，套娃或不相关类型直接编译错误。
     template <typename U>
     requires(!std::is_void_v<T> && !std::is_void_v<U> &&
              !std::same_as<std::remove_cvref_t<U>, ApiError> &&
@@ -566,33 +489,13 @@ public:
     //   Result<User> r = ...;
     //   auto s = r.transform([](const User& u) { return u.name; });
     //   // s : Result<std::string>
-    //
-    // ⚠️ 以前这里有个 map()：
-    //
-    //     template <typename U>
-    //     requires(std::is_void_v<T> && !std::is_void_v<U>)
-    //     Result<U> map() const { ... }
-    //
-    //    它是**永远调不到的死代码**：
-    //      * requires 要求 T 是 void
-    //      * 但 Result<void> 是独立的 class 特化体，里面没有 map 成员
-    //      * 所以 Result<T>(T!=void) 上 map 不存在，
-    //        Result<void> 上 map 也不存在
-    //    全库 0 处调用点。
-    //
-    //    现在换成语义正确的 transform()：约束放宽到所有 T，
-    //    并且**真正转换值**（不是丢弃）。
     template <typename F>
     [[nodiscard]] auto transform(F&& f) const
         -> Result<std::invoke_result_t<F, const T&>> {
         using U = std::invoke_result_t<F, const T&>;
         if (!has_value_) {
-            // ⚠️ 必须用**函数式**构造（括号），不能用大括号：
-            //   大括号会优先选 `Result(U v)` 那个模板构造
-            //   （U 由模板参数推导，约束只排除 void），
-            //   于是 error_（ApiError）被当成「值」传给 optional<T> ->
-            //   编译错误。
-            //   括号形式才会选 `Result(ApiError e)` 那个非模板重载。
+            // 用函数式构造（括号）而不是大括号：大括号会优先选模板构造
+            // `Result(U v)`，把 error_ 当成「值」传给 optional<T>。
             return Result<U>(error_);
         }
         return Result<U>(std::invoke(std::forward<F>(f), *value_));
@@ -604,8 +507,7 @@ public:
     //       return Ok(u.name);
     //   });
     //
-    // ⚠️ 失败分支必须返回**和 lambda 一样的类型**（Result<U>），
-    //    不能返回 Result<T> —— 两者不是同一个类型，无法隐式转换。
+    // lambda 必须返回 Result<U>，不能返回 Result<T>（两者无法隐式转换）。
     template <typename F>
     [[nodiscard]] auto and_then(F&& f) const
         -> std::invoke_result_t<F, const T&> {
@@ -633,9 +535,7 @@ public:
 
 private:
     void assert_ok() const {
-        // ⚠️ 失败时取值是**编程错误**（不是运行时错误）。
-        //    这里用 assert 而不是抛异常 —— 抛异常在热路径上太贵，
-        //    而且这个错误在开发期一定能发现。
+        // 失败时取值是编程错误：用 assert 而不是抛异常（热路径上太贵）。
         assert(has_value_ && "Result 失败时取值");
     }
 
@@ -648,18 +548,10 @@ private:
 template <>
 class Result<void> {
 public:
-    // ⚠️ 默认构造 = **成功**（has_value_ = true）
-    //
-    // 和 Result<T> 的默认态（失败）**故意相反**：
-    //
-    //   * Result<T>  默认失败 —— 因为「没给值」应该当成出错，
-    //     避免忘记赋值的 Result 悄悄变成成功。
-    //
-    //   * Result<void> 默认成功 —— 因为它**没有值**，
-    //     「默认构造」在语义上就是「什么都不做，一切正常」。
-    //     中间件返回 Result<void> 时最常见的情况就是「放行」。
-    //
-    // 这是两个类型语义不同导致的，不是笔误。
+    // 默认构造 = 成功（has_value_ = true），和 Result<T> 的默认态（失败）
+    // 故意相反：Result<T> 默认失败，避免忘记赋值悄悄变成成功；
+    // Result<void> 没有值，默认构造语义上就是「什么都不做，一切正常」
+    // （中间件放行时返回的就是它）。
     Result() = default;
     Result(ApiError e) : error_(std::move(e)), has_value_(false) {}
 
@@ -672,12 +564,10 @@ public:
     [[nodiscard]] const std::string& message() const noexcept { return error_.message(); }
 
     // 转换成功值（Result<void> 没有值 —— 只能转换错误侧）。
-    //
-    // 语义：成功就成功，失败就带着错误过去。
-    // 用于把 Result<void> 变成 Result<U>（比如统一错误处理）。
+    // 成功就成功，失败就带着错误过去，用于把 Result<void> 变成 Result<U>。
     template <typename F>
     [[nodiscard]] auto transform(F&&) const -> Result<void> {
-        // 没有值可转换 —— 保持原状（成功仍是成功，失败仍是失败）。
+        // 没有值可转换 —— 保持原状。
         if (!has_value_) {
             return Result<void>(error_);
         }
@@ -722,14 +612,9 @@ template <typename T = void>
 // ===========================================================================
 // 类型探测 —— 判断 handler 的返回值是不是 Result<T>
 //
-// 框架在注册路由时用它决定「返回值怎么处理」：
-//   void            -> 传统模式，handler 自己写响应
-//   Result<T>      -> 自动模式，失败转错误响应，成功转 JSON
-//   其他类型        -> 编译错误（或者当作传统模式）
-//
-// 用法：
-//   template <typename R>
-//   constexpr bool is_result_v = is_result_type_v<R>;
+// 框架在注册路由时用它决定返回值怎么处理：
+//   void       -> 传统模式，handler 自己写响应
+//   Result<T>  -> 自动模式，失败转错误响应，成功转 JSON
 // ===========================================================================
 
 template <typename T>

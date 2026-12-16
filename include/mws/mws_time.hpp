@@ -8,65 +8,31 @@
 //
 //   #include "mws_time.hpp"     // 独立可用，不依赖 mws.hpp
 //
-// 为什么需要这个文件：
-//   std::chrono 只提供「时间点 / 时长」的计算，**不提供格式化输出**，
-//   也不认识 HTTP 里那套日期格式。
+// std::chrono 只做时间点 / 时长的计算，不提供格式化输出，也不认识
+// HTTP 的日期格式（IMF-fixdate、Cookie Expires、日志时间戳等）。
+// 本文件零依赖（只用 std::chrono + 标准库）把这些做对。
 //
-//   而 HTTP 里到处都要日期：
-//     * Date / Expires / Last-Modified / If-Modified-Since
-//       —— RFC 7231 规定的是 **IMF-fixdate**
-//          "Sun, 06 Nov 1994 08:49:37 GMT"
-//     * Cookie 的 Expires 属性
-//     * 缓存控制 Cache-Control: max-age=... / expires=...
-//     * 日志时间戳、限流器窗口、access log 的时间列
+// 提供：
 //
-//   这些格式每次手写都要：
-//     * 年份闰年判断
-//     * 月份天数表
-//     * "GMT" / "UTC" 的处理
-//     * 解析时还要考虑各家的怪格式（RFC 850 / asctime）
-//
-// 本文件把这些**一次性做对**，零依赖（只用 std::chrono + 标准库）。
-//
-// ---------------------------------------------------------------------------
-// 提供什么
-//
-//   时长（duration）解析 / 格式化
-//
-//     mws::time::parse_duration("2h30m")      -> 9000000 毫秒（= 150 分钟）
-//     mws::time::format_duration(mws::time::Duration{90000}) -> "1m 30s"
-//
-//     ⚠️ Duration 的基准单位是**毫秒**（不是秒）——
-//        传 std::chrono::seconds(90) 编译不过（不同 duration 类型不能隐式转换）。
-//        要用秒就写 Duration{90000}，或者用 duration_cast。
+//   时长（单位是毫秒）
+//     mws::time::parse_duration("2h30m")   -> 9000000
+//     mws::time::format_duration(Duration{90000}) -> "1m 30s"
+//     Duration 的基准单位是毫秒，传 std::chrono::seconds 编译不过，
+//     要用 Duration{90000} 或 duration_cast。
 //
 //   HTTP 日期（IMF-fixdate）
-//     mws::time::format_http(now)             -> "Sun, 06 Nov 1994 08:49:37 GMT"
-//     mws::time::parse_http(s)                -> optional<sys_time>
+//     format_http(now) -> "Sun, 06 Nov 1994 08:49:37 GMT"
+//     parse_http(s)    -> optional<sys_time>
 //
 //   ISO 8601 / RFC 3339
-//     mws::time::format_iso8601(now)          -> "1994-11-06T08:49:37Z"
-//     mws::time::parse_iso8601(s)             -> optional<sys_time>
+//     format_iso8601(now), parse_iso8601(s)
 //
 //   其它
-//     mws::time::now()                        -> 当前 UTC 时间
-//     mws::time::unix_seconds(t)              -> Unix 时间戳
-//     mws::time::from_unix_seconds(1234567890)
-//     mws::time::weekday_name(t)              -> "Sunday"
+//     now(), unix_seconds(t), from_unix_seconds(n), weekday_name(t)
 //
-// ---------------------------------------------------------------------------
-// 关于时区
-//
-//   本文件**只处理 UTC**。这是有意为之：
-//     * HTTP 头里的日期一律是 GMT（RFC 7231 强制要求）
-//     * 本地时区需要 tzdata（Windows / Linux 各一套），
-//       零依赖做不到
-//   需要本地时间就自己用 std::chrono::localtime 转换。
-//
-//   ⚠️ 重要：`std::chrono::localtime` 在 **MinGW / MSVC 上不是线程安全的**
-//   （返回指向共享 static buffer 的指针）。
-//   多线程场景请用 `std::chrono::current_zone()` 或自己做加锁。
-//
+// 只处理 UTC：HTTP 日期一律是 GMT，本地时区需要 tzdata，零依赖做不到。
+// 注意 std::chrono::localtime 在 MinGW / MSVC 上不是线程安全的
+// （返回共享 static buffer 的指针），多线程请用 current_zone() 或自己加锁。
 // ===========================================================================
 
 #include <array>
@@ -92,22 +58,12 @@ using minutes = std::chrono::minutes;
 using hours = std::chrono::hours;
 
 // system_clock 的 time_point。
-//
-// ⚠️ 不能直接写 `using sys_time = std::chrono::sys_time;` ——
-//    `std::chrono::sys_time` 是个**模板别名**（带 duration 参数），
-//    不是具体类型。必须像标准库自己那样把 duration 也展开。
+// 不能直接写 using sys_time = std::chrono::sys_time; —— sys_time 是带
+// duration 参数的模板别名，必须把 duration 也展开。
 using sys_time = std::chrono::time_point<std::chrono::system_clock, seconds>;
 
-// 通用时长类型。
-//
-// ⚠️ 单位是**毫秒**，不是秒。
-//    `std::chrono::duration<int64_t>` 的默认 ratio 是 1（秒），
-//    但那样就没法表示 "500ms" 这种亚秒精度 —— 而解析 "500ms"、
-//    格式化回 "500ms" 都需要它。
-//
-//    用毫秒做基准单位，两个方向都无损：
-//      parse_duration("1.5h") -> Duration(5400000)   // 毫秒
-//      format_duration(Duration(5400000)) -> "1h 30m"
+// 通用时长类型，单位是毫秒（不是秒）。
+// 用毫秒做基准单位，能表示 "500ms" 这种亚秒精度，解析和格式化都无损。
 using Duration = std::chrono::duration<int64_t, std::milli>;
 
 // ===========================================================================
@@ -143,10 +99,7 @@ inline constexpr std::array<int, 12> kMonthDays = {
     }
 }
 
-// 星期名。注意：**1970-01-01 是星期四**（Thursday）。
-// 从 1970-01-01 起的天数 -> 星期名。
-//
-// 1970-01-01 是**星期四**。所以第 0 天的下标就是 "Thursday"。
+// 星期名。1970-01-01 是星期四，所以下标 0 就是 "Thursday"。
 inline constexpr std::array<std::string_view, 7> kWeekdayNames = {
     "Thursday", "Friday", "Saturday", "Sunday",
     "Monday", "Tuesday", "Wednesday"
@@ -156,19 +109,15 @@ inline constexpr std::array<std::string_view, 7> kWeekdayNames = {
 [[nodiscard]] inline constexpr std::string_view weekday_from_epoch_days(int64_t days) noexcept {
     // C++17 的 % 对负数返回负数，先修正到非负
     int64_t idx = (days % 7 + 7) % 7;
-    // 数组下标 0 == 星期四（epoch 当天），所以这里**直接用 idx**，不再加 4
     return kWeekdayNames[static_cast<size_t>(idx)];
 }
 
 // 民用日期（年/月/日）-> 1970-01-01 起的天数。
 // 算法：Howard Hinnant 的 days_from_civil（公历，闰年规则已内建）。
 //
-// ⚠️ 下面几处 `m > 2 ? -3 : 9` 是 **int**，
-//    而 m 是 unsigned —— 相加时 int 会被转成 unsigned。
-//    这是**有意为之**：算法本身依赖模运算
-//    （m-3 在 m<=2 时会「回绕」成巨大的数，但整个除法把它抵消了）。
-//    所以这里必须保持和原算法**逐位一致**，不能改成别的写法。
-//    显式转换只是为了让意图清楚 + 消除 -Wsign-conversion 噪音。
+// 下面 `m > 2 ? -3 : 9` 是有意的无符号模运算（m-3 在 m<=2 时回绕，
+// 但整个除法把它抵消了），必须和原算法逐位一致，不能改写。
+// 显式转换只是为了消除 -Wsign-conversion 噪音。
 [[nodiscard]] inline constexpr int64_t days_from_civil(int y, unsigned m, unsigned d) noexcept {
     y -= (m <= 2);
     const int64_t era = (y >= 0 ? y : y - 399) / 400;
@@ -245,10 +194,8 @@ inline void put4(std::string& out, int v) noexcept {
     out += static_cast<char>('0' + v % 10);
 }
 
-// 写 ISO 8601 的日期时间前缀（"YYYY-MM-DDTHH:MM:SS"）。
-//
-// ⚠️ format_iso8601() 和 format_iso8601_ms() 共用此函数 ——
-//    只有「毫秒部分」和结尾的 'Z' 不同。
+// 写 ISO 8601 的日期时间前缀（"YYYY-MM-DDTHH:MM:SS"），
+// format_iso8601() 和 format_iso8601_ms() 共用（只有毫秒和结尾的 'Z' 不同）。
 inline void put_civil_datetime(std::string& out, const Civil& c) noexcept {
     put4(out, c.year);
     out += '-';
@@ -292,13 +239,10 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
 // ===========================================================================
 
 // 当前 UTC 时间（system_clock）。
-//
-// ⚠️ 注意：system_clock 的 epoch 未必是 1970-01-01（标准允许任意 epoch）。
-//    但主流实现（Windows / libstdc++ / libc++）都是 1970-01-01，
-//    本文件的 unix_seconds() 依赖这一点。
+// 注意 system_clock 的 epoch 未必是 1970-01-01（标准允许任意 epoch），
+// 但主流实现都是 1970，unix_seconds() 依赖这一点。
 [[nodiscard]] inline sys_time now() noexcept {
-    // system_clock::now() 的精度取决于实现（常见是纳秒），
-    // 这里显式截断到秒，和 sys_time 的 duration 对齐。
+    // 显式截断到秒，和 sys_time 的 duration 对齐。
     return std::chrono::time_point_cast<seconds>(std::chrono::system_clock::now());
 }
 
@@ -338,18 +282,15 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
 //
 //   "Sun, 06 Nov 1994 08:49:37 GMT"
 //
-// 注意这是**固定长度**的：所有 HTTP 日期头都是这个格式，
-// 解析时可以走快路径。
+// 固定长度，解析时可以走快路径。
 // ===========================================================================
 
 [[nodiscard]] inline std::string format_http(sys_time t) {
     auto c = detail::to_civil(t);
     std::string out;
     out.reserve(29);
-    // 星期名，3 字母缩写。
-    // ⚠️ 下标 0 必须是**星期四**（1970-01-01 当天），
-    //    这样和 weekday_from_epoch_days 的下标约定完全一致 ——
-    //    （下标 0 = 星期四 是这个文件里到处使用的约定）
+    // 星期名，3 字母缩写。下标 0 必须是星期四（1970-01-01 当天），
+    // 和 weekday_from_epoch_days 的约定一致。
     static constexpr std::array<std::string_view, 7> kAbbr = {
         "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"
     };
@@ -373,12 +314,10 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
 }
 
 // 解析 HTTP 日期。
-//
 // 支持三种格式（RFC 7231 要求接收方至少支持前两种）：
-//   1. IMF-fixdate        "Sun, 06 Nov 1994 08:49:37 GMT"
-//   2. RFC 850            "Sunday, 06-Nov-94 08:49:37 GMT"
-//   3. asctime             "Sun Nov  6 08:49:37 1994"
-//
+//   1. IMF-fixdate  "Sun, 06 Nov 1994 08:49:37 GMT"
+//   2. RFC 850      "Sunday, 06-Nov-94 08:49:37 GMT"
+//   3. asctime      "Sun Nov  6 08:49:37 1994"
 // 返回 nullopt 表示格式不对。
 [[nodiscard]] inline std::optional<sys_time> parse_http(std::string_view s) {
     // 格式 1：Sun, 06 Nov 1994 08:49:37 GMT（长度 29）
@@ -407,25 +346,10 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
                                   static_cast<unsigned>(*ss));
     }
 
-    // 格式 2：Sunday, 06-Nov-94 08:49:37 GMT
-    //   "Sunday, 06-Nov-94 08:49:37 GMT" 长度 30
-    //   下标布局：
-    //     0..6   "Sunday"（星期全名）
-    //     6      ','
-    //     7      ' '
-    //     8..9   日（两位）
-    //     10     '-'
-    //     11..13 月份名
-    //     14     '-'
-    //     15..16 年（两位）
-    //     17     ' '
-    //     18..19 时
-    //     20     ':'
-    //     21..22 分
-    //     23     ':'
-    //     24..25 秒
-    //     26     ' '
-    //     27..29 "GMT"
+    // 格式 2：Sunday, 06-Nov-94 08:49:37 GMT（长度 30）
+    //   下标：0..6 星期全名, 6 ',', 7 ' ', 8..9 日, 10 '-', 11..13 月份名,
+    //   14 '-', 15..16 两位年, 17 ' ', 18..19 时, 20 ':', 21..22 分,
+    //   23 ':', 24..25 秒, 26 ' ', 27..29 "GMT"
     if (s.size() == 30 && s[6] == ',' && s[7] == ' ') {
         auto day = detail::parse_digits(s, 8, 2);
         if (!day || s[10] != '-') return std::nullopt;
@@ -452,33 +376,9 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
                                   static_cast<unsigned>(*ss));
     }
 
-    // 格式 3：asctime  "Sun Nov  6 08:49:37 1994"（注意日是空格补齐）
-    //   长度 24
-    //
-    //   日是 1 位还是 2 位会影响后面所有字段的位置，所以这里
-    //   先确定「时间部分」的起始下标 tpos，再从它往后推。
-    //
-    //   1 位日："Sun Nov  6 08:49:37 1994"
-    //     0..2   星期缩写
-    //     3      ' '
-    //     4..6   月份名
-    //     7      ' '
-    //     8      ' '   <- 一位数日的补位空格
-    //     9      日
-    //     10     ' '
-    //     11..12 时    <- tpos = 11
-    //     13     ':'
-    //     14..15 分
-    //     16     ':'
-    //     17..18 秒
-    //     19     ' '
-    //     20..23 年
-    //
-    //   2 位日："Sun Nov 16 08:49:37 1994"
-    //     8..9   日
-    //     10     ' '
-    //     11..12 时    <- tpos = 11（和 1 位日一样！）
-    //     ...
+    // 格式 3：asctime  "Sun Nov  6 08:49:37 1994"（长度 24，日是空格补齐）
+    //   1 位日："Sun Nov  6 ..." -> index 8 是补位空格，9 是数字，时间从 11 开始
+    //   2 位日："Sun Nov 16 ..." -> 日占 8..9，时间同样从 11 开始
     if (s.size() == 24) {
         auto mon = detail::month_from_name(s.substr(4, 3));
         if (!mon || s[7] != ' ') return std::nullopt;
@@ -536,12 +436,8 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
     return out;
 }
 
-// 带毫秒的 ISO 8601（"1994-11-06T08:49:37.123Z"）
-//
-// ⚠️ 和 format_iso8601() 共用 detail::put_civil_datetime() ——
-//    早期两者各写了一份日期时间的拼接代码，
-//    改了一处（比如换分隔符）忘了另一处，
-//    于是两种格式悄悄不一致。
+// 带毫秒的 ISO 8601（"1994-11-06T08:49:37.123Z"）。
+// 和 format_iso8601() 共用 detail::put_civil_datetime()，避免两种格式悄悄不一致。
 [[nodiscard]] inline std::string format_iso8601_ms(sys_time t) {
     auto ms = std::chrono::duration_cast<milliseconds>(t.time_since_epoch()).count() % 1000;
     if (ms < 0) ms += 1000;
@@ -556,8 +452,7 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
     return out;
 }
 // 解析 ISO 8601 / RFC 3339。
-//
-// 严格程度：接受上面列出的所有变体，但**拒绝**其它（比如 "2024-1-1"）。
+// 接受上面列出的所有变体，但拒绝其它（比如 "2024-1-1"）。
 // 返回 nullopt 表示格式不对。
 [[nodiscard]] inline std::optional<sys_time> parse_iso8601(std::string_view s) {
     // 最短 "YYYY-MM-DD" = 10 字符
@@ -659,11 +554,8 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
 
 // 解析时长字符串："2h30m" / "90s" / "1d" / "500ms" / "1h30m10s"
 //
-// 支持单位：ms / s / m / h / d
-//   - 大小写不敏感（"2H" 也行）
-//   - 单位可省略，默认按 "秒" 处理（"90" -> 90 秒）
-//   - 允许小数："1.5h"
-//
+// 支持单位：ms / s / m / h / d（大小写不敏感）。
+// 单位可省略，默认按秒处理（"90" -> 90 秒）。允许小数（"1.5h"）。
 // 返回 nullopt 表示格式不对或溢出。
 [[nodiscard]] inline std::optional<Duration> parse_duration(std::string_view s) {
     if (s.empty()) return std::nullopt;
@@ -735,13 +627,9 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
         }
         std::string_view unit = s.substr(unit_start, i - unit_start);
 
-        // 无单位的裸数字只允许出现在**最后一个**片段。
-        //
-        //   "90"    -> 90 秒      ✅
-        //   "10 20" -> ???        ❌
-        //
-        // 允许 "10 20" 的话，"10 20" 和 "1020" 含义完全不同（30 秒 vs 1020 秒），
-        // 太容易写错。直接判为非法更安全。
+        // 无单位的裸数字只允许出现在最后一个片段：
+        // "90" -> 90 秒可以，"10 20" -> ??? 不行（和 "1020" 含义完全不同），
+        // 太容易写错，直接判为非法更安全。
         if (unit.empty()) {
             // 后面不能再有内容了
             size_t j = i;
@@ -796,9 +684,8 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
     return Duration{static_cast<int64_t>(total)};
 }
 
-// 格式化时长：秒 -> "1h30m10s" / "500ms" / "0s"
-//
-// 只输出**有意义**的部分（跳过 0），但总是至少输出一个单位。
+// 格式化时长："1h 30m 10s" / "500ms" / "0s"
+// 只输出有意义（非 0）的部分，但至少输出一个单位。
 [[nodiscard]] inline std::string format_duration(Duration d) {
     int64_t total_ms = d.count();
     bool neg = total_ms < 0;
@@ -836,28 +723,18 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
 // 时间点加减
 // ===========================================================================
 
-// 安全的偏移：加一个 duration 到时间点
+// 安全的偏移：加一个 duration 到时间点。
 //
-// ⚠️ sys_time 的分辨率是**秒**（duration 固定为 seconds），
-//    所以亚秒部分必然会丢。这里做**四舍五入**而不是截断 ——
-//
-//    截断的话：add(t, 1500ms) -> +1 秒（把 500ms 白白丢了）
-//    四舍五入：add(t, 1500ms) -> +2 秒（更接近真实偏移）
-//
-//    负面情况同理：add(t, -1500ms) -> -2 秒（而不是 -1 秒）。
-//
-//    为什么用 round 而不是 trunc：
-//    「等了 1.5 秒」比「等了 1 秒」更接近用户的预期；
-//    而截断是**系统性地往零靠**，误差总是单向累积的。
+// sys_time 的分辨率是秒，亚秒部分必然丢。这里四舍五入而不是截断：
+// 截断会系统性地往零靠，误差单向累积；四舍五入更接近真实偏移
+// （add(t, 1500ms) -> +2 秒，add(t, -1500ms) -> -2 秒）。
 [[nodiscard]] inline sys_time add(sys_time t, Duration d) noexcept {
     // duration_cast 会先截断到秒，这里得自己先四舍五入到毫秒。
     auto ms = std::chrono::duration_cast<milliseconds>(d).count();
 
     // 四舍五入到秒（毫秒 -> 秒）。
-    //
-    // ⚠️ 溢出防护：
-    //    直接写 (ms + 500) / 1000 在 ms 接近 INT64_MAX 时会**有符号溢出**（UB）。
-    //    所以先判断 magnitude，再决定加不加 500。
+    // 溢出防护：直接 (ms + 500) / 1000 在 ms 接近 INT64_MAX 时有符号溢出（UB），
+    // 所以先判断 magnitude。
     constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
     constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
 

@@ -1,48 +1,18 @@
 // ===========================================================================
 // mws_client.hpp —— HTTP/1.1 客户端（基于 uSockets，零额外依赖）
 //
-//   #include "mws_client.hpp"
-//
-// 用法（httplib 风格）：
-//
 //   mws::Client cli("http://127.0.0.1:8080");
+//   auto res = cli.get("/api/items");                  // optional<ClientResponse>
+//   auto r2 = cli.post("/items", body, "application/json");
+//   auto r3 = cli.get("/secure", {}, mws::Client::bearer("tok"));
+//   auto r4 = cli.post_form("/login", {{"user","bob"},{"pwd","123"}});
 //
-//   auto res = cli.get("/api/items");
-//   if (res) {
-//       std::cout << res->status << "\n" << res->body << "\n";
-//   }
+// 特性：事件驱动但对外阻塞、chunked 解码、gzip/deflate 解压、
+// 重定向跟随、连接/读写超时。
 //
-//   // POST JSON
-//   auto res2 = cli.post("/api/items", R"({"name":"bob"})", "application/json");
+// 依赖 mws_str / mws_url / mws_json，不需要 uWS 服务端。
 //
-//   // Bearer 认证
-//   auto res3 = cli.get("/secure", {}, mws::Client::bearer("tok"));
-//
-//   // 表单
-//   auto res4 = cli.post_form("/login", {{"user","bob"},{"pwd","123"}});
-//
-//   // 文件上传
-//   mws::FormData fd;
-//   fd.add_field("name", "bob");
-//   fd.add_file("avatar", "C:/path/img.png", "image/png");
-//   auto res5 = cli.post_multipart("/upload", fd);
-//
-// 特性：
-//   * 事件驱动（uSockets），对外是阻塞式调用
-//   * chunked 响应自动解码
-//   * gzip / deflate 自动解压
-//   * 重定向跟随（可配最大跳数）
-//   * 连接超时 + 读写超时
-//
-// 依赖说明：
-//   本头文件**不依赖 uWS / 服务端** —— 它只需要：
-//     mws_str.hpp   字符串工具
-//     mws_url.hpp   URL 编解码
-//     mws_json.hpp  JSON 序列化 / 反序列化
-//   所以纯客户端程序（爬虫、调用第三方 API、CI 脚本）
-//   可以只 include 本文件，不必拉进整个服务端。
-//
-// 重要：客户端调用是**阻塞**的。在服务端 handler 里直接调用会卡住事件循环，
+// 重要：调用是阻塞的。在服务端 handler 里会卡住事件循环，
 //       请放进线程池：srv.pool().submit([&]{ ... });
 // ===========================================================================
 #pragma once
@@ -103,22 +73,6 @@ extern "C" void us_loop_pump(struct us_loop_t* loop);
 namespace mws {
 
 namespace detail {
-// 把头名转成小写（用于查找）。
-//
-// 短名字（几乎所有 HTTP 头名都不到 64 字节）走栈上缓冲区，
-// **不产生堆分配** —— std::string 的 SSO 也不需要分配。
-//
-// 以前这里用的是 to_lower()，它总是返回一个新的 std::string：
-// 名字超过 15 字节（SSO 上限）就要一次堆分配。
-// 而 header() / has_header() / content_type() / is_json() 这些
-// 在处理一个响应时会被调用 5~10 次 —— 每次都分配就很浪费。
-inline std::string lower_key(std::string_view key) {
-    char buf[64];
-    if (key.size() < sizeof(buf)) {
-        return std::string(to_lower_into(key, buf));
-    }
-    return to_lower(key);
-}
 
 // ---- Socket 调优（HTTP / WS 客户端共用，item 10）----
 // fd 由调用方从 us_socket_get_native_handle 取得（void* 即 fd 值本身）。
@@ -165,31 +119,38 @@ inline void apply_socket_tuning_to(struct us_socket_t* sock, bool tcp_nodelay,
 struct ClientResponse {
     int status = -1;                       // -1 表示失败
     std::string body;                      // 已自动解压
-    // key 全小写
-    //
-    // 注意：这里**保持**默认的 std::less<std::string>，
-    // 不要改成透明比较器 —— 因为 OpenCallback 的签名里也有这个 map，
-    // 改了会破坏用户已有的 lambda（类型不兼容，编译不过）。
-    //
-    // 查头时的分配问题改用别的方式解决：
-    // 先用栈上缓冲区转小写（零分配），再构造 string 查一次 ——
-    // 短头名（几乎所有情况）就只有一次 SSO 拷贝，没有堆分配。
+    // key 全小写。
+    // 保持默认 std::less：OpenCallback 的签名里也用这个 map，
+    // 改成透明比较器会破坏用户已有 lambda 的类型兼容。
     std::map<std::string, std::string> headers;
 
     [[nodiscard]] bool ok() const { return status >= 200 && status < 300; }
 
     // ---- 响应头 ----
     //
-    // **key 大小写不敏感**（HTTP 头本来就不区分大小写）。
-    // 内部存的是小写，这里做归一化再查 ——
-    // 所以 resp.header("Content-Type") 和 resp.header("content-type")
-    // 都能取到，不用每次都自己记得写小写。
+    // key 大小写不敏感（内部存小写，查询时归一化）。
     [[nodiscard]] bool has_header(std::string_view key) const {
+        // 不能用 header(key) != "" 判断：空值头与缺失头都返回空串。
+        char buf[64];
+        if (key.size() < sizeof(buf)) {
+            auto probe = detail::to_lower_into(key, buf);
+            return headers.find(std::string(probe)) != headers.end();
+        }
         return headers.find(detail::lower_key(key)) != headers.end();
     }
 
         [[nodiscard]] std::string_view header(std::string_view key) const {
-        auto it = headers.find(detail::lower_key(key));
+        // 栈上小写化，短头名走 SSO 零堆分配
+        char buf[64];
+        std::string owned;
+        std::string_view probe;
+        if (key.size() < sizeof(buf)) {
+            probe = detail::to_lower_into(key, buf);
+            owned.assign(probe.data(), probe.size());  // SSO，不堆分配
+        } else {
+            owned = detail::lower_key(key);
+        }
+        auto it = headers.find(owned);
         return it == headers.end() ? std::string_view{} : std::string_view(it->second);
     }
 
@@ -210,15 +171,8 @@ struct ClientResponse {
 
     // ---- 带类型的响应头 ----
     //
-    //   resp.header_int("content-length");
-    //   resp.header_uint("x-ratelimit-remaining");
-    //   resp.header_double("x-load");
-    //   resp.header_bool("x-cache-hit");
-    //
-    // 严格解析 —— "12abc" 会失败而不是变成 12。
-    //
-    // 每个类型都有 optional 版和「带默认值」版两个重载
-    // （和服务端 Req 的 header_* 保持一致）。
+    // 严格解析（"12abc" 会失败而不是变成 12），每种类型都有
+    // optional 版和带默认值版两个重载。
     [[nodiscard]] std::optional<int> header_int(std::string_view key) const {
         return detail::num::parse_int<int>(header(key));
     }
@@ -290,18 +244,9 @@ struct ClientResponse {
     }
 
     // =======================================================================
-    // Envelope 感知 —— 和服务端的统一响应格式配套
-    //
-    // 服务端返回：
+    // Envelope 感知 —— 与服务端统一响应格式配套：
     //   成功: {"ok":true,"data":<业务数据>}
     //   失败: {"ok":false,"error":{"code":...,"message":...,"status":...}}
-    //
-    // 客户端可以用同一套代码处理两种情况：
-    //   if (auto d = resp.envelope_data<User>()) {
-    //       render(*d);                       // 成功
-    //   } else {
-    //       showError(resp.envelope_message()); // 失败
-    //   }
     // =======================================================================
 
     // envelope 里的业务数据（成功时取 data，失败/格式不对时返回 nullopt）
@@ -332,12 +277,9 @@ struct ClientResponse {
         return envelope_string_field(body, "code");
     }
 
-    // 这个响应是不是「业务失败」（envelope 里 ok == false）
-    //
-    // ⚠️ 和 ok() 的区别：
-    //    ok()      -> HTTP 状态码是不是 2xx
-    //    failed()  -> envelope 里有没有 ok:false
-    //    两者通常一致，但不完全等价（比如框架某些路径返回 4xx + 非 envelope）。
+    // 这个响应是不是「业务失败」（envelope 里 ok == false）。
+    // 与 ok() 不同：ok() 看 HTTP 状态码，failed() 看 envelope 的 ok 字段，
+    // 两者通常一致但不完全等价（例如 4xx + 非 envelope 响应）。
     [[nodiscard]] bool failed() const {
         try {
             auto v = json::parse(body);
@@ -350,32 +292,20 @@ struct ClientResponse {
     }
 
     // 取 envelope->error-><field> 的字符串值
-    //
-    // ⚠️ 放在 struct 末尾的 private 区（见下）——
-    //    放在这里会把后面的公开方法也变成 private。
-    static std::string envelope_string_field(const std::string& body,
+    static std::string envelope_string_field(std::string_view body,
                                              std::string_view field);
 
-    // 是不是 JSON 响应
-    //
-    // 判断依据是 media type：
-    //   application/json
-    //   application/vnd.api+json     <- 带 +json 后缀的
-    //   text/json
-    //
-    // 注意不能简单地 find("json") —— 那样 "text/json-patch-fake"
-    // 这种畸形类型也会被误判。
+    // 是不是 JSON 响应（按 media type 判断，含 +json 后缀）。
+    // 不能简单 find("json")：那样 "text/json-patch-fake" 会被误判。
     [[nodiscard]] bool is_json() const {
         return detail::content_type_is_json(content_type());
     }
 };
 
 // ClientResponse::envelope_string_field 的实现
-//
-// 单独拿出来定义 —— 因为它要访问 detail::JsonValue，
-// 而那需要完整的 JSON 头（而 ClientResponse 定义在它前面）。
+// （用到 detail::JsonValue，需等 JSON 头完整可见）
 inline std::string ClientResponse::envelope_string_field(
-    const std::string& body, std::string_view field) {
+    std::string_view body, std::string_view field) {
     try {
         auto v = json::parse(body);
         if (!v.is_object()) return {};
@@ -412,13 +342,8 @@ struct FormData {
     }
     void add_file(std::string name, std::string path,
                   std::string content_type = "application/octet-stream") {
-        // 文件名从路径里取（"uploads/photo.png" -> "photo.png"）
-        //
-        // 为什么自动推导？
-        //   Content-Disposition 里没有 filename= 时，
-        //   服务端无法区分「文件」和「普通字段」——
-        //   而 httplib / Crow / Drogon 都靠 filename= 判断。
-        //   所以这里自动填上。
+        // 文件名从路径里取（"uploads/photo.png" -> "photo.png"）：
+        // 没有 filename= 时服务端无法区分「文件」和「普通字段」。
         std::string filename = path;
         size_t slash = filename.find_last_of("/\\");
         if (slash != std::string::npos) filename = filename.substr(slash + 1);
@@ -453,72 +378,44 @@ struct CookieEntry {
 };
 
 // ===========================================================================
-// HTTP 协议辅助函数
-//
-// 这些实现的是**公开的 HTTP 规范**，抽出来有三个好处：
-//
-//   1. 可复用 —— 自己写 cookie jar / 自己跟重定向时能直接用
-//   2. 可测试 —— 纯函数，不用起服务器、不用构造真实响应
-//   3. 单一事实来源 —— 客户端内部和外部用户的行为完全一致
-//
-// 命名空间用 mws::http（和 mws::url、mws::multipart 风格一致）。
+// HTTP 协议辅助函数（公开的 HTTP 规范，纯函数、可复用、可测试）
 // ===========================================================================
 namespace http {
 
 // ---- Cookie 路径匹配（RFC 6265 §5.1.4）----
 //
-// cookie-path 是 request-path 的「路径前缀」，但必须**按路径段**匹配：
-//
-//   cookie-path = "/foo"  匹配  "/foo"  "/foo/bar"  "/foo/"
-//   cookie-path = "/foo"  不匹配  "/foobar"   ← 关键！
-//   cookie-path = "/foo/" 匹配  "/foo/bar"   ← 结尾带 '/' 也匹配
-//
-// 简单的字符串前缀判断会把 "/foobar" 也算上，
-// 导致服务器在 /foo 设的 cookie 被发到 /foobar —— 这是信息泄漏。
-inline bool cookie_path_match(const std::string& request_path,
-                              const std::string& cookie_path) {
+// 必须按路径段匹配："/foo" 匹配 "/foo/bar" 但不匹配 "/foobar"。
+// 简单的前缀判断会把 cookie 发到别的路径（信息泄漏）。
+inline bool cookie_path_match(std::string_view request_path,
+                              std::string_view cookie_path) {
     if (cookie_path.empty()) return true;
     if (cookie_path == "/") return request_path.starts_with("/");
 
     if (!request_path.starts_with(cookie_path)) return false;
 
-    // 前缀完全相等 -> 匹配
     if (request_path.size() == cookie_path.size()) return true;
 
-    // RFC 6265 §5.1.4 有**两个**匹配条件，满足其一即可：
-    //
-    //   1. cookie-path 是前缀，且 cookie-path **以 '/' 结尾**
-    //      -> "/foo/" 匹配 "/foo/bar"
-    //
-    //   2. cookie-path 是前缀，且 request-path 里
-    //      **第一个不在 cookie-path 里的字符**是 '/'
-    //      -> "/foo" 匹配 "/foo/bar"，不匹配 "/foobar"
-    //
-    // 之前只实现了第 2 条，漏了第 1 条 ——
-    // 于是 cookie-path="/foo/" 匹配不上 "/foo/bar"。
+    // RFC 6265 §5.1.4 的两个条件满足其一即可：
+    //   1. cookie-path 以 '/' 结尾           -> "/foo/" 匹配 "/foo/bar"
+    //   2. 前缀之后第一个字符是 '/'          -> "/foo" 匹配 "/foo/bar"
     if (cookie_path.back() == '/') return true;
 
-    // 前缀的下一个字符必须是 '/'（路径分隔符）
     return request_path[cookie_path.size()] == '/';
 }
 
 // ---- Cookie 域名匹配（RFC 6265 §5.1.3）----
 //
-//   * host == domain                  -> 匹配
-//   * host 以 "." + domain 结尾       -> 匹配（子域）
-//   * 其他                            -> 不匹配
-//
-// 注意：不支持「域 cookie」（没有 Domain 属性的 cookie
-// 只能发给设置它的确切主机）—— domain 为空表示「不限」。
-inline bool cookie_domain_match(const std::string& host,
-                                const std::string& domain) {
+// host == domain，或 host 以 "." + domain 结尾（子域）。
+// domain 为空表示「不限」。
+inline bool cookie_domain_match(std::string_view host,
+                                std::string_view domain) {
     if (domain.empty()) return true;
     std::string_view d(domain);
     if (!d.empty() && d.front() == '.') d.remove_prefix(1);
     if (d.empty()) return true;
-    if (detail::iequals(std::string_view(host), d)) return true;
+    if (detail::iequals(host, d)) return true;
     return host.size() > d.size() &&
-           detail::iequals(std::string_view(host).substr(host.size() - d.size()), d) &&
+           detail::iequals(host.substr(host.size() - d.size()), d) &&
            host[host.size() - d.size() - 1] == '.';
 }
 
@@ -527,79 +424,65 @@ inline bool cookie_domain_match(const std::string& host,
 //   http://user:pass@host:1234/path?x=1
 //     -> scheme="http", host="host", port=1234, path="/path?x=1"
 //
-// 返回 false 表示不是绝对 URL（是相对路径）。
-//
-// port 为 0 表示「URL 里没写端口」—— 调用方用协议默认端口。
-inline bool split_absolute_url(const std::string& url, std::string& host,
+// 返回 false 表示不是绝对 URL。port 为 0 表示 URL 里没写端口。
+inline bool split_absolute_url(std::string_view url, std::string& host,
                                 std::string& path, int& port,
                                 std::string& scheme) {
-    size_t p = url.find("://");
-    if (p == std::string::npos) return false;
+    const std::string_view urlv(url);
+    size_t p = urlv.find("://");
+    if (p == std::string_view::npos) return false;
 
-    scheme.assign(url.substr(0, p));
+    scheme.assign(urlv.substr(0, p));
     detail::lower_inplace(scheme);
 
-    // authority 是 "host" 或 "host:port"（可能带 user:pass@）
-    // path 是 "/" 开头的那一段（**包含 query**）
-    //
-    // 注意：这里按 '/' 切而不是按 '?' 切 ——
-    // "http://host?x=1" 虽然罕见，但 query 是在 authority 之后的，
-    // 按 '/' 切能正确把 "?x=1" 归到 path 里。
-    size_t slash = url.find('/', p + 3);
-    std::string authority;
-    if (slash == std::string::npos) {
+    // authority = "host[:port]"，path 从 '/' 开始（包含 query）。
+    // 按 '/' 切而不是 '?'：query 属于 authority 之后的部分。
+    size_t slash = urlv.find('/', p + 3);
+    std::string_view authority;
+    std::string_view pathv;
+    bool path_needs_leading_slash = false;  // "http://host?x=1" 的罕见分支
+    if (slash == std::string_view::npos) {
         // 没有 '/' —— 剩下的全是 authority + 可能紧跟的 "?query"
-        size_t q = url.find('?', p + 3);
-        authority = (q == std::string::npos)
-                        ? url.substr(p + 3)
-                        : url.substr(p + 3, q - (p + 3));
-        // "http://host?x=1" 的 path 是空的 —— 按 RFC 3986 等价于 "/"
-        //
-        // 但 query 要接在后面，所以结果是 "/?x=1"。
-        // 注意不能只给 "/"，否则 query 就丢了。
-        path = (q == std::string::npos) ? "" : ("/" + url.substr(q));
+        size_t q = urlv.find('?', p + 3);
+        authority = (q == std::string_view::npos)
+                        ? urlv.substr(p + 3)
+                        : urlv.substr(p + 3, q - (p + 3));
+        // "http://host?x=1"：path 等价于 "/"，但 query 必须保留 -> "/?x=1"
+        if (q != std::string_view::npos) {
+            pathv = urlv.substr(q);
+            path_needs_leading_slash = true;
+        }
     } else {
-        authority = url.substr(p + 3, slash - (p + 3));
-        path = url.substr(slash);
+        authority = urlv.substr(p + 3, slash - (p + 3));
+        pathv = urlv.substr(slash);
     }
 
-    // 去掉 fragment（#...）—— 它不会发给服务器
-    //
-    // 但**保留 query**（?...）——
-    // 重定向到 "http://host/path?a=1" 时，query 必须跟着过去，
-    // 否则请求的路径就不对了。
-    size_t hash = path.find('#');
-    if (hash != std::string::npos) path = path.substr(0, hash);
+    // 去掉 fragment（不发给服务器），保留 query（重定向时必须带上）
+    if (size_t hash = pathv.find('#'); hash != std::string_view::npos)
+        pathv = pathv.substr(0, hash);
+    path.assign(pathv);
+    if (path_needs_leading_slash) path.insert(path.begin(), '/');
 
     // 去掉 user:pass@
-    size_t at = authority.rfind('@');
-    if (at != std::string::npos) authority = authority.substr(at + 1);
+    if (size_t at = authority.rfind('@'); at != std::string_view::npos)
+        authority = authority.substr(at + 1);
 
     // 拆端口
     port = 0;
     size_t colon = authority.rfind(':');
-    if (colon != std::string::npos) {
-        // IPv6 字面量 "[::1]:8080"
-        //
-        // 注意：authority 里有 ']' **不代表**后面没有端口 ——
-        //   "[::1]"        -> 没有端口
-        //   "[::1]:8080"   -> 有端口
-        //
-        // 之前的判断是 `authority.find(']') == npos`（整个 authority 里
-        // 不能出现 ']'），于是 "[::1]:8080" 直接跳过了拆端口，
-        // 结果 host = "[::1]:8080"、port = 0 —— IPv6 地址根本连不上。
-        //
-        // 正确做法：看 ']' **之后**还有没有 ':'。
+    if (colon != std::string_view::npos) {
+        // IPv6 字面量 "[::1]:8080"：有 ']' 不代表没有端口，
+        // 要看 ']' 之后还有没有 ':'。
         size_t rb = authority.find(']');
-        bool ipv6_literal = (rb != std::string::npos);
+        bool ipv6_literal = (rb != std::string_view::npos);
         if (!ipv6_literal || colon > rb) {
-            std::string portstr = authority.substr(colon + 1);
+            std::string_view portstr = authority.substr(colon + 1);
             bool digits = !portstr.empty();
             for (char c : portstr) {
                 if (c < '0' || c > '9') { digits = false; break; }
             }
             if (digits) {
-                // ⚠️ atoi 溢出是 UB —— 端口来自用户提供的 URL
+                // 端口来自用户 URL：用会检查溢出的解析而不是 atoi
                 auto parsed = detail::num::parse_port(std::string_view(portstr));
                 if (parsed) {
                     port = *parsed;
@@ -609,14 +492,9 @@ inline bool split_absolute_url(const std::string& url, std::string& host,
         }
     }
 
-    // IPv6 字面量：host 保留方括号（RFC 3986 / RFC 7230 §5.4 要求
-    // Host 头里 IPv6 必须带方括号），但端口已经拆出来了。
-    //
-    //   http://[::1]:8080/x  ->  host = "[::1]", port = 8080
-    //
-    // 注意：调用方连 socket 时需要**不带**方括号的形式，
-    //      用 strip_ipv6_brackets() 转换。
-    host = authority;
+    // IPv6 字面量：host 保留方括号（Host 头要求），
+    // 连 socket 时用 strip_ipv6_brackets() 去掉。
+    host.assign(authority);
     return true;
 }
 
@@ -624,11 +502,11 @@ inline bool split_absolute_url(const std::string& url, std::string& host,
 //
 //   "[::1]"  ->  "::1"
 //   "host"   ->  "host"（不变）
-inline std::string strip_ipv6_brackets(const std::string& host) {
+inline std::string strip_ipv6_brackets(std::string_view host) {
     if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
-        return host.substr(1, host.size() - 2);
+        return std::string(host.substr(1, host.size() - 2));
     }
-    return host;
+    return std::string(host);
 }
 
 // ---- 解析重定向的 Location ----
@@ -638,12 +516,12 @@ inline std::string strip_ipv6_brackets(const std::string& host) {
 //   * 协议相对 URL "//host/path"          -> "/path"
 //   * 绝对路径     "/path"                -> "/path"
 //   * 相对路径     "path"                 -> 相对于 current_path
-inline std::string resolve_location(const std::string& current_path,
-                                    const std::string& location) {
+inline std::string resolve_location(std::string_view current_path,
+                                    std::string_view location) {
     if (detail::istarts_with(location, "http://") || detail::istarts_with(location, "https://")) {
         size_t p = location.find("://");
         size_t slash = location.find('/', p + 3);
-        return (slash == std::string::npos) ? "/" : location.substr(slash);
+        return (slash == std::string_view::npos) ? std::string("/") : std::string(location.substr(slash));
     }
 
     // **协议相对 URL**："//host/path"
@@ -658,13 +536,13 @@ inline std::string resolve_location(const std::string& current_path,
     //   —— 语义完全错了（对方想跳到 evil.com，我们却请求了自己）。
     if (location.size() >= 2 && location[0] == '/' && location[1] == '/') {
         size_t slash = location.find('/', 2);
-        return (slash == std::string::npos) ? "/" : location.substr(slash);
+        return (slash == std::string_view::npos) ? std::string("/") : std::string(location.substr(slash));
     }
 
-    if (!location.empty() && location[0] == '/') return location;
+    if (!location.empty() && location[0] == '/') return std::string(location);
     size_t slash = current_path.rfind('/');
-    if (slash == std::string::npos) return "/" + location;
-    return current_path.substr(0, slash + 1) + location;
+    if (slash == std::string_view::npos) return std::string("/") + std::string(location);
+    return std::string(current_path.substr(0, slash + 1)) + std::string(location);
 }
 
 }  // namespace http
@@ -928,22 +806,14 @@ public:
 
     // 移除一个默认头
     Client& remove_header(std::string_view key) {
-        char buf[64];
-        if (key.size() < sizeof(buf)) {
-            default_headers_.erase(detail::to_lower_into(key, buf));
-        } else {
-            default_headers_.erase(detail::lower_key(key));
-        }
+        detail::erase_lower_key(default_headers_, key);
         return *this;
     }
 
     // ---- 请求 ----
     //
-    // ⚠️ 这些方法都标了 [[nodiscard]] ——
-    //    返回的是 std::optional<ClientResponse>，
-    //    忽略它等于**默默丢掉整个响应**（连失败都不知道）。
-    //    比如 `client.get("/x");` 看起来像「发了请求」，
-    //    实际上响应直接被丢掉了 —— 这几乎肯定不是用户想要的。
+    // 这些方法返回 [[nodiscard]] 的 std::optional<ClientResponse>：
+    // 忽略它等于默默丢掉整个响应，连失败都不知道。
     [[nodiscard]] std::optional<ClientResponse> get(std::string path = "/",
                                       std::map<std::string, std::string> headers = {},
                                       AuthInfo auth = AuthInfo{}) {
@@ -1336,11 +1206,9 @@ public:
 
     // 从空闲池摘除一个已被服务端关闭的连接（由 on_close 调用）
     //
-    // ⚠️ on_close 可能在 us_socket_close() 内部**同步**触发，
-    //   而调用 us_socket_close 的地方（复用失败 / 池满 / 析构）
-    //   可能正持有 pool_mtx_ —— 直接加锁会自死锁或重入崩溃。
-    //   这里用 try_lock：拿不到说明池正在被操作，那个 socket
-    //   要么刚被取出、要么马上会被清理，跳过即可。
+    // on_close 可能在 us_socket_close() 内部同步触发，而调用方
+    // （复用失败 / 池满 / 析构）可能正持有 pool_mtx_，直接加锁会死锁。
+    // 用 try_lock：拿不到说明池正在被操作，跳过即可。
     void reap_pooled(struct us_socket_t* s) {
         std::unique_lock<std::mutex> lk(pool_mtx_, std::try_to_lock);
         if (!lk.owns_lock()) return;
@@ -1414,7 +1282,7 @@ public:
 
 private:
     // ================= URL 解析 =================
-    static void parse_url(const std::string& url, std::string& scheme,
+    static void parse_url(std::string_view url, std::string& scheme,
                           std::string& host, int& port, std::string& base_path) {
         scheme = "http";
         base_path.clear();
@@ -1423,9 +1291,9 @@ private:
         else if (detail::istarts_with(url, "http://")) { p = 7; }
 
         size_t slash = url.find('/', p);
-        std::string authority = (slash == std::string::npos)
-                                    ? url.substr(p) : url.substr(p, slash - p);
-        if (slash != std::string::npos) base_path = url.substr(slash);
+        std::string authority = (slash == std::string_view::npos)
+                                    ? std::string(url.substr(p)) : std::string(url.substr(p, slash - p));
+        if (slash != std::string_view::npos) base_path = std::string(url.substr(slash));
 
         size_t at = authority.rfind('@');
         if (at != std::string::npos) authority = authority.substr(at + 1);
@@ -1434,7 +1302,7 @@ private:
             size_t rb = authority.find(']');
             host = authority.substr(1, rb - 1);
             if (rb + 1 < authority.size() && authority[rb + 1] == ':') {
-                // ⚠️ 端口来自用户提供的 URL —— 溢出时 atoi 是 UB。
+                // 端口来自用户提供的 URL —— 溢出时 atoi 是 UB。
                 //    解析失败就用默认端口（而不是 UB）。
                 auto parsed = detail::num::parse_port(
                     std::string_view(authority).substr(rb + 2));
@@ -1446,7 +1314,7 @@ private:
             size_t colon = authority.rfind(':');
             if (colon != std::string::npos) {
                 host = authority.substr(0, colon);
-                // ⚠️ 同上：非法端口回退到默认端口
+                // 同上：非法端口回退到默认端口
                 auto parsed = detail::num::parse_port(
                     std::string_view(authority).substr(colon + 1));
                 port = parsed ? *parsed : ((scheme == "https") ? 443 : 80);
@@ -1457,9 +1325,9 @@ private:
         }
     }
 
-    static std::string basic_credential(const std::string& user,
-                                         const std::string& pass) {
-        return "Basic " + detail::base64_encode(user + ":" + pass);
+    static std::string basic_credential(std::string_view user,
+                                         std::string_view pass) {
+        return "Basic " + detail::base64_encode(std::string(user) + ":" + std::string(pass));
     }
 
     static std::string make_boundary() {
@@ -1473,10 +1341,10 @@ private:
         return b;
     }
 
-    static bool read_file(const std::string& path, std::string& out) {
-        std::ifstream f(path, std::ios::binary);
+    static bool read_file(std::string_view path, std::string& out) {
+        std::ifstream f(std::string(path), std::ios::binary);
         if (!f) return false;
-        out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        out = detail::read_file_text(f);
         return true;
     }
 
@@ -1546,26 +1414,11 @@ private:
                 content_length = 0;
                 return;
             }
-            // ⚠️ 这个检查在 64 位上是**死代码**：
-            //    64 位下 SIZE_MAX == ULLONG_MAX，所以 `v > SIZE_MAX` 恒为 false。
-            //
-            //    之前写它的人想表达的是「Content-Length 超过 size_t 能表示的范围
-            //    就当协议错误」。但在 64 位上 size_t 就是 unsigned long long，
-            //    from_chars 解析到 ULLONG_MAX 以上时会直接返回 result_out_of_range
-            //    （上面的 ec 检查已经拦住了），所以真正的越界已经被覆盖。
-            //
-            //    32 位上 size_t 是 32 位，这个检查**才有意义**。
-            //
-            //    所以这里用编译期判断：只在 size_t 比 unsigned long long 窄时
-            //    才做这个比较 —— 既保留了 32 位的保护，又不留下 64 位上的死代码。
+            // 仅在 size_t 比 unsigned long long 窄（32 位）时才需要收窄检查；
+            // 64 位上 from_chars 的 ec 检查已覆盖越界。
+            // 用 constexpr 变量而不是显式 cast：GCC 会分析 if constexpr 的
+            // 未选中分支，恒等转换会报 -Wuseless-cast。
             if constexpr (sizeof(size_t) < sizeof(unsigned long long)) {
-                // 这里 size_t 比 unsigned long long 窄 —— 需要真实收窄检查。
-                //
-                // ⚠️ 不要写成 `v > static_cast<unsigned long long>(SIZE_MAX)`：
-                //    在 64 位上 SIZE_MAX 本来就是 unsigned long long，
-                //    GCC 会对 if constexpr 的**未选中分支**也做分析，
-                //    于是报 -Wuseless-cast。
-                //    用一个 constexpr 变量绕开「转换是恒等」这个诊断。
                 constexpr unsigned long long kSizeMaxUll = SIZE_MAX;
                 if (v > kSizeMaxUll) {
                     has_content_length = false;
@@ -1582,33 +1435,19 @@ private:
 
         // ---- 流式模式 ----
         //
-        // 流式模式下 body 不进内存缓冲，而是直接交给回调。
-        // 回调收到 (chunk, is_last)，is_last=true 表示这是最后一块。
-        //
-        // 回调返回 false 表示「提前中止」（比如解析出错误就停），
-        // 框架会关闭连接并标记错误。
+        // body 不进内存缓冲，直接交给回调 (chunk, is_last)。
+        // 回调返回 false = 提前中止（框架会关闭连接并标记错误）。
         using ChunkCallback = std::function<bool(std::string_view, bool)>;
         ChunkCallback on_chunk;
         bool streaming = false;
 
         // ---- 响应头到达回调（流式模式专用）----
         //
-        // 什么时候用？
+        // SSE / 长轮询需要在「连接已建立」时立刻知道，而不是等第一个事件
+        // （后者在「服务端先发心跳」等场景下会有竞态）。
         //
-        // SSE / 长轮询这类「服务端会主动推送」的协议，
-        // 客户端必须在**收到响应头**之后才知道「连接已经建立」。
-        //
-        // 之前没有这个钩子时，只能靠「第一个事件到达」来判断连接就绪 ——
-        // 但对于「服务端先发一个心跳、再发业务事件」的场景，
-        // 或者服务端先广播再等客户端的竞态场景，
-        // 就可能出现「等就绪 -> 等到超时 -> 事件其实早就发过了」的假阴性。
-        //
-        // 有 on_open 之后：响应头一到就触发，可以立刻开始广播。
-        //
-        // 语义：
-        //   * 只在流式模式（streaming == true）下触发，且只触发一次
-        //   * 参数是 (status, headers)，headers 是**小写键名**的 map
-        //   * 回调在解析线程里同步执行 —— 别在里面做阻塞操作
+        // 只在流式模式下触发一次；参数 (status, headers) 的键名为小写；
+        // 回调在解析线程里同步执行，不要阻塞。
         using OpenCallback = Client::OpenCallback;
         OpenCallback on_open;
         bool open_notified = false;
@@ -1616,23 +1455,13 @@ private:
         size_t received = 0;
         // 内容编码（流式模式下需要边收边解压）
         std::string content_encoding;
-        // 流式解码器（保持解压器状态，跨 chunk 复用）
-        //
-        // 用 unique_ptr 而不是直接内嵌：
-        //   * Decoder 不可拷贝（里面有 zlib / brotli / zstd 的状态）
-        //   * ConnState 会被 move 到别的地方吗？—— 目前不会，
-        //     但 unique_ptr 让 ConnState 保持可移动，以后要改也方便。
+        // 流式解码器：Decoder 不可拷贝，用 unique_ptr 让 ConnState 保持可移动
         std::unique_ptr<detail::Decoder> decoder;
 
         // ---- 代理 CONNECT 隧道 ----
         //
-        // 走代理时，流程是：
-        //   1. 连到代理服务器
-        //   2. 发 "CONNECT host:port HTTP/1.1\r\n\r\n"
-        //   3. 等代理回 "HTTP/1.1 200 ..."（成功）或 4xx/5xx（失败）
-        //   4. 隧道建立 —— 在**同一条 socket** 上跑原来的 HTTP/1.1
-        //
-        // 所以 CONNECT 响应要先吃掉，不能当成业务响应解析。
+        // 连代理 -> 发 CONNECT host:port -> 等 200 响应 -> 在同一条 socket
+        // 上跑原来的 HTTP/1.1。CONNECT 的响应必须先吃掉，不能当业务响应解析。
         bool proxy_connecting = false;
         bool proxy_established = false;
         // CONNECT 之后要发的真实请求（隧道建好后立刻写出去）
@@ -1645,16 +1474,8 @@ private:
 
     // ---- 安全写 socket ----
     //
-    // us_socket_write 的 length 参数是 **int**。
-    // 直接写 `(int)body.size()` 在 body > 2GB 时会**溢出成负数** ——
-    // uSockets 会把负数当成「写 0 字节」或者直接崩。
-    //
-    // 实际上默认 body_limit_ 是 64MB，撞不到。
-    // 但用户可以调大（比如传大文件做上传测试），
-    // 一旦超过 INT_MAX 就是灾难性的静默失败。
-    //
-    // 这里夹到 INT_MAX：一次写不完没关系，
-    // 写不完的部分会在 on_writable 里接着写（uWS 的常规流程）。
+    // us_socket_write 的 length 是 int：直接 cast 在 > 2GB 时会溢出成负数。
+    // 这里夹到 INT_MAX，写不完的部分由 on_writable 续写。
     static int write_all(struct us_socket_t* s, const char* data,
                          size_t len, bool* out_overflow = nullptr) {
         if (out_overflow) *out_overflow = false;
@@ -1678,8 +1499,6 @@ private:
     // 只看状态行里的状态码（不解析头）
     static int peek_status_code(std::string_view head) {
         if (head.size() < 12) return -1;
-        // ⭐ starts_with（C++20）而不是 compare(0, 5, "HTTP/") != 0
-        //    —— 那个 `5` 是手数的，和字面量长度重复，改字面量就可能漏改。
         if (!detail::istarts_with(head, "HTTP/")) return -1;
         size_t sp = head.find(' ');
         if (sp == std::string::npos) return -1;
@@ -1687,8 +1506,7 @@ private:
         std::string_view code = (sp2 == std::string::npos)
                                     ? std::string_view(head).substr(sp + 1)
                                     : std::string_view(head).substr(sp + 1, sp2 - sp - 1);
-        // ⚠️ atoi 在溢出时是 UB —— 状态码来自**服务器响应**，
-        //    是一个不可信输入。用 from_chars 安全解析。
+        // 状态码来自不可信的服务器响应：用 from_chars 而不是会 UB 的 atoi
         int v = 0;
         auto [ptr, ec] = std::from_chars(code.data(), code.data() + code.size(), v);
         if (ec != std::errc{} || ptr != code.data() + code.size()) return -1;
@@ -1701,10 +1519,8 @@ private:
         std::string body;
         body.swap(st->body_to_send);
         int written = write_all(s, body.data(), body.size());
-        // ⚠️ written > 0 的判断是**必要**的 ——
-        //    负数表示出错（不是「写了几个字节」），
-        //    直接 substr(written) 会把负数转成巨大的 size_t（回绕），
-        //    然后 substr 一个天文数字 -> 抛异常 / 崩溃。
+        // written > 0 的判断是必要的：负数表示出错，
+        // 直接 substr(written) 会回绕成巨大的 size_t 而抛异常。
         if (written > 0 && static_cast<size_t>(written) < body.size()) {
             st->body_to_send = body.substr(static_cast<size_t>(written));
         }
@@ -1826,11 +1642,7 @@ private:
         ConnState* st = slot->st;
         if (st->done) return s;
 
-        // ⚠️ length 来自 uWS，正常情况**永远 >= 0**。
-        //    但它是 signed int —— 万一哪天 uWS 改了语义传了负数，
-        //    直接 append(data, length) 会把负数转成巨大的 size_t（回绕），
-        //    然后去读远超缓冲区的内存（越界读）。
-        //    这里挡一道，代价是一次比较。
+        // length 是 signed int：负数会回绕成巨大的 size_t 导致越界读
         if (length <= 0) return s;
 
         st->raw.append(data, static_cast<size_t>(length));
@@ -1843,11 +1655,7 @@ private:
             return handle_proxy_connect(s, st);
         }
 
-        // ---- 响应头（可能要跳过多个中间响应）----
-        //
-        // HTTP 里服务器可以先发「临时响应」（1xx），
-        // 比如 100 Continue（客户端带 Expect 头时）。
-        // 这些不是最终响应，要跳过，继续读下一个响应头。
+        // ---- 响应头（可能要先跳过 1xx 中间响应，如 100 Continue）----
         while (!st->headers_done) {
             size_t hdr_end = st->raw.find("\r\n\r\n");
             if (hdr_end == std::string::npos) {
@@ -1866,12 +1674,10 @@ private:
             int code = peek_status_code(head);
             if (code >= 100 && code < 200 && code != 101) {
                 st->raw.erase(0, hdr_end + 4);
-                // 中间响应（100 Continue / 103 Early Hints ...）
-                // 丢掉它，继续找真正的响应
-                // （101 是 WebSocket 升级，不走这条路）
+                // 中间响应（100 Continue / 103 ...）丢弃，继续找最终响应
+                // （101 是 WebSocket 升级，不走这里）
                 if (st->expect_continue_seen) {
-                    // 客户端声明了 Expect: 100-continue，
-                    // 现在可以发 body 了
+                    // 收到 100 Continue，现在可以发 body
                     st->expect_continue_seen = false;
                     send_pending_body(s, st);
                 }
@@ -1885,10 +1691,7 @@ private:
             // 解析一次 Content-Length，流式 / 缓冲两条路径共用
             st->parse_content_length();
 
-            // 通知「响应头已到达」（流式模式）
-            //
-            // 只触发一次 —— 1xx 中间响应会被上面的 continue 吃掉，
-            // 所以走到这里的第一个响应就是最终响应。
+            // 通知「响应头已到达」（流式模式，只触发一次）
             if (st->streaming && st->on_open && !st->open_notified) {
                 st->open_notified = true;
                 st->on_open(st->status, st->headers);
@@ -1926,7 +1729,7 @@ private:
                     safe_close(s, st);
                     return s;
                 }
-                // 累加（不是覆盖）—— 数据可能分多次到达
+                // 累加（数据可能分多次到达）
                 st->body.append(st->raw);
                 st->raw.clear();
 
@@ -1959,9 +1762,8 @@ private:
         // 先把请求头写出去
             if (!st->request.empty()) {
                 int written = write_all(s, st->request.data(), st->request.size());
-                // ⚠️ written > 0 是**必要**的 ——
-                //    负数表示出错，erase(0, 负数) 会把负数转成巨大的 size_t
-                //    （回绕），然后 erase 一大段 -> 越界。
+                // written > 0 是必要的：负数表示出错，
+                // erase(0, 负数) 会回绕成巨大的 size_t 而越界。
                 if (written > 0) {
                     st->request.erase(0, static_cast<size_t>(written));
                 }
@@ -1977,11 +1779,8 @@ private:
     static struct us_socket_t* on_close(struct us_socket_t* s, int code, void* reason) {
         (void)reason;
         auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
-        // 归还到空闲池的连接：服务端可能主动关闭（keep-alive 超时）。
-        //
-        // 此时 slot->st 已经被置空（收尾时），如果不管，这个裸指针会
-        // 一直留在 free_socks_ 里 —— 复用时会解引用已释放的 socket（UAF）。
-        // 所以在 close 回调里把它从池子里摘掉。
+        // 归还到空闲池的连接可能被服务端主动关闭（keep-alive 超时）：
+        // 不从池里摘掉的话，复用时会解引用已释放的 socket（UAF）。
         if (slot && slot->in_pool && slot->owner) {
             slot->in_pool = false;
             slot->owner->reap_pooled(s);
@@ -2018,8 +1817,8 @@ private:
 
     // 对端发来 FIN（半关闭）。
     //
-    // 注意：这个回调**必须**注册 —— uSockets 在收到 FIN 时会直接调用
-    // context->on_end(s)，没注册就是空指针，进程直接崩。
+    // 必须注册：uSockets 收到 FIN 时直接调用 context->on_end(s)，
+    // 没注册就是空指针，进程直接崩。
     static struct us_socket_t* on_end(struct us_socket_t* s) {
         auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
         if (slot && slot->st) {
@@ -2061,7 +1860,7 @@ private:
             std::string_view code = (sp2 == std::string::npos)
                                         ? status_line.substr(sp1 + 1)
                                         : status_line.substr(sp1 + 1, sp2 - sp1 - 1);
-            // ⚠️ atoi 溢出是 UB —— 状态码来自不可信的服务器响应
+            // 状态码来自不可信的服务器响应：用 from_chars 而不是会 UB 的 atoi
             int v = 0;
             auto [ptr, ec] = std::from_chars(code.data(), code.data() + code.size(), v);
             if (ec == std::errc{} && ptr == code.data() + code.size()) {
@@ -2069,27 +1868,15 @@ private:
             }
         }
 
-        // 头部遍历用共享的 HeaderBlock 迭代器
-        //（mws_str.hpp —— WS 客户端也用同一份，不用各写一遍）
-        //
-        // 迭代器保证只产出**合法头**（名字非空、含冒号），
-        // 畸形行已经被跳过，不用再判空。
+        // 共享的 HeaderBlock 迭代器只产出合法头（名字非空、含冒号）
         for (const auto& hf : detail::HeaderBlock(head)) {
-            // 头名统一转小写 —— 后面用 == 直接比较
-            //
-            // 这里仍然要转小写（而不是靠 iequals 比较）：
-            // 因为 st->headers 是 map<string, string>，
-            // 键必须规范化才能让「同一个头的两次出现」合并到一起。
+            // 键必须小写规范化，否则同一个头的两次出现无法合并
             std::string key(hf.name);
             detail::lower_inplace(key);
             std::string val(hf.value);
 
-            // Transfer-Encoding: chunked
-            //
-            // 用 has_token 而不是 find("chunked")：
-            //   * "Transfer-Encoding: Chunked" 大小写要认
-            //   * "Transfer-Encoding: gzip, chunked" 要能认出
-            //   * "Transfer-Encoding: xchunked" 不能误判
+            // 用 has_token 而不是 find("chunked")：要大小写不敏感、
+            // 支持 "gzip, chunked" 列表，且不误判 "xchunked"
             if (key == "transfer-encoding" &&
                 detail::has_token(val, "chunked")) {
                 st->chunked = true;
@@ -2097,24 +1884,13 @@ private:
             if (key == "content-encoding") {
                 st->content_encoding = val;
             }
-            // Connection: close（同样要大小写不敏感 + token 精确匹配）
+            // Connection: close（同样 token 精确匹配）
             if (key == "connection" && detail::has_token(val, "close")) {
                 st->connection_close = true;
             }
-            // 重复的头怎么办？
-            //
-            // HTTP 允许同一个头出现多次（RFC 9110 §5.3）：
-            //   * Set-Cookie —— 必须逐条保留（cookie jar 要用）
-            //   * 其它头 —— RFC 9110 规定「按出现顺序，用逗号合并」
-            //     （除了 Set-Cookie 这种明确不能合并的）
-            //
-            // 这里统一用 '\n' 分隔而不是 ','：
-            //   * Set-Cookie 的值里本来就有逗号（Expires=...）
-            //     —— 用 ',' 分隔会导致无法区分
-            //   * 保持和 Set-Cookie 的处理方式一致
-            //
-            // 好处：Content-Type 被写了两遍这种 bug 能被看出来
-            //（值里会带 '\n'），而不是被静默覆盖。
+            // 重复的头（RFC 9110 §5.3）用 '\n' 合并而不是 ','：
+            // Set-Cookie 的值里本来就有逗号（Expires=...），
+            // 且这样重复写入的 bug 能被看出来而不是被静默覆盖。
             auto it = st->headers.find(key);
             if (it != st->headers.end()) {
                 it->second += "\n" + val;
@@ -2167,15 +1943,10 @@ private:
             std::string_view size_line(st->raw.data(), e);
             size_t semi = size_line.find(';');
             if (semi != std::string_view::npos) size_line = size_line.substr(0, semi);
-            // chunk 大小是**十六进制**（RFC 9112 §7.1）。
+            // chunk 大小是十六进制（RFC 9112 §7.1）。
             //
-            // ⚠️ 以前用 strtoull(size_line.c_str(), nullptr, 16)：
-            //    遇到非法的十六进制字符（比如 "zzz"）时，strtoull 会返回 0
-            //    —— 而 0 在 chunked 编码里意味着「最后一个 chunk」！
-            //    也就是说，一个畸形的 chunk 头会**提前结束响应**，
-            //    客户端拿到一个被截断的 body（而框架以为传输成功了）。
-            //
-            // 用 from_chars 严格解析：解析失败或消耗不完 -> 协议错误。
+            // 必须严格解析（from_chars），不能用 strtoull：后者遇到非法字符
+            // 返回 0，而 0 意味着「最后一个 chunk」，会提前结束响应。
             unsigned long long chunk_size = 0;
             auto [cptr, cec] = std::from_chars(
                 size_line.data(), size_line.data() + size_line.size(), chunk_size, 16);
@@ -2187,14 +1958,9 @@ private:
                 return;
             }
             st->raw.erase(0, e + 2);
-            // 超过 size_t 能表示的范围 -> 也当协议错误
-            //
-            // ⚠️ 同 Content-Length 那个检查：64 位上 SIZE_MAX == ULLONG_MAX，
-            //    所以这个比较恒为 false（死代码）。
-            //    真正拦住超范围值的是上面的 from_chars result_out_of_range。
-            //    用 if constexpr 只在 size_t 更窄时（32 位）才做这个比较。
+            // 仅在 size_t 更窄（32 位）时才需要收窄检查；
+            // 64 位上 from_chars 的 result_out_of_range 已覆盖。
             if constexpr (sizeof(size_t) < sizeof(unsigned long long)) {
-                // 同上：用 constexpr 变量绕开 -Wuseless-cast。
                 constexpr unsigned long long kSizeMaxUll = SIZE_MAX;
                 if (chunk_size > kSizeMaxUll) {
                     st->error = true;
@@ -2224,11 +1990,8 @@ private:
 
         st->received += data.size();
 
-        // 内容编码处理：流式模式下如果服务器压缩了，边收边解压
-        //
-        // 用 parse_content_encoding 判断，而不是直接比字符串 ——
-        // 因为 Content-Encoding 可能是列表（"gzip, br"），
-        // 也可能大小写不同（"GZip"）。
+        // 内容编码：流式模式下边收边解压。
+        // 用 parse_content_encoding 而不是比较字符串（可能是列表、大小写不同）。
         detail::ContentEncodings enc =
             detail::parse_content_encoding(st->content_encoding);
         if (!enc.is_identity() && !enc.empty()) {
@@ -2267,16 +2030,10 @@ private:
 
     // ================= 请求主流程 =================
     //
-    // 三层结构：
-    //   request_impl()      —— 最外层：重试循环
-    //   request_with_redirects() —— 中层：重定向跟随
-    //   do_request()       —— 最内层：一次真实的 HTTP 往返
-    //
-    // 为什么要分层？
-    //   * 重试和重定向会**互相影响**：
-    //       重定向后应该重试新地址，而不是重试旧地址。
-    //   * 重试只在「幂等 + 明确可重试」的失败上做，
-    //       避免把业务错误（404/422）也重试一遍。
+    // 三层：request_impl()（重试循环）-> request_with_redirects()（跟随重定向）
+    // -> do_request()（一次真实往返）。
+    // 分层是因为重试与重定向互相影响（重定向后应重试新地址），
+    // 且重试只应针对幂等 + 明确可重试的失败。
     std::optional<ClientResponse> request_impl(
         std::string method, std::string path, std::string body,
         std::map<std::string, std::string> headers, AuthInfo auth,
@@ -2289,9 +2046,7 @@ private:
             return std::nullopt;
         }
 
-        // ---- 重试循环 ----
-        //
-        // attempt = 已经重试了几次
+        // ---- 重试循环（attempt = 已重试次数）----
         int attempt = 0;
         while (true) {
             auto res = request_with_redirects(method, path, body, headers,
@@ -2325,28 +2080,23 @@ private:
         }
     }
 
-    // ---- 判断该不该重试 ----
+    // ---- 判断该不该重试（true = 可以再试一次）----
     //
-    // 返回 true = 可以再试一次
-    //
-    // attempt = 已经重试了几次（用于自定义策略）
-    bool can_retry(const std::string& method, int status, bool transport_error,
+    // attempt = 已重试次数
+    bool can_retry(std::string_view method, int status, bool transport_error,
                    int attempt) const {
-        // 用户自定义策略优先 ——
-        // 策略返回「还要重试几次」，直接用它当上限。
+        // 自定义策略优先：返回值是「最多还重试几次」
         if (retry_policy_) {
-            int allowed = retry_policy_(method, status, transport_error);
+            int allowed = retry_policy_(std::string(method), status, transport_error);
             return allowed > attempt;
         }
 
         if (retry_max_ <= 0) return false;
         if (attempt >= retry_max_) return false;
 
-        // 传输层失败（连不上、超时）—— 总是可以重试
-        // （请求根本没发出去，或者对方没收到完整请求）
+        // 传输层失败（连不上、超时）总是可以重试
         if (transport_error) return true;
 
-        // 幂等方法检查
         bool idempotent = (method == "GET" || method == "HEAD" ||
                            method == "OPTIONS" || method == "PUT" ||
                            method == "DELETE" || method == "TRACE");
@@ -2374,14 +2124,8 @@ private:
 
         // 指数退避：base * 2^attempt
         //
-        // ⚠️ 必须先钳住 base 再乘 ——
-        //   base_delay 是用户设的，可以任意大。
-        //   base * 2^20 在 base > LLONG_MAX / 2^20 时会**溢出**
-        //   （有符号溢出是 UB，编译器可能直接把它优化成任意值）。
-        //   8.8e12 ms ≈ 273 年 —— 现实中不可能，但 UB 不能靠「不可能」兜底。
-        //
-        // 先把 attempt 钳到 [0, 20]（2^20 已经足够大了），
-        // 再在乘法前检查是否会溢出。
+        // base 由用户设置、可以任意大，乘法会溢出（有符号溢出是 UB）。
+        // 先把 attempt 钳到 [0, 20]，再在乘法前检查是否会溢出。
         int shift = attempt < 0 ? 0 : (attempt > 20 ? 20 : attempt);
         long long base = retry_base_delay_.count();
         if (base < 0) base = 0;
@@ -2398,18 +2142,14 @@ private:
         if (delay > retry_max_delay_.count()) delay = retry_max_delay_.count();
         if (delay < 0) delay = 0;
 
-        // 抖动：±25%（防止惊群）
-        // 用一个确定性的伪随机（基于 attempt + 时间），避免所有客户端同步。
+        // 抖动 ±25% 防止惊群（伪随机基于计数器 + 时间）
         static std::atomic<uint64_t> counter{0};
         uint64_t n = counter.fetch_add(1) ^ static_cast<uint64_t>(
             std::chrono::steady_clock::now().time_since_epoch().count());
         // xorshift
         n ^= n << 13; n ^= n >> 7; n ^= n << 17;
-        // 抖动：把随机数映射到 [-0.25, +0.25]。
-        //
-        // ⚠️ 显式转 double：uint64_t 可能有超过 2^53 的值，
-        //    转 double 会丢精度 —— 但这里只需要「一个随机的抖动量」，
-        //    精度丢失完全无害（甚至是想要的效果）。
+        // 把随机数映射到 [-0.25, +0.25]；uint64_t 转 double 的精度丢失
+        // 在这里无害。
         const double jitter =
             (static_cast<double>(n % 1000) / 1000.0 - 0.5) * 0.5;  // ±25%
         delay = static_cast<long long>(static_cast<double>(delay) * (1.0 + jitter));
@@ -2418,11 +2158,7 @@ private:
         std::this_thread::sleep_for(std::chrono::milliseconds(delay));
     }
 
-    // ---- 解析 Retry-After 头 ----
-    //
-    // 两种格式：
-    //   Retry-After: 120              -> 120 秒后
-    //   Retry-After: Wed, 21 Oct 2015 07:28:00 GMT -> 那个时刻
+    // ---- 解析 Retry-After 头（秒数或 HTTP 日期）----
         [[nodiscard]] std::chrono::milliseconds retry_after_delay(const ClientResponse& res) const {
         auto it = res.headers.find("retry-after");
         if (it == res.headers.end() || it->second.empty()) return {};
@@ -2438,10 +2174,8 @@ private:
             if (c < '0' || c > '9') { all_digits = false; break; }
         }
         if (all_digits) {
-            // 用 from_chars 而不是 atoll：
-            //   * 不需要构造临时 std::string（省一次分配）
-            //   * from_chars 返回 ec == result_out_of_range 时不做溢出回绕
-            //     （atoll 在溢出时会返回 LLONG_MAX，语义不明确）
+            // 用 from_chars 而不是 atoll：无需临时 string，
+            // 且溢出时语义明确（atoll 会返回 LLONG_MAX）
             long long secs = 0;
             auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), secs);
             if (ec != std::errc{} || ptr != v.data() + v.size()) return {};
@@ -2578,7 +2312,7 @@ private:
                             }
                             // 解析失败 -> 属性无效，直接忽略它（不删 cookie）。
                             //
-                            // ⚠️ 这里**不能**用 continue：
+                            // 这里**不能**用 continue：
                             //    continue 会跳过循环底部的 apos 推进
                             //    -> 死循环（apos 永远不变）。
                         }
@@ -2599,7 +2333,7 @@ private:
     }
 
     // ---- 生成 Cookie 请求头 ----
-    [[nodiscard]] std::string build_cookie_header(const std::string& path) const {
+    [[nodiscard]] std::string build_cookie_header(std::string_view path) const {
         if (!cookie_jar_) return {};
         std::lock_guard<std::mutex> lk(jar_mtx_);
         if (jar_.empty()) return {};
@@ -2610,9 +2344,9 @@ private:
             // 我们只支持 http://，所以 Secure 的 cookie 不发。
             if (entry.secure && scheme_ != "https") continue;
             // 域名匹配（RFC 6265 §5.1.3）
-            if (!entry.domain.empty() && !domain_match(host_, entry.domain)) continue;
+            if (!entry.domain.empty() && !http::cookie_domain_match(host_, entry.domain)) continue;
             // 路径匹配（RFC 6265 §5.1.4）
-            if (!path_match(path, entry.path)) continue;
+            if (!http::cookie_path_match(path, entry.path)) continue;
             if (!out.empty()) out += "; ";
             out += name;
             out += "=";
@@ -2622,20 +2356,6 @@ private:
             detail::cookie_encode_into(out, entry.value);
         }
         return out;
-    }
-
-    // ---- Cookie 路径匹配 / 域名匹配 ----
-    //
-    // 实现在 mws::http 里（公开、可复用、可测试），
-    // 这里只是转发，方便内部调用。
-    static bool path_match(const std::string& request_path,
-                           const std::string& cookie_path) {
-        return http::cookie_path_match(request_path, cookie_path);
-    }
-
-    static bool domain_match(const std::string& host,
-                             const std::string& domain) {
-        return http::cookie_domain_match(host, domain);
     }
 
     // ---- 重定向跟随 ----
@@ -2684,7 +2404,7 @@ private:
                     }
 
                     std::string scheme, rhost, rpath;
-                    if (split_url(loc_str, rhost, rpath, new_port, scheme)) {
+                    if (http::split_absolute_url(loc_str, rhost, rpath, new_port, scheme)) {
                         // 绝对 URL
                         if (scheme == "https") {
                             std::fprintf(stderr,
@@ -2699,7 +2419,7 @@ private:
                         new_host = rhost;
                     } else {
                         // 相对路径 -> 保持当前 origin
-                        new_path = resolve_redirect(cur_path, loc->second);
+                        new_path = http::resolve_location(cur_path, loc->second);
                         new_host = cur_host;
                         new_port = cur_port;
                     }
@@ -2764,20 +2484,6 @@ private:
         }
     }
 
-    // ---- 解析绝对 URL ----
-    //
-    //   http://user:pass@host:1234/path?x=1
-    //     -> scheme="http", host="host", port=1234, path="/path?x=1"
-    //
-    // 返回 false 表示不是绝对 URL（是相对路径）。
-    //
-    // port 为 0 表示「URL 里没写端口」—— 调用方用协议默认端口。
-    static bool split_url(const std::string& url, std::string& host,
-                          std::string& path, int& port,
-                          std::string& scheme) {
-        return http::split_absolute_url(url, host, path, port, scheme);
-    }
-
     // ---- 流式请求主流程 ----
     //
     // 与 request() 类似，但响应体通过回调逐块交付。
@@ -2802,11 +2508,6 @@ private:
         return do_request(method, cur_path, body, std::move(headers), auth,
                           std::move(content_type), std::move(cb), "", 0,
                           std::move(on_open));
-    }
-
-    static std::string resolve_redirect(const std::string& current_path,
-                                        const std::string& location) {
-        return http::resolve_location(current_path, location);
     }
 
     std::optional<ClientResponse> do_request(
@@ -2930,7 +2631,7 @@ private:
         // （这是 HTTP/1.1 的标准流程，能省掉「服务器拒绝但 body 已经发了」的带宽浪费。）
         bool expect_continue = false;
         for (auto& [k, v] : hdrs) {
-            // ⭐ starts_with（C++20）而不是
+            // starts_with（C++20）而不是
             //    `v.size() >= 15 && v.compare(0, 15, "100-continue") == 0`
             //    —— 手写的 `15` 和字面量长度重复，是典型的 bug 温床。
             if (k == "expect" && detail::expect_continue_value(v)) {
@@ -3031,7 +2732,7 @@ private:
             }
         }
 
-        // ⚠️ 用 unique_ptr 持有，直到 socket 接管为止。
+        // 用 unique_ptr 持有，直到 socket 接管为止。
         //
         // 原因：从这里到下面的 `delete st` 之间有 200+ 行代码，
         // 包含 std::string 拼接、std::map 查找、std::function 赋值等
@@ -3084,7 +2785,7 @@ private:
         // 所以：slot->st = st 只是让 socket 的回调能找到 st，
         // 真正的所有权始终在 st_holder 手里，直到函数结束。
         slot->st = st;
-        // ⚠️ us_socket_ext 返回的是**未构造的原始内存**：
+        // us_socket_ext 返回的是**未构造的原始内存**：
         //   SocketSlot 的默认成员初始值不会生效，owner/in_pool 是垃圾值。
         //   on_close 会读 in_pool/owner 决定是否从连接池摘除 ——
         //   不初始化的话会拿垃圾指针去调 reap_pooled（SegFault）。
@@ -3172,13 +2873,7 @@ private:
 
         // ---- 事件循环：等响应完成 ----
         //
-        // 两阶段超时：
-        //   * 连接阶段（还没连上）：用 connect_timeout_
-        //   * 连接之后（等响应）：用 timeout_
-        //
-        // 之前只有一个 deadline（timeout_），connect_timeout_ 形同虚设；
-        // 而 us_socket_timeout 那边又错误地用 connect_timeout_ 去覆盖
-        // 整个 socket 生命周期 —— 结果是「连接慢」和「响应慢」互相干扰。
+        // 两阶段超时：连接阶段用 connect_timeout_，连上之后等响应用 timeout_。
         auto connect_deadline =
             std::chrono::steady_clock::now() + connect_timeout_;
         auto deadline = std::chrono::steady_clock::now() + timeout_;
@@ -3420,7 +3115,7 @@ private:
     // max_output 是**解压后**的大小上限 —— 防「解压炸弹」：
     // gzip 的压缩比可以到 1000:1，
     // 1MB 的响应能膨胀成 1GB，不限制就是内存炸弹。
-    static bool decompress_chunk(const std::string& encoding,
+    static bool decompress_chunk(std::string_view encoding,
                                  std::string_view data, std::string& out,
                                  ConnState* st, size_t max_output = 0) {
         if (!st->decoder) {
@@ -3428,13 +3123,13 @@ private:
         }
         if (!st->decoder->supported()) {
             st->error = true;
-            st->error_msg = "不支持的 Content-Encoding: " + encoding;
+            st->error_msg = "不支持的 Content-Encoding: " + std::string(encoding);
             st->done = true;
             return false;
         }
         if (!st->decoder->feed(data, out)) {
             st->error = true;
-            st->error_msg = "解压失败: " + encoding;
+            st->error_msg = "解压失败: " + std::string(encoding);
             st->done = true;
             return false;
         }
@@ -3444,8 +3139,8 @@ private:
     // 一次性解压整个 body。
     //
     // encoding 可以是编码列表（"gzip, br"），按 RFC 9110 逆序解压。
-    static bool decompress_body(const std::string& data,
-                                const std::string& encoding,
+    static bool decompress_body(std::string_view data,
+                                std::string_view encoding,
                                 std::string& out,
                                 size_t max_output = 0) {
         return detail::decode_body(data.data(), data.size(), encoding, out,
@@ -3537,15 +3232,11 @@ public:
 
     Stats stats() const {
         Stats s;
-        // 拷贝一份 shared_ptr 列表再统计 ——
-        // 免得统计过程中另一个线程刚好把 Client 从 clients_ 里移除。
-        //
-        // ⚠️ 用 copy-construct 而不是 copy-assign：
-        //    编译器会把后者的 operator= 展开成逐元素赋值，
-        //    GCC 在 -O2 下会对 shared_ptr::operator= 的内部路径
-        //    误报 -Wnull-dereference（shared_ptr 本身对 null 是安全的，
-        //    但 GCC 无法证明）。copy-construct 走的是移动/交换路径，
-        //    没有这个误报。
+        // 拷贝一份 shared_ptr 列表再统计，免得统计过程中另一个线程
+        // 刚好把 Client 从 clients_ 里移除。
+        // copy-construct 而不是 copy-assign：GCC 在 -O2 下会对
+        // shared_ptr::operator= 的内部路径误报 -Wnull-dereference
+        // （shared_ptr 本身对 null 是安全的），copy-construct 没有这个误报。
         std::vector<std::shared_ptr<Client>> snapshot;
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -3574,7 +3265,7 @@ public:
 
     // ---- 转发所有请求 / 配置方法 ----
     //
-    // ⚠️ 为什么用「泛型转发」而不是一个个写转发函数？
+    // 为什么用「泛型转发」而不是一个个写转发函数？
     //
     //    原来这里是 **28 个手写转发函数**（约 156 行），
     //    get/post/put/patch/del/head/options/connect/trace/request/
@@ -3757,7 +3448,7 @@ public:
     void timeout(std::chrono::milliseconds ms) { forward<&Client::timeout>(ms); }
     // 连接超时（和读超时分开）
     //
-    // ⚠️ 之前漏了 —— 池化客户端只能设读超时，
+    // 之前漏了 —— 池化客户端只能设读超时，
     //    连不上的时候只能等默认的读超时。
     void connect_timeout(std::chrono::milliseconds ms) {
         forward<&Client::connect_timeout>(ms);
@@ -3788,8 +3479,8 @@ public:
 
     // ---- 转发其余配置（易用性）----
     //
-    // 这些在**第一次请求之前**调用才有意义
-    //（每个线程一个 Client，之后新建的线程会继承不到）。
+    // 这些在第一次请求之前调用才有意义：每个线程一个 Client，
+    // 之后新建的线程继承不到。
     void follow_redirects(int max) { forward<&Client::follow_redirects>(max); }
     void retry(int max_attempts,
                std::chrono::milliseconds base = std::chrono::milliseconds(100),
@@ -3806,9 +3497,6 @@ public:
     void max_body_size(size_t bytes) { forward<&Client::max_body_size>(bytes); }
 
     // ---- 补齐的转发（保持和 Client 一一对应）----
-    //
-    // ⚠️ 之前只转发了「常用」的一部分，剩下这些漏了 ——
-    //    用户在池上想配却没得配（只能绕过池直接用 Client）。
     //
     //   cookie()          默认 Cookie 头
     //   set_cookie()      加进 cookie jar
@@ -3863,7 +3551,7 @@ private:
     //     * 池已经销毁时 lock() 失败 -> 缓存作废，重建一个
     //
     Client& client() {
-        // ⚠️ 用 mws::tls::get 而不是 thread_local ——
+        // 用 mws::tls::get 而不是 thread_local ——
         //
         //   MinGW-w64 上「thread_local + 非平凡析构」会随机崩溃
         //   （TLS 析构回调在已析构对象上跑 ->
@@ -3872,10 +3560,10 @@ private:
         //
         //   实测：改成 tls::get 之后，pool_test 的崩溃
         //   （10 次里崩 2 次）变成 **0 次**。
-        // ⚠️ 用 mws::tls::ctx 而不是 mws::tls::get（泄漏式）——
+        // 用 mws::tls::ctx 而不是 mws::tls::get（泄漏式）——
         //   泄漏式的话，线程退出时这个 map 不会析构，
         //   里面那些「池已销毁」的过期条目会一直留着。
-        //   用 ctx 的话，线程退出时 map 析构 -> 干净 ✓
+        //   用 ctx 的话，线程退出时 map 析构 -> 干净
         //
         //   （ctx 的析构走 OS 的 TLS 机制，不触发 MinGW 的 thread_local 崩溃 bug）
         auto& tls_cache = mws::tls::ctx<

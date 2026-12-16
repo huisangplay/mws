@@ -22,15 +22,10 @@
 //
 //   cli.close();
 //
-// 特性：
-//   * RFC 6455 握手（Sec-WebSocket-Key / Accept 校验）
-//   * 文本 / 二进制帧
-//   * ping / pong 自动应答
-//   * 客户端 -> 服务器的帧必须 masked（协议要求）
-//   * 分片消息自动重组
-//   * 关闭握手（close 帧 + code）
+// 特性：RFC 6455 握手（Key / Accept 校验）、文本/二进制帧、ping/pong
+// 自动应答、客户端帧 masking、分片消息重组、关闭握手。
 //
-// 注意：uWebSockets 只实现了服务端，客户端这边自己实现了帧编解码。
+// uWebSockets 只有服务端，客户端帧编解码是自己实现的。
 // ===========================================================================
 #pragma once
 
@@ -59,8 +54,8 @@
 namespace mws {
 namespace ws {
 
-// uSockets 的 Windows(libuv) 后端里有 us_loop_pump（= uv_run(UV_RUN_NOWAIT)），
-// 但它没在公开头文件里声明，这里补一个声明。
+// uSockets 的 Windows(libuv) 后端有 us_loop_pump（= uv_run(UV_RUN_NOWAIT)），
+// 但没有在公开头文件里声明，这里补一个。
 extern "C" void us_loop_pump(struct us_loop_t* loop);
 
 // ===========================================================================
@@ -78,12 +73,12 @@ enum Opcode : uint8_t {
     OP_PONG    = 0xA,
 };
 
-// Base64 编码 —— 用 mws::detail::base64_encode（HTTP Basic 认证也共用这一份）。
+// Base64 编码用 mws::detail::base64_encode（HTTP Basic 认证也共用这一份）。
 
 // 生成 16 字节随机 key（握手用）
 inline std::string make_ws_key() {
     std::array<unsigned char, 16> buf{};
-    // 用两个不同来源的随机值拼一下，避免 <random> 的实现差异
+    // 时间 + 计数器做种子，避免 <random> 的实现差异
     static std::atomic<uint64_t> counter{0};
     uint64_t c = counter.fetch_add(1);
     const uint64_t t = static_cast<uint64_t>(
@@ -100,13 +95,11 @@ inline std::string make_ws_key() {
     return mws::detail::base64_encode(buf);
 }
 
-// 极简 SHA-1 实现（只为算 WebSocket 握手 accept）
+// 极简 SHA-1（只为算 WebSocket 握手 accept）
 //
-// 放在 detail_ws 里（而不是 WsClient 的私有静态成员），
-// 这样 compute_accept_key 和测试用的裸服务器都能用同一份实现。
-//
-// ⚠️ 用 std::span<const char> 而不是 (const char*, size_t)：
-//    长度和指针绑在一起，调用点不会漏传长度。
+// 放在 detail_ws 里，测试用的裸服务器也能复用。
+// 用 std::span 而不是 (const char*, size_t)：长度和指针绑定，
+// 调用点不会漏传长度。
 inline void sha1(std::span<const char> data, std::span<unsigned char, 20> out) {
     uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
 
@@ -123,10 +116,7 @@ inline void sha1(std::span<const char> data, std::span<unsigned char, 20> out) {
 
     for (size_t chunk = 0; chunk < msg.size(); chunk += 64) {
         uint32_t w[80];
-        // ⚠️ 用 size_t 而不是 int 做下标 ——
-        //    数组下标是 size_t，混用 int 会触发 -Wsign-conversion，
-        //    而且 int * 4 的结果在极端情况下可能溢出。
-        //    （这里 chunk + i*4 永远落在 [chunk, chunk+64) 内，不会越界。）
+        // 下标用 size_t（与数组下标类型一致，避免 -Wsign-conversion）。
         for (size_t i = 0; i < 16; ++i) {
             w[i] = (static_cast<uint32_t>(static_cast<unsigned char>(msg[chunk + i * 4])) << 24) |
                    (static_cast<uint32_t>(static_cast<unsigned char>(msg[chunk + i * 4 + 1])) << 16) |
@@ -151,8 +141,7 @@ inline void sha1(std::span<const char> data, std::span<unsigned char, 20> out) {
         h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
     }
 
-    // ⚠️ 用 size_t 做下标 —— out 是 span（size_type 是 size_t），
-    //    用 int 会触发 -Wsign-conversion。
+    // 下标用 size_t（out 是 span，size_type 是 size_t）。
     for (size_t i = 0; i < 5; ++i) {
         out[i*4]   = static_cast<unsigned char>((h[i] >> 24) & 0xFF);
         out[i*4+1] = static_cast<unsigned char>((h[i] >> 16) & 0xFF);
@@ -165,11 +154,10 @@ inline void sha1(std::span<const char> data, std::span<unsigned char, 20> out) {
 //
 //   accept = Base64(SHA1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 //
-// 客户端用它校验服务端的响应，服务端用它生成响应。
-// 放在这里（而不是藏在 WsClient 的私有静态函数里）是为了
-// 这样测试用的裸服务器也能复用 —— 不用把算法抄一遍。
-inline std::string compute_accept_key(const std::string& key) {
-    std::string magic = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+// 客户端用它校验响应，服务端用它生成响应。放在这里让测试用的裸服务器
+// 也能复用。
+inline std::string compute_accept_key(std::string_view key) {
+    std::string magic = std::string(key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     std::array<unsigned char, 20> digest{};
     sha1(std::span<const char>(magic.data(), magic.size()),
          std::span<unsigned char, 20>(digest));
@@ -181,67 +169,40 @@ inline std::string compute_accept_key(const std::string& key) {
 // ===========================================================================
 // permessage-deflate（RFC 7692）
 //
-// WebSocket 的压缩扩展。核心机制：
+// 核心机制：
 //
-//   * 协商：握手时客户端发
-//         Sec-WebSocket-Extensions: permessage-deflate
+//   * 协商：客户端在握手里发 Sec-WebSocket-Extensions: permessage-deflate，
 //     服务端同意就回同一个头。
-//
-//   * 每条**消息**（不是每帧）单独压缩，压缩流在消息之间是连续的
-//     （context takeover），也就是整个连接共用一个 deflate 上下文。
-//
-//   * 压缩用 zlib 的 raw deflate（windowBits = -15，不带 zlib/gzip 头），
-//     并且用 Z_SYNC_FLUSH 结束每个消息 ——
-//     这样解压端不需要「块结束」标志就能拿到完整数据。
-//
-//   * Z_SYNC_FLUSH 会产生一个空存储块（00 00 FF FF），
-//     RFC 7692 §7.2.1 要求去掉这个尾部标记。
-//
-//   * RSV1 位 = 1 表示「这个帧的负载是压缩过的」。
-//
-// 下面实现的是「无 context takeover」之外的完整版：
-//   发送端和接收端各自维护一个 zlib 流（上下文连续）。
+//   * 每条**消息**（不是每帧）单独压缩，压缩流在消息之间连续
+//     （context takeover），整个连接共用一个 deflate 上下文。
+//   * 用 raw deflate（windowBits = -15，无 zlib/gzip 头），
+//     每条消息以 Z_SYNC_FLUSH 结束，解压端无需「块结束」标志即可拿到数据。
+//   * Z_SYNC_FLUSH 产生的空存储块（00 00 FF FF）按 RFC 7692 §7.2.1 去掉。
+//   * RSV1 = 1 表示该帧负载压缩过。
 // ===========================================================================
 namespace detail_ws {
 
 // permessage-deflate 的尾部标记
 //
-// zlib 的 Z_SYNC_FLUSH 会输出一个「空存储块」：00 00 FF FF。
-// RFC 7692 §7.2.1 要求把它从压缩数据里去掉（省 4 字节），
-// §7.2.2 又要求解压时把它**加回去**（zlib 需要它才知道「消息到此结束」）。
-//
-// 这就是为什么发送端要截 4 字节、接收端要补 4 字节 —— 少一步都解不开。
+// Z_SYNC_FLUSH 输出空存储块 00 00 FF FF：RFC 7692 §7.2.1 要求发送时去掉，
+// §7.2.2 要求解压时加回去（zlib 需要它才知道消息结束）。
 inline constexpr unsigned char kDeflateTail[4] = {0x00, 0x00, 0xFF, 0xFF};
 
-// zlib 的 const 边界 —— 见 mws_decompress.hpp 里同名 helper 的详细说明。
-//
-// zlib 的 z_stream.next_in 是 **Bytef\***（非 const），但 deflate/inflate
-// **从不修改**输入缓冲区（只读）。
-//
-// 所以要填 next_in 就得丢掉 const —— 这里用 const_cast 表达
-// 「我确信这里不会被写」，比裸的 C 风格转换语义更准确，
-// 也不会触发 -Wcast-qual。
-[[nodiscard]] inline Bytef* zlib_in(const char* data) noexcept {
-    return const_cast<Bytef*>(reinterpret_cast<const Bytef*>(data));
-}
 
-// 压缩一个消息负载（raw deflate + Z_SYNC_FLUSH，去掉尾部 00 00 FF FF）
+// 压缩一条消息负载（raw deflate + Z_SYNC_FLUSH，去掉尾部标记）。
+// 失败返回 false（调用方应回退到不压缩）。
 //
-// 失败返回 false（调用方应该回退到不压缩）。
-//
-// 注意：不能压缩空字符串 —— zlib 对 avail_in == 0 会返回 Z_BUF_ERROR，
-// 后续状态会坏掉（uWS 源码里也踩过这个坑）。
+// 不压缩空字符串：zlib 对 avail_in == 0 返回 Z_BUF_ERROR，会弄坏后续状态。
 inline bool deflate_message(z_stream* zs, std::string_view in,
                             std::string& out) {
     out.clear();
 
     if (in.empty()) {
-        // 空消息也要发（但内容为空、且不带 RSV1）
         return true;
     }
 
     // 输入 -> 输出
-    zs->next_in = zlib_in(in.data());
+    zs->next_in = detail::codec::zlib_in(in.data());
     zs->avail_in = static_cast<uInt>(in.size());
 
     // 输出缓冲区（raw deflate 最坏会膨胀一点，留足余量）
@@ -263,33 +224,27 @@ inline bool deflate_message(z_stream* zs, std::string_view in,
         // 缓冲区满了 -> 继续（需要更大的输出空间）
     } while (zs->avail_out == 0 || zs->avail_in > 0);
 
-    // 去掉尾部空存储块 00 00 FF FF（RFC 7692 §7.2.1）
-    //
-    // zlib 的 Z_SYNC_FLUSH 一定会在最后输出这 4 个字节，
-    // 所以直接截掉就行（不用做特征匹配 —— 连续流的情况下
-    // 特征可能刚好落在消息边界上，匹配反而会错）。
+    // 去掉尾部空存储块 00 00 FF FF（RFC 7692 §7.2.1）。
+    // Z_SYNC_FLUSH 一定在最后输出这 4 字节，直接截掉即可；
+    // 连续流下做特征匹配反而可能在消息边界误判。
     if (out.size() >= 4) {
         out.resize(out.size() - 4);
     }
     return true;
 }
 
-// 解压一个消息负载
+// 解压一条消息负载
 //
-// context takeover 的情况下，inflate 流必须跨消息保持连续，
-// 所以 zs 是长期存在的成员，不是每条消息新建。
-//
-// 关键：解压前必须把 00 00 FF FF 补回数据尾部（RFC 7692 §7.2.2），
-// 否则 zlib 不知道「消息到此结束」，会一直等更多数据。
+// context takeover 下 inflate 流跨消息连续，所以 zs 是长期成员。
+// 解压前必须把 00 00 FF FF 补回尾部（RFC 7692 §7.2.2），
+// 否则 zlib 不知道消息结束、会一直等数据。
 inline bool inflate_message(z_stream* zs, std::string_view in,
                             std::string& out) {
     out.clear();
     if (in.empty()) return true;
 
-    // 补上尾部标记
-    //
-    // 注意：这里不用 memcpy 而用 assign，避免 GCC 对
-    // string_view::size() 的边界分析产生误报警告。
+    // 补上尾部标记（用 assign 而不是 memcpy，避免 GCC 对
+    // string_view::size() 的边界分析误报）。
     std::vector<unsigned char> buf;
     buf.reserve(in.size() + 4);
     buf.assign(reinterpret_cast<const unsigned char*>(in.data()),
@@ -334,13 +289,9 @@ struct WsMessage {
 // ===========================================================================
 // WsClient —— WebSocket 客户端
 //
-// 线程模型：
-//   对外是**阻塞式**的（和 mws::Client 一致）。
-//   connect() / recv() / send_*() 都是同步阻塞调用。
-//
-//   如果要跑真正的异步（事件驱动），可以：
-//     * 在一个线程里循环调 recv(50ms) 自己 poll
-//     * 或者用 recv_async() 挂一个后台线程
+// 线程模型：对外是阻塞式的（与 mws::Client 一致），connect() / recv() /
+// send_*() 都是同步阻塞调用。需要事件驱动时，可在自己线程里循环
+// 调 recv(50ms) poll。
 // ===========================================================================
 class WsClient {
 public:
@@ -356,28 +307,23 @@ public:
     // ---- 配置 ----
     WsClient& header(std::string k, std::string v) {
         detail::lower_inplace(k);
-        extra_headers_[std::move(k)] = std::move(v);  // 与 HTTP Client 一致：头名规范化为小写
+        extra_headers_[std::move(k)] = std::move(v);  // 头名统一小写（与 HTTP Client 一致）
         return *this;
     }
     WsClient& remove_header(std::string_view key) {
-        char buf[64];
-        if (key.size() < sizeof(buf)) {
-            extra_headers_.erase(detail::to_lower_into(key, buf));
-        } else {
-            extra_headers_.erase(detail::to_lower(key));
-        }
+        detail::erase_lower_key(extra_headers_, key);
         return *this;
     }
 
     // ---- 子协议协商（RFC 6455 §4.1）----
     //
-    // 服务端可以从你的候选列表里挑一个回给你，
-    // 用 subprotocol() 拿到协商结果。
+    // 服务端从候选列表里挑一个，用 subprotocol() 拿协商结果；
+    // 没挑中时为空字符串。
     //
     //   WsClient cli("ws://host/ws");
     //   cli.subprotocols({"chat", "json"});   // 按偏好顺序
     //   cli.connect();
-    //   cli.subprotocol();                    // -> "chat" 或 "json" 或 ""
+    //   cli.subprotocol();                    // -> "chat" / "json" / ""
     //
     WsClient& subprotocols(std::vector<std::string> list) {
         subprotocols_ = std::move(list);
@@ -392,17 +338,14 @@ public:
 
     // ---- permessage-deflate 压缩（RFC 7692）----
     //
-    // 启用后握手时客户端会发
-    //
+    // 启用后握手时发
     //   Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits
-    //
     // 服务端同意就自动启用压缩（send_text / send_binary 都会压缩）。
     //
     //   WsClient cli("ws://host/ws");
     //   cli.deflate(true);
     //   cli.connect();
     //   cli.deflate_active();      // 服务端是否同意了
-    //
     WsClient& deflate(bool enabled = true) {
         deflate_enabled_ = enabled;
         return *this;
@@ -430,11 +373,11 @@ public:
         socket_option_ = std::move(fn);
         return *this;
     }
-    // socket 钩子统一用 socket_option()（不再另设 on_socket() 同义别名）。
+    // socket 钩子统一用 socket_option()。
 
-    // 单条消息的最大字节数（分片消息按**累计**大小算）
+    // 单条消息的最大字节数（分片消息按累计大小算）
     //
-    // 默认 64MB。调小可以防止恶意服务器用续帧把内存撑爆。
+    // 默认 64MB。调小可防止恶意服务器用续帧把内存撑爆。
     WsClient& max_message_size(size_t bytes) {
         max_message_size_ = bytes;
         return *this;
@@ -442,7 +385,7 @@ public:
 
     // 收包缓冲区的上限（字节）
     //
-    // 超过这个值说明对端发来的数据凑不出完整帧 -> 断开。
+    // 超过说明对端发来的数据凑不出完整帧 -> 断开。
     // 默认是「单帧上限 + 64 字节」，一般不用改。
     WsClient& max_buffer_size(size_t bytes) {
         max_buffer_size_ = bytes;
@@ -474,7 +417,8 @@ public:
         }
 
         // ---- TCP 连接 ----
-        sock_ = us_socket_context_connect(0, ctx_, host_.c_str(), port_,
+        std::string conn_host = http::strip_ipv6_brackets(host_);
+        sock_ = us_socket_context_connect(0, ctx_, conn_host.c_str(), port_,
                                           nullptr, 0, sizeof(WsSlot));
         if (!sock_) {
             set_error("无法创建连接套接字");
@@ -541,11 +485,11 @@ public:
 
     // ---- 发送 ----
     //
-    // 返回实际写入的字节数，-1 表示失败。
-    // 客户端发往服务器的帧**必须 masked**（RFC 6455 §5.3）。
+    // 返回是否成功。-1 语义由 bool 承载。
+    // 客户端发往服务器的帧必须 masked（RFC 6455 §5.3）。
     //
-    // 压缩：如果握手时协商成功了 permessage-deflate，
-    // 这里默认就会压缩（RSV1 = 1）。用 send_*_uncompressed 可以关闭。
+    // 协商成功 permessage-deflate 时默认压缩（RSV1 = 1）；
+    // send_*_uncompressed 可关闭。
     [[nodiscard]] bool send_text(std::string_view msg) {
         return send_frame(detail_ws::OP_TEXT, msg, deflate_active_);
     }
@@ -592,6 +536,7 @@ public:
         if (!sock_) return std::nullopt;
 
         auto deadline = std::chrono::steady_clock::now() + timeout_ms;
+        detail::AdaptiveBackoff backoff;
         while (true) {
             // 队列里有消息就取
             {
@@ -603,11 +548,8 @@ public:
                 }
             }
 
-            // 关闭/失败：队列已经空了 -> 没有消息可等了
-            //
-            // 注意：这里**不能**用 `queue_.empty()` 来判断（那会读锁外的状态，
-            // 是数据竞争）。锁内已经确认过队列为空了，
-            // 所以这里直接返回即可。
+            // 关闭/失败：队列已空（锁内确认过） -> 没有消息可等。
+            // 不能在锁外再读 queue_.empty()，那是数据竞争。
             if (failed_ || closed_) return std::nullopt;
 
             us_loop_pump(loop_);
@@ -615,24 +557,21 @@ public:
             if (std::chrono::steady_clock::now() > deadline) {
                 return std::nullopt;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            // 与 HttpClient 一致的自适应退避（自旋→50µs..1ms），取代固定 1ms。
+            if (backoff.should_sleep())
+                std::this_thread::sleep_for(backoff.delay());
         }
     }
 
     // ---- 推进事件循环（非阻塞）----
     //
-    // 处理一次「可读事件」，把收到的数据喂给 on_text / on_binary 回调。
+    // 处理一次可读事件，把收到的数据喂给 on_text / on_binary。
     //
-    // 什么时候需要？
-    //   WsClient 是**单线程 + 手动泵**的模型（和 HttpClient 一样）：
-    //   connect() 内部泵到握手完成就返回了，之后没人泵循环，
-    //   数据就一直躺在内核缓冲区里不来。
+    // WsClient 是单线程 + 手动泵模型：connect() 泵到握手完成就返回，
+    // 之后没人泵循环，数据就留在内核缓冲区。
+    //   * 用 recv() 不用管（它内部会泵）。
+    //   * 用回调风格（on_text / on_binary）则必须自己周期调用 poll()。
     //
-    //   * 用 recv() 的话不用管 —— 它内部会泵。
-    //   * 用回调风格（on_text / on_binary）的话，
-    //     **必须**自己周期调用 poll()，否则回调永远不会触发。
-    //
-    // 用法：
     //   while (cli.connected()) {
     //       cli.poll();
     //       std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -681,54 +620,41 @@ private:
     };
 
     // ---- URL 解析 ----
-    void parse_url(const std::string& url) {
+    void parse_url(std::string_view url) {
         url_ = url;
-        size_t p = 0;
-        if (detail::istarts_with(url, "wss://")) {
-            scheme_ = "wss"; p = 6;
-        } else if (detail::istarts_with(url, "ws://")) {
-            scheme_ = "ws"; p = 5;
-        } else if (detail::istarts_with(url, "http://")) {
-            scheme_ = "ws"; p = 7;
-        } else if (detail::istarts_with(url, "https://")) {
-            scheme_ = "wss"; p = 8;
+        // 复用 HTTP 客户端的绝对 URL 解析（IPv6 方括号、user:pass@、fragment 去除，只维护一份实现）。
+        std::string normalized;
+        std::string_view uv(url);
+        bool secure = false;
+        if (detail::istarts_with(uv, "wss://") || detail::istarts_with(uv, "https://")) {
+            secure = true;
+            normalized = std::string("https://") + std::string(uv.substr(uv.find("://") + 3));
+        } else if (detail::istarts_with(uv, "ws://") || detail::istarts_with(uv, "http://")) {
+            normalized = std::string("http://") + std::string(uv.substr(uv.find("://") + 3));
         } else {
-            scheme_ = "ws"; p = 0;
+            normalized = std::string("http://") + url;
         }
-        // rest/authority 全程走视图，只在 host_/path_ 落盘时分配一次。
-        std::string_view rest(url.data() + p, url.size() - p);
-
-        size_t slash = rest.find('/');
-        std::string_view authority = (slash == std::string_view::npos)
-                                    ? rest : rest.substr(0, slash);
-        path_ = (slash == std::string_view::npos) ? "/" : std::string(rest.substr(slash));
-        if (path_.empty()) path_ = "/";
-
-        size_t at = authority.rfind('@');
-        if (at != std::string_view::npos) authority = authority.substr(at + 1);
-
-        size_t colon = authority.rfind(':');
-        if (colon != std::string_view::npos) {
-            host_.assign(authority.substr(0, colon));
-            // ⚠️ 端口来自用户提供的 URL —— atoi 溢出是 UB
-            auto parsed = detail::num::parse_port(authority.substr(colon + 1));
-            port_ = parsed ? *parsed : ((scheme_ == "wss") ? 443 : 80);
+        scheme_ = secure ? "wss" : "ws";
+        std::string scheme, host, path;
+        int port = 0;
+        if (http::split_absolute_url(normalized, host, path, port, scheme)) {
+            host_ = host;
+            path_ = path.empty() ? "/" : path;
+            port_ = port != 0 ? port : (secure ? 443 : 80);
         } else {
-            host_.assign(authority);
-            port_ = (scheme_ == "wss") ? 443 : 80;
+            host_ = normalized.substr(std::string("http://").size());
+            path_ = "/";
+            port_ = secure ? 443 : 80;
         }
     }
 
-    // 标记错误 + 通知用户（**不**关闭 socket）
+    // 标记错误 + 通知用户（不关闭 socket）
     //
-    // 和 set_error() 的区别：
-    //   set_error()  = mark_failed() + cleanup_socket()
-    //   mark_failed() 只改状态和通知，不碰 socket
+    // 与 set_error() 的区别：set_error() = mark_failed() + cleanup_socket()。
     //
-    // 什么时候用 mark_failed()？
-    //   「还在连接中」的 socket 必须用 us_socket_close_connecting 关闭，
-    //   而不是 us_socket_close —— 用错了会重复关闭同一个 socket。
-    //   那种场景下由调用方负责关闭，框架这里只标记状态。
+    // 「还在连接中」的 socket 必须用 us_socket_close_connecting 关闭，
+    // 不能用 us_socket_close（会重复关闭）—— 那种场景由调用方关闭，
+    // 这里只标记状态。
     void mark_failed(std::string msg) {
         error_ = std::move(msg);
         failed_ = true;
@@ -737,20 +663,11 @@ private:
 
     void set_error(std::string msg) {
         mark_failed(std::move(msg));
-        // 失败即断连
+        // 失败即断连：所有调用点都意味着连接已不可用（握手失败、
+        // 协议违规帧、帧过大 / 解压失败）。不断连会留下挂着但
+        // connected() 为 false 的 socket，资源不释放。
         //
-        // 为什么：set_error 的所有调用点都是「这个连接已经没救了」——
-        //   * 握手失败（状态码不对 / Accept 不匹配 / 子协议违规）
-        //   * 收到协议违规的帧（RFC 6455 §7.1.7 要求
-        //     "the endpoint MUST _Fail the WebSocket Connection_"）
-        //   * 帧太大 / 解压失败
-        //
-        // 不断连的话，连接会一直挂着（connected() 返回 false，
-        // 但 socket 还活着），资源不释放，而且业务代码看不出
-        // 连接已经不可用了。
-        //
-        // cleanup_socket() 内部会检查 sock_ 是否为空，
-        // 所以握手前失败（还没建 socket）也安全。
+        // cleanup_socket() 会检查 sock_ 是否为空，握手前失败也安全。
         cleanup_socket();
     }
 
@@ -778,8 +695,7 @@ private:
         us_socket_context_on_writable(0, ctx_, on_writable);
         us_socket_context_on_close(0, ctx_, on_close);
         us_socket_context_on_connect_error(0, ctx_, on_connect_error);
-        // on_end 必须注册：收到 FIN 时 uSockets 会直接调用它，
-        // 没注册就是空指针，进程直接崩。
+        // on_end 必须注册：收到 FIN 时 uSockets 直接调用它，没注册会崩。
         us_socket_context_on_end(0, ctx_, on_end);
         return true;
     }
@@ -799,14 +715,11 @@ private:
 
     // ---- zlib 上下文管理 ----
     //
-    // permessage-deflate 用的是 raw deflate（windowBits = -15），
-    // 没有 zlib/gzip 头 —— 因为帧头里的 RSV1 已经说明了「这是压缩过的」。
-    //
+    // permessage-deflate 用 raw deflate（windowBits = -15，无 zlib/gzip 头），
+    // 帧头的 RSV1 已表明「压缩过」。
     void init_deflate() {
         if (deflate_zs_init_) return;
         std::memset(&deflate_zs_, 0, sizeof(deflate_zs_));
-        // windowBits = -15 -> raw deflate
-        // memLevel = 8, strategy = Z_DEFAULT_STRATEGY
         if (deflateInit2(&deflate_zs_, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
                          -15, 8, Z_DEFAULT_STRATEGY) == Z_OK) {
             deflate_zs_init_ = true;
@@ -816,18 +729,14 @@ private:
     void init_inflate() {
         if (inflate_zs_init_) return;
         std::memset(&inflate_zs_, 0, sizeof(inflate_zs_));
-        // windowBits = -15 -> raw inflate
-        // 15 -> window 32768；给 15 也可以，zlib 会按需分配
         if (inflateInit2(&inflate_zs_, -15) == Z_OK) {
             inflate_zs_init_ = true;
         }
     }
 
-    // 开始一条新消息时重置接收方向的解压上下文
-    //
-    // 「context takeover」（RFC 7692 §7.1.1）意味着压缩流是跨消息连续的，
-    // 所以默认**不能**重置 —— 只有服务端声明了
-    // `server_no_context_takeover` 时才需要重置。
+    // 开始新消息时重置接收方向的解压上下文。
+    // context takeover（RFC 7692 §7.1.1）默认跨消息连续，不能重置；
+    // 只有服务端声明 server_no_context_takeover 时才需要。
     void reset_inflate() {
         if (!inflate_zs_init_) init_inflate();
         if (deflate_server_no_context_) {
@@ -836,10 +745,8 @@ private:
         }
     }
 
-    // 发送方向：每条新消息前重置压缩上下文
-    //
-    // 只有服务端声明了 `client_no_context_takeover`
-    // （它解压我们的数据时不保留上下文）时才需要。
+    // 发送方向：新消息前按需重置压缩上下文
+    // （服务端声明 client_no_context_takeover 时它解压不保留上下文）。
     void reset_deflate() {
         if (!deflate_zs_init_) init_deflate();
         if (deflate_client_no_context_) {
@@ -860,18 +767,17 @@ private:
 
     // ---- 帧编码 ----
     //
-    // compress=true 时对负载做 permessage-deflate 压缩，并置 RSV1 位。
-    // 只对 TEXT / BINARY 消息有意义（控制帧不压缩）。
+    // compress=true 时对负载做 permessage-deflate 压缩并置 RSV1
+    // （只对 TEXT / BINARY 有效，控制帧不压缩）。
     bool send_frame(uint8_t opcode, std::string_view payload,
                     bool compress = false) {
         if (!sock_) return false;
 
-        // ---- 压缩（RFC 7692）----
         std::string compressed;
         bool rsv1 = false;
         if (compress && deflate_active_ && !payload.empty() &&
             (opcode == detail_ws::OP_TEXT || opcode == detail_ws::OP_BINARY)) {
-            // 新消息开始（如果服务端声明了 client_no_context_takeover 就重置流）
+            // 新消息开始（服务端声明 client_no_context_takeover 时重置流）
             reset_deflate();
             if (detail_ws::deflate_message(&deflate_zs_, payload, compressed)) {
                 rsv1 = true;
@@ -923,12 +829,10 @@ private:
                 static_cast<unsigned char>(frame[base + i]) ^ mask[i % 4]);
         }
 
-        // 写入（可能部分写入，剩下的一次性补）
+        // 写入（可能部分写入，循环补齐）
         //
-        // ⚠️ us_socket_write 的 length 是 int ——
-        //    (int)(frame.size() - written) 在 frame > 2GB 时会溢出成负数。
-        //    WS 单帧上限通常是 16MB（RFC 6455 §5.4），但服务端可能放宽。
-        //    这里夹到 INT_MAX。
+        // us_socket_write 的 length 是 int：frame.size() - written 超过
+        // INT_MAX 会溢出成负数，所以夹到 INT_MAX 分块写。
         size_t written = 0;
         while (written < frame.size()) {
             size_t remain = frame.size() - written;
@@ -964,28 +868,16 @@ private:
             size_t offset = 2;
 
             // ---- RSV2 / RSV3 必须为 0 ----
-            //
-            // RFC 6455 §5.2：
-            //   "MUST be 0 unless an extension is negotiated that defines
-            //    meanings for non-zero values."
-            //
-            // 我们只协商了 permessage-deflate（只用 RSV1），
-            // 所以 RSV2/RSV3 出现非零就是协议违规 —— 必须断开，
-            // 不能默默忽略（默默忽略会让「扩展语义」被误解）。
+            // RFC 6455 §5.2：未协商扩展时 MUST 为 0。我们只协商了
+            // permessage-deflate（只用 RSV1），非零即协议违规，必须断开。
             if (rsv2 || rsv3) {
                 set_error("收到未协商的 RSV2/RSV3 位");
                 return false;
             }
 
             // ---- 服务端发来的帧不能是 masked 的 ----
-            //
-            // RFC 6455 §5.1：
-            //   "A server MUST NOT mask any frames that it sends to the client.
-            //    The client MUST close the connection upon receiving a masked
-            //    frame."
-            //
-            // 客户端->服务端的帧才必须 masked（§5.3）。
-            // 之前这里不检查，导致代理/中间件发来的 masked 帧被当成正常帧处理。
+            // RFC 6455 §5.1：服务端 MUST NOT mask，客户端收到 masked 帧
+            // MUST 关闭连接（只有客户端 -> 服务端的帧必须 masked，§5.3）。
             if (masked) {
                 set_error("服务端发送了 masked 帧（违规）");
                 return false;
@@ -1016,9 +908,7 @@ private:
                 return false;
             }
 
-            // 服务端的帧一定不是 masked 的（上面已经校验并断开），
-            // 所以这里不需要处理掩码 —— 少一段逐字节 XOR，
-            // 大帧（比如 1MB）的解析也快一截。
+            // 服务端的帧一定不是 masked（上面已校验），无需掩码处理。
             if (buf.size() < offset + len) return true;   // 数据不全
 
             std::string payload = buf.substr(offset, static_cast<size_t>(len));
@@ -1034,16 +924,9 @@ private:
             case detail_ws::OP_TEXT:
             case detail_ws::OP_BINARY: {
                 // ---- 前置条件：不能有未完成的分片消息 ----
-                //
-                // RFC 6455 §5.4：一条分片消息必须由连续的续帧组成，
-                // 中间不能插入新的数据帧。
-                //
-                // 注意：**完整帧**（fin=1）也要检查 ——
-                // 上一个分片消息没结束就来了一条完整消息，同样是违规。
-                //
-                // 之前这里只检查了「新的分片」，而且是直接
-                // frag_buf_.clear() —— 也就是**静默丢弃**上一条消息的前半截，
-                // 收到半条消息的调用方根本不知道。
+                // RFC 6455 §5.4：分片消息由连续续帧组成，中间不能插入新的
+                // 数据帧；完整帧（fin=1）同样要检查，否则会静默丢弃
+                // 上一条消息的前半截。
                 if (frag_active_) {
                     set_error("收到新的数据帧，但上一条分片消息还没结束");
                     return;
@@ -1063,20 +946,16 @@ private:
                     return;
                 }
                 // ---- 解压（RSV1 = 1）----
-                //
-                // RFC 7692：RSV1 置位表示负载经过 permessage-deflate 压缩。
-                // 注意：压缩是**按消息**的，不是按帧。
-                // 分片消息只有第一帧带 RSV1（且是对整条消息压缩）。
+                // RFC 7692：RSV1 表示 permessage-deflate 压缩。
+                // 压缩是按**消息**的，分片消息只有第一帧带 RSV1。
                 if (rsv1) {
                     if (!deflate_active_) {
                         set_error("收到压缩帧，但握手时没有协商 permessage-deflate");
                         return;
                     }
-                    // 第一帧：新消息开始
-                    //
-                    // 如果服务端声明了 server_no_context_takeover，
-                    // 说明它每条消息都用全新的压缩流 -> 我们也要重置解压流。
-                    // 否则（context takeover）保持连续。
+                    // 第一帧：新消息开始。
+                    // 服务端声明 server_no_context_takeover 时它每条消息
+                    // 都用新流，我们也要重置解压流；否则保持连续。
                     reset_inflate();
                     std::string out;
                     if (!detail_ws::inflate_message(&inflate_zs_, payload, out)) {
@@ -1090,13 +969,9 @@ private:
             }
             case detail_ws::OP_CONT: {
                 // ---- 续帧的前置条件 ----
-                //
-                // RFC 6455 §5.4：续帧必须跟在一条**未结束**的分片消息后面。
-                // 如果没有在等续帧 -> 协议违规，直接断开。
-                //
-                // 用 frag_active_ 标记「正在等续帧」，
-                // 而不是靠 frag_buf_ 是否为空来判断 ——
-                // 空分片（长度 0）也是合法的分片消息。
+                // RFC 6455 §5.4：续帧必须跟在未结束的分片消息后面。
+                // 用 frag_active_ 判断而不是 frag_buf_ 是否为空 ——
+                // 长度 0 的分片也是合法的。
                 if (!frag_active_) {
                     set_error("收到续帧，但前面没有分片消息");
                     return;
@@ -1129,10 +1004,7 @@ private:
                 break;
             }
             case detail_ws::OP_PING: {
-                // ---- 控制帧校验（RFC 6455 §5.5）----
-                //
-                // 控制帧必须 FIN=1（不能分片）且负载 <= 125 字节。
-                // 违反就是协议违规，直接断开。
+                // 控制帧必须 FIN=1（不能分片）且负载 <= 125 字节（§5.5）
                 if (!fin) {
                     set_error("控制帧不能分片（ping）");
                     return;
@@ -1184,25 +1056,25 @@ private:
         }
     }
 
-    void dispatch_data(uint8_t opcode, const std::string& payload) {
+    void dispatch_data(uint8_t opcode, std::string_view payload) {
         if (opcode == detail_ws::OP_TEXT) {
             if (on_text_) on_text_(payload);
             std::lock_guard<std::mutex> lk(mtx_);
             queue_.push_back(
-                WsMessage{payload, true, static_cast<uint8_t>(detail_ws::OP_TEXT)});
+                WsMessage{std::string(payload), true, static_cast<uint8_t>(detail_ws::OP_TEXT)});
         } else {
             if (on_binary_) on_binary_(payload);
             std::lock_guard<std::mutex> lk(mtx_);
             queue_.push_back(
-                WsMessage{payload, false, static_cast<uint8_t>(detail_ws::OP_BINARY)});
+                WsMessage{std::string(payload), false, static_cast<uint8_t>(detail_ws::OP_BINARY)});
         }
     }
 
     // ---- uSockets 回调 ----
     static void loop_noop(struct us_loop_t*) {}
 
-    // 安全写：us_socket_write 的长度参数是 int，超过 INT_MAX 会**截断**
-    // （静默丢数据 / 写错位置）。这里钳到 INT_MAX。
+    // 安全写：us_socket_write 的长度参数是 int，超过 INT_MAX 会截断
+    // （静默丢数据），这里钳到 INT_MAX。
     static int write_all(struct us_socket_t* s, const char* data, size_t len) {
         if (!s || len == 0) return 0;
         constexpr size_t kMaxChunk = 0x7FFFFFFFu;  // INT_MAX
@@ -1253,13 +1125,8 @@ private:
         }
         req += "\r\n";
 
-        // ⚠️ 握手请求通常只有几百字节，但 extra_headers_ 是**用户提供的**，
-        //    可以任意大。us_socket_write 的长度参数是 int ——
-        //    超过 INT_MAX 会**截断**（静默丢数据 / 写错位置）。
-        //
-        //    uSockets 内部一次最多能写 LLONG_MAX 字节，
-        //    但 int 参数限制了单次调用 <= INT_MAX。
-        //    超大请求分块写。
+        // 握手请求通常几百字节，但 extra_headers_ 由用户提供，可以任意大。
+        // us_socket_write 的长度是 int，超过 INT_MAX 会截断，所以分块写。
         write_all(s, req.data(), req.size());
         return s;
     }
@@ -1269,20 +1136,14 @@ private:
         if (!slot || !slot->cli) return s;
         WsClient* c = slot->cli;
 
-        // ⚠️ length 来自 uWS，正常情况**永远 >= 0**。
-        //    它是 signed int —— 万一传了负数，
-        //    append(data, length) 会把负数转成巨大的 size_t（回绕），
-        //    然后越界读。用 size_t 显式转换 + 挡一道。
+        // length 来自 uSockets，是 signed int；负数转成 size_t 会回绕成
+        // 巨大值导致越界读，先挡一道。
         if (length <= 0) return s;
         c->raw_.append(data, static_cast<size_t>(length));
 
         // ---- 缓冲区上限（防恶意对端撑爆内存）----
-        //
-        // 如果对端发来的数据永远凑不出一个完整帧头/帧体，
-        // raw_ 会一直涨。超过上限 -> 断开。
-        //
-        // 注意：正常情况下这里不会触发 ——
-        // parse_frames 会把消费掉的字节从 raw_ 里 erase 掉。
+        // 对端永远凑不出完整帧时 raw_ 会一直涨，超过上限就断开。
+        // 正常情况下 parse_frames 会 erase 掉已消费的字节，不会触发。
         if (c->raw_.size() > c->max_buffer_size_) {
             c->set_error("接收缓冲区超过上限（对端可能发送了非法数据）");
             return s;
@@ -1325,8 +1186,8 @@ private:
         }
         size_t sp2 = head.find(' ', sp + 1);
         {
-            // ⚠️ 握手状态码来自**服务器响应**（不可信输入）——
-            //    atoi 溢出是 UB。用 from_chars 安全解析。
+            // 握手状态码来自服务器响应（不可信输入），atoi 溢出是 UB，
+            // 用 from_chars 安全解析。
             std::string_view code = (sp2 == std::string::npos)
                                         ? std::string_view(head).substr(sp + 1)
                                         : std::string_view(head).substr(sp + 1, sp2 - sp - 1);
@@ -1352,14 +1213,11 @@ private:
         std::string proto_hdr;    // Sec-WebSocket-Protocol（服务端选的）
         std::string ext_hdr;     // Sec-WebSocket-Extensions
 
-        // 头部遍历用共享的 HeaderBlock 迭代器
-        //（mws_str.hpp —— HTTP 客户端也用同一份，不用各写一遍）
-        //
-        // 迭代器保证只产出**合法头**（名字非空、含冒号）。
+        // 共享的 HeaderBlock 迭代器（mws_str.hpp，HTTP 客户端也用同一份），
+        // 只产出合法头（名字非空、含冒号）。
         for (const auto& hf : mws::detail::HeaderBlock(head)) {
-            // 头值已经去过首尾空白（OWS + CRLF）——
-            // 不能只去 '\r'，尾部的空格 / 制表符也是 OWS，
-            // 必须一起去掉，否则 "upgrade: websocket " 会匹配失败。
+            // 头值已去掉首尾 OWS（含空格 / 制表符），
+            // 否则 "upgrade: websocket " 会匹配失败。
             std::string v(hf.value);
             std::string_view lk = hf.name;
             if (detail::iequals(lk, "sec-websocket-accept")) accept = v;
@@ -1376,7 +1234,7 @@ private:
         }
 
         // 校验 Accept（防 DNS rebinding / 缓存污染）
-        std::string expect = ws_accept_key(accept_key_);
+        std::string expect = detail_ws::compute_accept_key(accept_key_);
         if (accept != expect) {
             set_error("握手失败：Sec-WebSocket-Accept 不匹配");
             return false;
@@ -1384,9 +1242,8 @@ private:
 
         // ---- 子协议校验（RFC 6455 §4.1）----
         //
-        // 服务端必须从我们的候选列表里选一个。
-        // 如果服务端回了一个我们没提过的协议 -> 协议违规，直接失败。
-        // 如果我们提了候选但服务端一个都没选 -> 也算违规。
+        // 服务端必须从我们的候选列表里选一个：回一个没提过的协议、
+        // 回了多个、或我们提了候选但服务端没选，都算违规。
         negotiated_protocol_.clear();
         offered_protocols_ = proto_hdr;
         if (!proto_hdr.empty()) {
@@ -1417,24 +1274,19 @@ private:
 
         // ---- permessage-deflate 协商（RFC 7692）----
         //
-        // 服务端回了 permessage-deflate 就启用压缩。
-        //
-        // 同时要解析两个「no context takeover」标志：
+        // 服务端回了 permessage-deflate 就启用压缩，同时解析两个标志：
         //
         //   client_no_context_takeover
-        //     服务端声明：它解压我的数据时不保留上下文
-        //     => 我的 **deflate** 流必须每条消息重置
-        //
+        //     服务端解压不保留上下文 -> 我的 deflate 流每条消息重置
         //   server_no_context_takeover
-        //     服务端声明：它压缩数据时不保留上下文
-        //     => 我的 **inflate** 流必须每条消息重置
-        //
+        //     服务端压缩不保留上下文 -> 我的 inflate 流每条消息重置
         deflate_active_ = false;
         deflate_server_no_context_ = false;   // 服务端压缩不带上下文
         deflate_client_no_context_ = false;   // 服务端解压不带上下文
 
         if (!ext_hdr.empty()) {
-            // 扩展参数名大小写不敏感：逐 token 用 iequals 比较，避免整串 to_lower 拷贝。
+        // 扩展参数名大小写不敏感：逐 token 用 iequals 比较，
+        // 避免整串 to_lower 拷贝。
             bool has_pm = false, has_srv = false, has_cli = false;
             size_t pos = 0;
             while (pos <= ext_hdr.size()) {
@@ -1461,11 +1313,6 @@ private:
         return true;
     }
 
-    // RFC 6455 §4.2.2 的 accept key 计算
-    static std::string ws_accept_key(const std::string& key) {
-        return detail_ws::compute_accept_key(key);
-    }
-
     static struct us_socket_t* on_writable(struct us_socket_t* s) {
         (void)s;
         return s;
@@ -1485,14 +1332,9 @@ private:
         (void)code;
         auto* slot = static_cast<WsSlot*>(us_socket_ext(0, s));
         if (slot && slot->cli) {
-            // 注意：这里**不能**用 set_error()。
-            //
-            // set_error() 会调 cleanup_socket() 关闭 socket，
-            // 而「还在连接中」的 socket 要用 us_socket_close_connecting 关闭
-            // —— 两步都做的话会重复关闭同一个 socket。
-            //
-            // 所以这里只用 mark_failed()（标记状态 + 通知），
-            // 关闭交给下面的 us_socket_close_connecting。
+            // 不能用 set_error()：它会调 cleanup_socket() 关闭 socket，
+            // 而「还在连接中」的 socket 要用 us_socket_close_connecting 关闭，
+            // 两步都做会重复关闭。这里只标记状态，关闭交给下面。
             slot->cli->mark_failed("连接失败");
         }
         return us_socket_close_connecting(0, s);
@@ -1541,23 +1383,13 @@ private:
 
     // ---- 跨线程状态标志 ----
     //
-    // ⚠️ 这些标志**必须**是 std::atomic<bool>，不能用普通 bool。
+    // 必须是 std::atomic<bool>：uSockets 网络线程写、
+    // 用户线程读（连接等待 / 状态查询）。普通 bool 是数据竞争（UB），
+    // 编译器可能把它缓存在寄存器里，用户线程永远看不到新值
+    // （connect 死等超时、closed_ 永远为 false）。
     //
-    // 原因：它们被两个线程并发读写：
-    //   * uWS 网络线程：:1121 connected_、:1191 handshake_done_、
-    //                    :1081/:1341/:1368 closed_、:668 failed_
-    //   * 用户线程：:439/:441 等连接等待、:599-602 状态查询
-    //
-    // 普通 bool 是 UB（数据竞争）：
-    //   编译器允许把 bool 缓存在寄存器里 —— 因为它假设「没人会改它」。
-    //   于是用户线程可能**永远看不到**网络线程写入的新值：
-    //     * connected_ 一直是 false -> connect() 握手死等到超时
-    //     * closed_ 一直是 false   -> 永远以为连接还活着
-    //
-    // memory_order 用 relaxed 就够了：
-    //   这些标志之间**没有**需要同步的数据依赖
-    //   （真正要传的数据走 socket / 回调，不靠这些标志）。
-    //   relaxed 保证的是「不撕裂 + 最终可见」，这正是我们需要的。
+    // relaxed 足够：这些标志之间没有需要同步的数据依赖，
+    // 需要的只是「不撕裂 + 最终可见」。
     std::atomic<bool> connected_{false};
     std::atomic<bool> handshake_done_{false};
     std::atomic<bool> closed_{false};
@@ -1569,26 +1401,16 @@ private:
     std::string accept_key_;     // 我们发出的 key（校验用）
     std::string frag_buf_;       // 分片消息缓存
     uint8_t frag_opcode_ = detail_ws::OP_TEXT;
-    // 是否正在等待续帧（RFC 6455 §5.4 的前置条件）
-    //
-    // 不能用「frag_buf_ 是否为空」来判断 ——
-    // 长度 0 的分片也是合法的分片消息。
+    // 是否正在等待续帧（RFC 6455 §5.4 的前置条件）。
+    // 不能用 frag_buf_ 是否为空判断：长度 0 的分片也是合法的。
     bool frag_active_ = false;
-    // 单条消息（分片累计）的最大字节数
-    //
-    // 单帧有 64MB 上限，但分片消息是**累加**的 ——
-    // 恶意服务器可以发无数个续帧把内存撑爆。这个上限管的是总量。
+    // 单条消息（分片累计）的最大字节数。
+    // 单帧有 64MB 上限，但分片是累加的，恶意服务器可用续帧撑爆内存。
     size_t max_message_size_ = 64ull * 1024 * 1024;
 
-    // 收包缓冲区（未解析的原始字节）的上限
-    //
-    // 为什么需要：正常情况下 raw_ 会被 parse_frames 消费掉，
-    // 但如果对端发来**永远不完整**的帧头（比如声明了 64MB 的长度
-    // 却只发了几百字节就断流），raw_ 会一直涨。
-    //
-    // 上限取「单帧上限 + 一个最大帧头」：
-    //   64MB + 14 字节足够装下任何一个合法帧，
-    //   超出就说明对端在发垃圾 -> 断开。
+    // 收包缓冲区（未解析字节）的上限。
+    // 对端发来永远不完整的帧时 raw_ 会一直涨，超出即断开。
+    // 取「单帧上限 + 最大帧头」，足够装下任何合法帧。
     size_t max_buffer_size_ = 64ull * 1024 * 1024 + 64;
 
     std::mutex mtx_;

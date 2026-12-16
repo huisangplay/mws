@@ -1,42 +1,18 @@
 // ===========================================================================
-// mws_compress.hpp —— 统一的 HTTP 响应压缩中间件
+// mws_compress.hpp —— HTTP 响应压缩中间件
 //
-// 支持四种编码（按客户端 Accept-Encoding 内容协商自动选择）：
+// 支持 br / zstd / gzip / deflate，按 Accept-Encoding 协商。
+// zlib 必选；brotli（MWS_WITH_BROTLI）、zstd（MWS_WITH_ZSTD）可选，
+// 缺库时自动降级到可用编码。
 //
-//   br      Brotli   —— 压缩率最高（同质量下比 gzip 小 15~25%），浏览器全支持
-//   zstd    Zstd     —— 压缩速度最快（比 gzip 快 3~5 倍），压缩率接近 brotli
-//   gzip    gzip     —— 兼容性最好，标准
-//   deflate deflate  —— 裸 zlib 流（部分老客户端用）
-//
-// 依赖是可选的：
-//   * zlib   —— 必选（MWS 已经链接），提供 gzip / deflate
-//   * brotli —— 可选，定义 MWS_WITH_BROTLI 时启用
-//   * zstd   —— 可选，定义 MWS_WITH_ZSTD 时启用
-//
-// 没装的库会自动降级：客户端只接受 br 而服务器没有 br，就退而选 gzip。
-//
-// ---------------------------------------------------------------------------
-// 用法
-// ---------------------------------------------------------------------------
-//   #include "mws_compress.hpp"
-//
-//   mws::compress::compress_all(srv);                       // 自动协商
-//   mws::compress::compress_all(srv, {.min_size = 512});    // 阈值 512 字节
-//
-//   // 只允许某几种编码（严格模式）
+// 用法：
+//   mws::compress::compress_all(srv);                    // 自动协商
+//   mws::compress::compress_all(srv, {.min_size = 512});
 //   mws::compress::compress_all(srv, {.allowed = {"gzip"}});
+//   auto packed = mws::compress::encode("hello", "br");  // 手动压缩
 //
-//   // 手动压缩某段数据（比如给 WebSocket / 代理用）
-//   auto packed = mws::compress::encode("hello", "br");
-//
-// ---------------------------------------------------------------------------
-// 性能提示
-// ---------------------------------------------------------------------------
-// 压缩是 **CPU 密集** 的，而且在响应写出前同步执行。
-//   * 只对「大响应」开启（min_size 默认 1024）
-//   * 只对「可压缩类型」开启（text/*、json、js、xml、svg...）
-//   * 高 QPS 场景建议按 Accept-Encoding 分流到不同实例，或者用
-//     mws::Res::async() 放到线程池里异步压。
+// 压缩是同步、CPU 密集的：建议只对足够大的可压缩响应开启，
+// 高 QPS 场景可用 mws::Res::async() 在线程池里异步压。
 // ===========================================================================
 #pragma once
 
@@ -48,9 +24,7 @@
 
 #include <zlib.h>
 
-// 注意：这里**只**引 brotli / zstd 的**编码**头。
-// 解码头（brotli/decode.h）在 mws_decompress.hpp 里 ——
-// 因为解压实现已经统一挪到那边了，这里只是薄封装。
+// 只引 brotli / zstd 的编码头；解码头在 mws_decompress.hpp。
 #ifdef MWS_WITH_BROTLI
 #include <brotli/encode.h>
 #endif
@@ -107,27 +81,12 @@ enum class Encoding {
 // 2. Accept-Encoding 解析
 // ===========================================================================
 
-// 把 Accept-Encoding 头解析成「编码名 -> q 值」的表。
+// 把 Accept-Encoding 解析成「编码名 -> q 值」表，之后查询 O(1)。
 //
-// 只解析一次，后面所有查询都是 O(1) 查表 ——
-// 比「每次问一个编码就重新扫一遍整条头」快得多
-//（协商最多要查 5 个编码：br/zstd/gzip/deflate/*）。
-//
-// 解析 q 值（"0" ~ "1" 之间的小数）
-//
-// 为什么不用 std::stod？
-//   * 它接受 "inf" / "nan" -> 得到 NaN。
-//     NaN 参与比较永远是 false，会让整个协商逻辑诡异地失效
-//     （所有编码都不被选中，静默退化成不压缩）。
-//   * 它接受 "0.5abc" -> 只解析前缀，后面的被忽略。
-//   * 它对溢出抛 out_of_range。
-//
-// 规范（RFC 9110 §12.4.2）：
-//   qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
-//   也就是 0 ~ 1，最多 3 位小数。
-//
-// 解析失败一律当成 0（= 不接受）——
-// 宁可保守（不压缩）也不要激进（用了一个非法 q 值）。
+// 解析 q 值（RFC 9110 §12.4.2：0~1，最多 3 位小数），不用 std::stod，
+// 因为它接受 "inf"/"nan"（NaN 比较恒为 false，会让协商静默失效）、
+// 只解析 "0.5abc" 的前缀、且溢出时抛异常。
+// 解析失败一律当成 0（不接受）—— 宁可保守不压缩。
 [[nodiscard]] inline double parse_q_value(std::string_view qstr) {
     if (qstr.empty()) return 0.0;
 
@@ -144,19 +103,9 @@ enum class Encoding {
         return 0.0;
     }
 
-    // 小数部分：先把数字收成**整数**，再一次性除。
-    //
-    // 不要用「逐位累加 0.1 * digit」——那样 0.7 会算成
-    // 0.7000000000000001，而不是 0.69999999999999996。
-    // 差值虽然极小，但会导致「同一个 q 值两次比较不相等」
-    // （比如和用户配置里的 0.7 字面量比较），很难查。
-    //
-    // 也不能用 frac_value * 0.1 这种「整数乘以小数」——
-    // 因为 0.1 本身就不是精确值，7 * 0.1 != 0.7。
-    //
-    // 正确做法：整数除以 10 的幂。
-    // 7 / 10.0 在 IEEE754 下得到的结果，和字面量 0.7 完全相同
-    // （因为两者都是「正确舍入」的结果）。
+    // 小数部分先收成整数再除以 10 的幂：
+    // 逐位累加 0.1*digit 会得到 0.7000000000000001 而不是字面量 0.7，
+    // 导致同一个 q 值两次比较不相等。整数除以 10 的幂是正确舍入的结果。
     int frac_digits = 0;
     int frac_value = 0;
     if (i < s.size() && s[i] == '.') {
@@ -181,25 +130,14 @@ enum class Encoding {
     return q;
 }
 
-// q 值：
-//   * 没出现      -> 不在表里（区分于「出现但 q=0」）
-//   * "q=0"      -> 显式禁用
-//   * 缺省        -> 1.0
+// q 值：没出现 -> 不在表里；"q=0" -> 显式禁用；缺省 -> 1.0。
+// 编码名统一转小写（RFC 9110 的 token 大小写不敏感）。
 //
-// 编码名统一转小写（RFC 9110 的 token 是大小写不敏感的）。
-//
-// ⚠️ 解析逻辑只写一份：
-//    下面 parse_accept_encoding()（返回 unordered_map，堆分配）
-//    和 parse_accept_encoding_fast()（返回栈上固定表，零堆分配）
-//    早期各写了一遍 —— 结果**改了一处忘了改另一处**，
-//    两种解析器对同一个头的行为会静默分叉。
-//    现在共用下面的 for_each_encoding()，只由「怎么存」区分。
+// 解析逻辑只写一份（for_each_encoding），两个解析器只由「怎么存」区分。
 namespace compress_detail {
 
 // 遍历 Accept-Encoding 里的每个编码，调用 sink(name, q)。
-//
-// sink 必须保证：同一编码重复出现时取最大的 q
-//（RFC 9110 允许这样，AcceptEncodingTable::add 和 map 版本都这么处理）。
+// sink 必须保证同一编码重复出现时取最大的 q。
 template <typename Sink>
 inline void for_each_encoding(std::string_view accept_encoding, Sink&& sink) {
     size_t pos = 0;
@@ -274,7 +212,6 @@ using AcceptEncodingMap = std::unordered_map<std::string, double,
 
 // 从已解析的表里查 q 值（大小写不敏感、异构查找免分配）。
 // 没出现返回 -1；出现但被 "q=0" 禁用返回 0。
-// 注意：表内 key 已是小写 normalized，token 需先小写（短 token 走栈缓冲）。
 [[nodiscard]] inline double quality_of(const AcceptEncodingMap& q_values,
                                   std::string_view token) {
     char buf[64];
@@ -290,29 +227,9 @@ using AcceptEncodingMap = std::unordered_map<std::string, double,
 // 2b. 无分配的 Accept-Encoding 解析
 // ===========================================================================
 //
-// 为什么需要这一份？
-//
-// 上面那个 parse_accept_encoding() 用 unordered_map<string, double>，
-// 每解析一个 Accept-Encoding 头就要：
-//   * 1 次 unordered_map 节点分配
-//   * 每个编码名 1 次 std::string 分配（to_lower 产生新字符串）
-//
-// 典型的 "gzip, deflate, br" 就是 **1 + 3 = 4 次堆分配**，
-// 而且 negotiate() 每次还要为每个候选编码调一次 quality_of()
-// （每次又 to_lower 一次 -> 又是 4~5 次分配）。
-//
-// 也就是说：**每个响应要 8~9 次堆分配**，只为了读一个头。
-//
-// 优化：改成固定大小的表。
-//   * 编码名用 string_view 指向原头缓冲区（**不拷贝**）
-//   * 固定 8 个槽位，栈上分配，零堆分配
-//   * 查表是线性扫描，但最多 8 项，且比较的是短字符串
-//
-// 8 个槽位够吗？
-//   现实中的 Accept-Encoding 最多也就 4~6 个编码
-//   （gzip / deflate / br / zstd / identity / compress / exi / *）。
-//   超出时后面的被忽略 —— 这和原来「同一个编码取最大 q」的语义略有差别，
-//   但只影响极端情况。
+// 固定大小的表（8 槽）代替 unordered_map：编码名用 string_view 指向原头缓冲区
+// （不拷贝），栈上分配、零堆分配，查询是短字符串线性扫描。
+// 超过 8 个编码时后面的被忽略（现实中最多 4~6 个）。
 struct AcceptEncodingTable {
     static constexpr size_t kMaxSlots = 8;
 
@@ -350,21 +267,17 @@ struct AcceptEncodingTable {
 };
 
 // 解析 Accept-Encoding（零堆分配）。
-//
-// 返回的 table 里的 name 都指向 accept_encoding 的缓冲区，
+// 返回的 table 里的 name 指向 accept_encoding 的缓冲区，
 // 所以 accept_encoding 必须在 table 存活期间保持有效。
 inline AcceptEncodingTable parse_accept_encoding_fast(
     std::string_view accept_encoding) {
     AcceptEncodingTable t;
     if (accept_encoding.empty()) return t;
 
-    // ⚠️ 和 parse_accept_encoding() 共用同一份解析逻辑
-    //    （detail::for_each_encoding）——
-    //    只有「怎么存」不同：这里存 string_view（零拷贝）。
+    // 和 parse_accept_encoding() 共用解析逻辑，只有「怎么存」不同。
     compress_detail::for_each_encoding(
         accept_encoding, [&](std::string_view name, double q) {
-        // name 直接指向原缓冲区（不拷贝、不转小写）——
-        // 比较时用 iequals（大小写不敏感）。
+        // name 直接指向原缓冲区（不拷贝、不转小写），比较时用 iequals。
         t.add(name, q);
     });
     return t;
@@ -377,20 +290,14 @@ inline AcceptEncodingTable parse_accept_encoding_fast(
 }
 
 // 内容协商：选出客户端和服务器都支持的、q 值最高的编码。
-//
-// 排序规则：
-//   1. 客户端 q 值高的优先
-//   2. q 相同时，用服务器的偏好顺序（br > zstd > gzip > deflate）
-//   3. "*" 视为通配，q 取服务器侧的默认值
+// q 相同时用服务器偏好顺序（br > zstd > gzip > deflate）；"*" 视为通配。
 inline Encoding negotiate(std::string_view accept_encoding,
                           std::vector<Encoding> allowed = {}) {
     if (accept_encoding.empty()) return Encoding::none;
 
-    // available() 只依赖编译期宏（哪些编码被编进来了），
-    // 每次调用都重新构造一个 vector 是浪费 —— 缓存成 static。
+    // available() 只依赖编译期宏，缓存成 static 避免每次调用重建 vector。
     static const std::vector<Encoding> kAllAvailable = available();
 
-    // 零分配的解析（见 AcceptEncodingTable 的说明）
     AcceptEncodingTable q_values = parse_accept_encoding_fast(accept_encoding);
 
     // 客户端是否给了通配符
@@ -398,8 +305,7 @@ inline Encoding negotiate(std::string_view accept_encoding,
 
     Encoding best = Encoding::none;
     double best_q = 0.0;
-    // 直接按服务器偏好顺序遍历 kAllAvailable，allowed 非空时在内层过滤，
-    // 不再每请求拷贝/构造 avail vector（原实现每响应一次 vector 堆分配）。
+    // 按服务器偏好顺序遍历，allowed 非空时过滤。
     for (Encoding e : kAllAvailable) {
         if (!allowed.empty()) {
             bool ok = false;
@@ -428,8 +334,7 @@ inline Encoding negotiate(std::string_view accept_encoding,
 [[nodiscard]] inline bool compressible_type(std::string_view content_type) {
     std::string_view mt = detail::content_type_media(content_type);
     if (mt.size() >= 5 && detail::iequals(mt.substr(0, 5), "text/")) return true;
-    // 精确匹配（iequals 大小写不敏感）—— 不能用 starts_with("application/json")，
-    // 否则 "application/jsonx" 这种畸形类型也会被误判成可压缩。
+    // 精确匹配：不能用 starts_with("application/json")，否则 "application/jsonx" 会误判。
     return detail::iequals(mt, "application/json") ||
            detail::iequals(mt, "application/javascript") ||
            detail::iequals(mt, "application/xml") ||
@@ -449,61 +354,24 @@ inline Encoding negotiate(std::string_view accept_encoding,
 //
 // ---- Brotli 编码器复用 ----
 //
-// 说明：想改成「复用编码器实例」（BrotliEncoderCreateInstance +
-// BrotliEncoderCompressStream），省掉每次几 MB 的工作区分配。
-// 但**本项目带的 brotli 版本没有 BrotliEncoderReset()** ——
-// 而没有 Reset 就无法把一个已经 FINISH 过的编码器复用到下一次压缩
-// （BrotliEncoderCompressStream 会返回 false）。
-//
-// 所以这里保持使用一次性 API（BrotliEncoderCompress），
-// 它内部会自己创建/销毁实例。
-//
-// 如果将来升级到带 BrotliEncoderReset 的 brotli 版本（>= 1.0.9），
-// 可以把下面这段换成「thread_local 实例 + Reset」的写法，
-// 省掉每响应几 MB 的 malloc/free。
-//
-// 参考：vendor/include/brotli/encode.h 里的函数清单。
+// 本项目的 brotli 没有 BrotliEncoderReset()，无法复用编码器实例，
+// 只能用一次性 API（BrotliEncoderCompress）。升级到 >= 1.0.9 后可改成
+// thread_local 实例 + Reset，省掉每次几 MB 的工作区分配。
 
-// 注意：这里的命名空间叫 **zlibpool** 而不是 detail ——
-// 因为本文件已经在 namespace mws::compress 里，
-// 如果再开一个 detail，它会**遮蔽** mws::detail，
-// 导致下面 detail::codec::decode_one(...) 找不到
-// （那个 codec 在 mws::detail 里，不在 mws::compress::detail 里）。
+// 命名空间叫 zlibpool 而不是 detail：本文件已在 mws::compress 里，
+// 再开 detail 会遮蔽 mws::detail，导致 detail::codec::decode_one 找不到。
 namespace zlibpool {
 
 // ---- zlib 上下文池 ----
 //
-// 为什么需要池？
+// deflateInit2() 每次约分配 256KB（滑动窗口 + 哈希表），deflateEnd() 再释放。
+// 用 thread_local 缓存 z_stream，复用时只调 deflateReset()（保留窗口和哈希表，
+// 只重置状态）。z_stream 不是线程安全的，thread_local 无锁且不跨线程争用，
+// 代价是每线程最多多占 256KB。
 //
-//   deflateInit2() 每次都会分配 zlib 的内部状态：
-//   滑动窗口（32KB）+ 哈希表（~256KB）≈ **每次约 256KB**。
-//   deflateEnd() 再把它释放掉。
-//
-//   也就是说：每发一个压缩响应，就要 malloc + free 256KB。
-//   在 1k req/s 的场景下，这是 **256MB/s 的 malloc/free 流量**，
-//   而且这些块很大 —— 走的是 glibc/mingw 的 mmap 阈值，
-//   每次都要向系统要内存页，是压缩路径上最大的单点开销。
-//
-// 解决办法：用 thread_local 缓存 z_stream，复用时只调 deflateReset2()
-// （它保留已分配的窗口和哈希表，只重置状态）。
-//
-// 为什么是 thread_local 而不是全局池？
-//   * z_stream 不是线程安全的
-//   * thread_local 天然无锁，且不会跨线程争用
-//   * 代价是每个线程最多多占 256KB —— 对于 Web 服务器
-//     （线程数 = 核心数）完全可以接受。
-
-// 一个线程复用的 deflate 上下文。
-//
-// 注意：zlib 的 deflateReset() 只重置**状态**，保留已分配的窗口和哈希表，
-// 但**不改变压缩级别和 window_bits** —— 那些是在 deflateInit2() 时定下的。
-//
-// 所以 gzip（window_bits=15+16）和裸 deflate（window_bits=15）
-// 必须是**两个独立的 z_stream**：
-//   * window_bits 不同，不能共用一个
-//   * 而且一旦共用，deflateEnd() 会把另一个也一起毁掉
-//
-// 每个实例还要记住自己的压缩级别 —— 级别变了要重建。
+// 注意：deflateReset() 不改变压缩级别和 window_bits（它们是 deflateInit2
+// 时定下的），所以 gzip（15+16）和裸 deflate（15）必须是两个独立的 z_stream，
+// 且各自记住压缩级别，级别变了要重建。
 struct ZlibDeflator {
     z_stream gzip_zs{};      // gzip 容器用（window_bits = 15+16）
     z_stream deflate_zs{};   // 裸 zlib 流用（window_bits = 15）
@@ -512,10 +380,7 @@ struct ZlibDeflator {
     int gzip_level = -1;
     int deflate_level = -1;
 
-    // 析构：释放 zlib 的窗口内存
-    //
-    // ⚠️ 必须有 —— zlib 的 deflate 窗口有 256KB，
-    //    不释放的话短命线程会一直漏内存。
+    // 析构必须释放 zlib 窗口（约 256KB），否则短命线程会漏内存。
     ~ZlibDeflator() {
         if (gzip_ready) deflateEnd(&gzip_zs);
         if (deflate_ready) deflateEnd(&deflate_zs);
@@ -527,20 +392,12 @@ struct ZlibDeflator {
     ZlibDeflator(const ZlibDeflator&) = delete;
     ZlibDeflator& operator=(const ZlibDeflator&) = delete;
 
-    // 拿一个可用的上下文（按需初始化 / 重置）。
-    //
-    // 返回 nullptr 表示初始化失败（内存不足等）。
-    //
-    // 注意：返回的指针在**下一次同线程调用 acquire() 之前**有效
-    // （每次调用都会重置对应的流）。
+    // 拿一个可用的上下文（按需初始化 / 重置）。返回 nullptr 表示初始化失败。
+    // 返回的指针在下一次同线程调用 acquire() 之前有效。
     static ZlibDeflator* acquire(bool gzip, int level) {
-        // ⚠️ 用 mws::tls::ctx 而不是 thread_local ——
-        //   MinGW-w64 上「thread_local + 非平凡析构」会随机崩溃
-        //   （详见 mws_tls.hpp 的说明）。
-        //
-        //   用 ctx 的好处：线程退出时 ~ZlibDeflator 会跑，
-        //   deflateEnd() 释放掉 256KB 的 zlib 窗口 ✓
-        //   （用泄漏式的 tls::get 的话，这些内存要留到进程退出）
+        // 用 mws::tls::ctx 而不是 thread_local：MinGW 上「thread_local +
+        // 非平凡析构」会随机崩溃（见 mws_tls.hpp）。ctx 在线程退出时会
+        // 跑 ~ZlibDeflator，释放 256KB 的 zlib 窗口。
         ZlibDeflator& c = mws::tls::ctx<ZlibDeflator>();
 
         if (gzip) {
@@ -588,18 +445,10 @@ struct ZlibDeflator {
 
 // ---- 共享的 deflate 驱动逻辑 ----------------------------------------------
 //
-// ⚠️ 为什么必须分块：
-//    z_stream 的 avail_in / avail_out 都是 uInt（**32 位**）。
-//    直接 `static_cast<uInt>(data.size())` 在 size > 4GB 时会**静默截断**：
-//    只压缩了低 32 位，却可能返回 Z_STREAM_END
-//    （看起来成功，内容却是坏的 —— 静默的数据损坏）。
-//
-//    （解压侧的 inflate_all 早就做了这个保护，压缩侧以前漏了。）
-//
-// 这里统一处理：
-//   * 输入分块：每块最多 1GB（远小于 uInt 上限）
-//   * 输出分块：每次最多写 1GB 到 avail_out，
-//     写满了就扩容缓冲继续写
+// 必须分块：z_stream 的 avail_in / avail_out 是 32 位的 uInt，
+// 直接 static_cast<uInt>(data.size()) 在 > 4GB 时静默截断，
+// 可能只压缩了低 32 位却返回 Z_STREAM_END（静默的数据损坏）。
+// 这里输入、输出各分块，每块最多 1GB。
 namespace zlib_detail {
 
 // 单块大小上限（1GB —— 远小于 uInt 的 4GB 上限，留足余量）
@@ -610,12 +459,7 @@ inline uInt clamp_avail(size_t n) {
     return static_cast<uInt>(n < kChunk ? n : kChunk);
 }
 
-// 通用 deflate 驱动。
-//
-//   zs     —— 已经初始化好的 z_stream（gzip 或 raw deflate）
-//   data   —— 输入
-//   out    —— 输出缓冲（会被扩容）
-//
+// 通用 deflate 驱动。zs 是已初始化的 z_stream，out 会被扩容。
 // 返回 true 表示压缩成功（Z_STREAM_END）。
 inline bool drive_deflate(z_stream& zs, std::string_view data, std::string& out) {
     size_t off = 0;
@@ -681,7 +525,7 @@ inline std::string gzip_compress(std::string_view data, int level = Z_DEFAULT_CO
 
     std::string out;
     bool ok = zlib_detail::drive_deflate(zs, data, out);
-    // 注意：**不**调 deflateEnd() —— 上下文要留着给下一次用。
+    // 不调 deflateEnd()：上下文留给下一次复用。
 
     if (!ok) return {};
     return out;
@@ -700,7 +544,7 @@ inline std::string deflate_compress(std::string_view data,
 
     std::string out;
     bool ok = zlib_detail::drive_deflate(zs, data, out);
-    // 注意：**不**调 deflateEnd() —— 上下文要留着给下一次用。
+    // 不调 deflateEnd()：上下文留给下一次复用。
 
     if (!ok) return {};
     return out;
@@ -708,24 +552,10 @@ inline std::string deflate_compress(std::string_view data,
 
 // ---- gzip / deflate 解压 --------------------------------------------------
 //
-// **实现不在这里** —— 统一放在 mws_decompress.hpp 里（detail::codec）。
-//
-// 为什么挪走？
-//   之前压缩侧和解压侧各有一份实现（gzip/zlib/brotli/zstd），
-//   同样的逻辑抄了两遍：
-//     * 两边的 deflate 解压包装判定逻辑不一样（容易走偏）
-//     * 压缩侧那份**没有解压炸弹防护**，客户端那份有
-//     * 修一处 bug 容易漏掉另一处
-//
-// 现在压缩侧只做「薄封装」，把请求转给 detail::codec，
-// 行为（包括 max_output 限制）完全一致。
-//
+// 实现统一在 mws_decompress.hpp（detail::codec），这里只是薄封装。
 // 失败返回空字符串（和压缩侧对称）。
-//
-// "gzip" 和 "deflate" 的包装不一样：
-//   gzip    -> gzip 包装（RFC 1952）
-//   deflate -> zlib 包装（RFC 1950，主流）/ 裸 deflate（RFC 1951，老服务器）
-// detail::codec::decode_one 正是这么做的，这里直接复用。
+// gzip 是 gzip 包装（RFC 1952），deflate 是 zlib 包装（RFC 1950，主流）
+// 或裸 deflate（RFC 1951，老服务器）—— decode_one 都处理。
 inline std::string zlib_decompress(std::string_view data) {
     if (data.empty()) return {};
 
@@ -751,11 +581,8 @@ inline std::string brotli_compress(std::string_view data, int quality = 5) {
     out.resize(bound);
 
     size_t written = bound;
-    // BROTLI_PARAM_QUALITY: 0~11，11 = 最慢最好
-    //
-    // 用一次性 API（BrotliEncoderCompress）—— 本项目带的 brotli 版本
-    // 没有 BrotliEncoderReset()，无法复用编码器实例。
-    // 详见上方 detail 命名空间里的说明。
+    // 一次性 API（BrotliEncoderCompress）：本项目的 brotli 没有
+    // BrotliEncoderReset()，无法复用编码器实例。
     BROTLI_BOOL ok = BrotliEncoderCompress(
         quality,               // quality
         BROTLI_DEFAULT_WINDOW, // lgwin
@@ -786,11 +613,9 @@ inline std::string brotli_decompress(std::string_view data) {
 
 namespace zstd_detail {
 
-// 每线程的 ZSTD 压缩上下文持有者
-//
-// ⚠️ 存在的唯一理由：**在线程退出时释放 ZSTD_CCtx**。
-//    ZSTD_CCtx 里有几 MB 的工作区 + 哈希表，
-//    短命线程（「每请求一个线程」的服务器）不释放的话会一直漏。
+// 每线程的 ZSTD 压缩上下文持有者。
+// 存在的唯一理由：在线程退出时释放 ZSTD_CCtx（几 MB 工作区），
+// 否则短命线程会一直漏内存。
 struct ZstdCCtxHolder {
     ZSTD_CCtx* ctx = nullptr;
 
@@ -815,31 +640,19 @@ inline std::string zstd_compress(std::string_view data, int level = 3) {
     std::string out;
     out.resize(bound);
 
-    // 复用线程本地的 ZSTD 压缩上下文。
-    //
-    // ZSTD_compress()（一次性 API）内部会**新建一个 ZSTD_CCtx**，
-    // 用完就释放。那个上下文里有工作区 + 哈希表，几 MB 级别。
-    // 每发一个 zstd 响应就 malloc + free 一次 —— 压缩路径上
-    // 和 brotli 一样的浪费。
-    //
-    // ZSTD_compressCCtx() + ZSTD_CCtx_reset() 可以复用。
-    //
-    // ⚠️ 用 mws::tls::ctx 而不是 `thread_local ZSTD_CCtx*`：
-    //   * 裸指针版在**线程退出时不会释放** ZSTD_CCtx
-    //     （ZSTD_CCtx 有几 MB 工作区）-> 短命线程会一直漏内存。
-    //   * ctx 版在线程退出时自动 ZSTD_freeCCtx ✓
-    //     （析构走 OS 的 TLS 机制，不触发 MinGW 的 thread_local 崩溃 bug）
+    // 复用线程本地的 ZSTD 压缩上下文：ZSTD_compress() 每次都会新建
+    // 再释放一个几 MB 的 ZSTD_CCtx。用 mws::tls::ctx 而不是
+    // thread_local ZSTD_CCtx* —— 裸指针在线程退出时不会释放，
+    // ctx 版会自动 ZSTD_freeCCtx。
     auto& cctx = mws::tls::ctx<zstd_detail::ZstdCCtxHolder>();
     if (!cctx.ctx) {
         cctx.ctx = ZSTD_createCCtx();
         if (!cctx.ctx) return {};
     }
-    // 用 ZSTD_reset_session_only 而不是 ZSTD_reset_session_and_parameters：
-    // 前者只重置会话状态，保留已分配的内存和参数。
+    // reset_session_only：只重置会话状态，保留已分配的内存和参数。
     ZSTD_CCtx_reset(cctx.ctx, ZSTD_reset_session_only);
 
-    // 注意：这个版本的 ZSTD_compressCCtx() **要自己传级别**，
-    // （新版本 zstd 才改成从 context 里读）。
+    // 这个版本的 ZSTD_compressCCtx() 需要自己传级别。
     size_t written = ZSTD_compressCCtx(
         cctx.ctx, reinterpret_cast<void*>(out.data()), bound,
         data.data(), data.size(), level);
@@ -880,14 +693,9 @@ inline std::string zstd_decompress(std::string_view data) {
 }
 
 // 按编码压缩（指定等级）。
-//
 // level < 0 = 用各编码自己的默认等级：
-//   gzip/deflate -> Z_DEFAULT_COMPRESSION
-//   br           -> 5
-//   zstd         -> 3
-//
-// （各编码的等级语义不一样，不能用同一个数字硬套 ——
-//  brotli 的 quality 和 zlib 的 level 不是一个尺度。）
+//   gzip/deflate -> Z_DEFAULT_COMPRESSION, br -> 5, zstd -> 3
+// （各编码的等级语义不同，不能用同一个数字硬套。）
 [[nodiscard]] inline std::string encode(std::string_view data, Encoding enc, int level) {
     switch (enc) {
         case Encoding::gzip:
@@ -935,10 +743,7 @@ inline std::string zstd_decompress(std::string_view data) {
     return {};
 }
 
-// 按编码名（字符串）解压。
-//
-// 和 encode(data, name) 对称 —— 之前只有 encode 有字符串重载，
-// 用起来不对称（想解只能先查表把名字转成 Encoding）。
+// 按编码名（字符串）解压，和 encode(data, name) 对称。
 [[nodiscard]] inline std::string decode(std::string_view data, std::string_view name) {
     if (name == "gzip")   return zlib_decompress(data);
     if (name == "deflate") return zlib_decompress(data);
@@ -959,21 +764,13 @@ struct Options {
     size_t min_size = 1024;
     // 限制允许使用的编码（空 = 服务器支持的全部）
     std::vector<Encoding> allowed = {};
-    // 压缩等级（各编码语义不同）
-    //   gzip/deflate: 0~9（zlib 等级）
-    //   br:           0~11（brotli 质量）
-    //   zstd:         1~22（zstd 等级）
+    // 压缩等级（各编码语义不同）：gzip/deflate 0~9，br 0~11，zstd 1~22。
     int level = -1;   // -1 = 用各编码默认值
     // 是否也压缩「已经压缩过」的类型（图片/视频/zip 等）
     bool compress_all = false;
 };
 
-// 把 body 压缩后写回响应（如果值得压）。
-//
-// 这是 compress_all / fixed_encoding **共用**的实现 ——
-// 之前两个函数各写了一遍「压完更大就别压 / replace_body / 三个头」，
-// 改一处忘另一处很容易（Vary 的注释就写了两遍）。
-//
+// 把 body 压缩后写回响应（如果值得压）。compress_all / fixed_encoding 共用。
 // 返回 true = 已经压缩并替换了 body。
 [[nodiscard]] inline bool apply_compression(Res& res, std::string_view body,
                                Encoding enc, const Options& opts) {
@@ -990,13 +787,8 @@ struct Options {
 
     res.replace_body(packed);
     res.header("content-encoding", std::string(to_string(enc)));
-    // 用 vary() 而不是 header() —— Vary 是可以累加的头。
-    // CORS 中间件会设 "Vary: Origin"，
-    // 两者必须**合并**：
-    //     Vary: Origin, Accept-Encoding
-    //
-    // 覆盖的话，CDN 就分不清响应变体了
-    //（把带 Origin 的响应当成通用响应缓存）。
+    // 用 vary() 而不是 header()：Vary 可累加，必须和 CORS 的
+    // "Vary: Origin" 合并成 "Vary: Origin, Accept-Encoding"，覆盖会破坏缓存分变体。
     res.vary("Accept-Encoding");
     {
         std::string orig;
@@ -1030,8 +822,7 @@ void compress_all(S& srv, Options opts = {}) {
 
             next();
 
-            // 压不压由 apply_compression 自己判断（内容类型 / 压完更大就不压）。
-            // 这里没有「失败」要处理 —— 返回 false 只是表示「没压」。
+            // 压不压由 apply_compression 自己判断；返回 false 只是「没压」，不是错误。
             (void)apply_compression(res, res.body_view(), enc, opts);
         },
         order::LOW);

@@ -1,31 +1,17 @@
 // ===========================================================================
 // mws_json.hpp —— JSON 解析 / 序列化
 //
-//   #include "mws.hpp"     // 已经自动包含本文件
+//   mws::json::parse(text)      解析 -> DOM
+//   mws::json::to_json(v)       序列化 -> std::string
+//   mws::json::from_json<T>(s)  反序列化
+//   JsonValue                   JSON DOM（可读可写）
+//   JsonParser                  增量解析器
 //
-// 为什么独立：
-//   JSON 是**纯数据处理**，不依赖 uWS、不依赖服务端任何类型。
-//   把它拆出来之后：
-//     * 纯客户端（mws_client.hpp）可以直接用，不需要拉进服务端
-//     * 编译 mws.hpp 时少解析 700 多行模板
-//     * JSON 的行为可以单独测试
+// 公开 API 在 mws::json；mws::detail 是实现细节，不要直接依赖。
 //
-// 提供：
-//   mws::json::parse(text)          解析 -> DOM
-//   mws::json::to_json(v)           序列化 -> std::string
-//   mws::json::from_json<T>(s)      反序列化
-//   mws::json::JsonValue            JSON DOM（可读可写）
-//   mws::json::JsonParser           增量解析器
-//
-// 命名空间说明：
-//   mws::json       —— 公开 API（推荐用这个）
-//   mws::detail    —— 实现细节，不要直接依赖
-//
-// 反射支持（C++26）：
-//   聚合类型不需要写任何代码，自动按成员顺序序列化。
-//   需自定义行为时提供 ADL 钩子：
-//     void to_json(std::string&, const T&)
-//     void from_json(const JsonValue&, T&)
+// C++26 反射可用时，聚合类型自动按成员顺序序列化；
+// 自定义行为可提供 ADL 钩子 to_json(std::string&, const T&) /
+// from_json(const JsonValue&, T&)。
 // ===========================================================================
 #pragma once
 
@@ -49,10 +35,7 @@
 #include <variant>
 #include <vector>
 
-// 安全的数值转换工具（double -> long long / 算术类型）
-//
-// 必须显式 include —— mws_json.hpp 是**独立头**（不依赖 mws.hpp），
-// 不能假设别人已经拉进了 mws_str.hpp。
+// 安全的数值转换工具。本头是独立头，必须显式 include。
 #include "mws_str.hpp"
 
 #if defined(__cpp_impl_reflection) && __cpp_impl_reflection >= 202506L
@@ -66,46 +49,13 @@ namespace mws {
 namespace detail {
 
 // ---- JSON 字符串转义 ----
-inline void json_escape(std::string& out, std::string_view s) {
-    out += '"';
-    // ⚠️ 按**字节**处理（不是按 Unicode 码点）——
-    //    所以要把 char 转成 unsigned char：
-    //    char 在平台上是 signed 的，高位字节（>= 0x80）
-    //    会变成负数，switch 的 case 就对不上了。
-    //
-    //    显式转换而不是 range-for 隐式转 —— 语义更清楚，
-    //    也不会触发 -Wsign-conversion。
-    for (char ch : s) {
-        const auto c = static_cast<unsigned char>(ch);
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out += static_cast<char>(c);
-                }
-        }
-    }
-    out += '"';
-}
+// json_escape 的唯一实现在 mws_str.hpp（mws::detail::json_escape）。
 
 // ===========================================================================
 // JSON 值 —— 写（序列化）
 //
-// 注意重载决议的顺序问题：
-//   1. 泛型 ADL 回退（无约束）会和具体重载产生歧义，
-//      所以回退版本必须用「明确排除前面已处理类型」的约束。
-//   2. 前向声明也必须带同样的约束，否则它会成为一个「万能候选」
-//      让所有调用都变成歧义。
+// 重载决议：泛型 ADL 回退必须排除前面已处理的类型，否则与具体重载歧义；
+// 前向声明也必须带同样的约束，否则会成为「万能候选」。
 // ===========================================================================
 
 // ---- 已经特化的类型 ----
@@ -118,9 +68,8 @@ template <> struct IsSpecialized<const char*> : std::true_type {};
 template <> struct IsSpecialized<char*> : std::true_type {};
 template <> struct IsSpecialized<bool> : std::true_type {};
 
-// pair 检测（部分 libstdc++ 没有 std::is_pair，这里自己实现）
-//
-// 必须放在 JsonSequence **之前** —— JsonSequence 要用它排除 pair。
+// pair 检测（部分 libstdc++ 没有 std::is_pair）。
+// 必须在 JsonSequence 之前定义，因为后者用它排除 pair。
 template <typename T>
 struct IsPair : std::false_type {};
 template <typename A, typename B>
@@ -128,19 +77,8 @@ struct IsPair<std::pair<A, B>> : std::true_type {};
 
 // 序列容器
 //
-// 注意 1：std::string 也有 value_type 且没有 key_type，
-// 所以必须显式排除，否则会和专门的 string 重载打架。
-//
-// 注意 2：**std::pair 也必须排除** ——
-// 它有 value_type（所以满足「有 value_type」这一条），
-// 于是会被当成序列容器。
-// 但 pair 有专门的 json_write / json_read 重载（序列化成 [a, b]），
-// 两个候选同时存在 -> 二义性 -> 编译报错。
-//
-// 这不只是「理论上的隐患」：
-//   不排除的话，std::pair 根本**无法序列化** ——
-//   序列容器重载和 pair 重载同时可用，编译器判不出该选哪个。
-//   （pair 重载就等于死代码。）
+// 必须排除 string（也有 value_type）以及 pair（有专门的 [a, b] 重载，
+// 不排除则两个候选歧义，pair 无法序列化）。
 template <typename T>
 concept JsonSequence = requires { typename T::value_type; } &&
                        (!requires { typename T::key_type; }) &&
@@ -159,12 +97,9 @@ concept JsonOptional = requires { typename T::value_type; } &&
 
 // ---- 反射支持 ----
 //
-// 关键点：std::meta::nonstatic_data_members_of 返回 std::vector<info>，
-// 它是堆分配的，因此**不能**直接用在 requires 表达式里
-// （会报 "refers to a result of operator new"）。
-//
-// 正确做法是用 consteval 函数包一层 std::define_static_array，
-// 这样得到的静态数组可以在常量求值上下文里使用。
+// nonstatic_data_members_of 返回堆分配的 std::vector<info>，不能直接用于
+// requires（"refers to a result of operator new"）；
+// 必须用 consteval 函数包一层 define_static_array。
 #if MWS_HAS_CPP26_REFLECTION
 
 // 把成员列表包成静态数组
@@ -178,18 +113,11 @@ consteval auto member_array() {
 template <typename T>
 concept HasReflection = requires { { member_array<T>() }; };
 
-// 只有「类 + 聚合 + 有成员」的类才走反射路径。
-// std::string / vector 等标准库类型不是聚合，会被排除。
-// 注意：这里必须是 **bool concept**（而不是 type-constraint），
-// 因为下面要用 !Reflectable<T> 来把反射类型排除在 ADL 回退之外。
+// 只有「类 + 聚合 + 有成员」的类才走反射路径（string / vector 不是聚合）。
+// 必须是 bool concept，以便用 !Reflectable<T> 排除。
 //
-// **std::pair 必须排除** ——
-// 它是聚合类（有 first / second 两个成员），所以本来满足反射条件。
-// 但它有专门的 json_write / json_read 重载（序列化成 [a, b]）。
-// 不排除的话，反射重载会「抢走」pair：
-//   * 反射重载的函数体里 json_write(out, v.[:m:]) 会失败
-//     （pair 的成员重载在那时还看不到）—— 编译报错；
-//   * 即使能编过，语义也不对：pair 应该是数组，不是对象。
+// pair 是聚合类，但必须排除：它有专门的 [a, b] 重载，
+// 否则反射重载会「抢走」pair 并编译失败 / 语义错误。
 template <typename T>
 concept Reflectable = std::is_class_v<std::remove_cvref_t<T>> &&
                       std::is_aggregate_v<std::remove_cvref_t<T>> &&
@@ -206,11 +134,7 @@ concept Reflectable = false;
 
 #endif
 
-// 「这个类型没有专门重载，走通用（ADL / 反射）路径」的约束。
-//
-// 读写两侧的判断完全一致，所以共用这一个 concept ——
-// 它在四个地方出现（前向声明 / 通用实现 / ADL 回退 / 反射重载），
-// 写死一遍容易和别的分支漂移。
+// 「没有专门重载，走通用（ADL / 反射）路径」的约束。读写两侧共用。
 template <typename T>
 concept JsonGeneric =
     (!IsSpecialized<std::remove_cvref_t<T>>::value) &&
@@ -221,17 +145,8 @@ concept JsonGeneric =
     (!JsonOptional<std::remove_cvref_t<T>>) &&
     (!Reflectable<std::remove_cvref_t<T>>);
 
-// 「走反射路径」的约束。
-//
-// 和 JsonGeneric 的区别只有两点：
-//   1. 要求 Reflectable（而不是排除它）
-//   2. 额外排除 IsPair —— pair 有专门的容器重载
-//
-// 之前这段 requires 子句被**抄了 4 遍**（写侧前向声明 / 写侧实现 /
-// 读侧前向声明 / 读侧实现），每遍 7 行。
-// 改一处漏一处很容易让读写两侧漂移（比如只改了写侧，
-// 结果嵌套 pair 的读侧编译不过）。
-// 现在只有一个定义。
+// 「走反射路径」的约束：要求 Reflectable，并额外排除 pair
+// （pair 有专门的容器重载）。读写两侧共用这一个定义。
 template <typename T>
 concept JsonReflectable =
     Reflectable<std::remove_cvref_t<T>> &&
@@ -246,12 +161,9 @@ concept JsonReflectable =
 // ===========================================================================
 // 反射序列化的前置声明
 //
-// 关键：容器重载（vector / map 等）内部会递归调用 json_write，
-// 而那些调用是 **依赖调用**（dependent call）。
-// 两阶段查找规则下，定义点可见的声明 + ADL 才能找到候选。
-// 反射重载定义在容器重载之后，如果不前置声明，
-// 嵌套类型（如 vector<User>）就找不到反射版本 —— 因为 User 在全局命名空间，
-// ADL 找不到 mws::detail 里的重载。
+// 容器重载内部对 json_write 的调用是依赖调用，两阶段查找只能看到
+// 定义点可见的声明 + ADL。反射重载定义在容器重载之后，若前置声明缺失，
+// vector<User> 这类嵌套类型（User 在全局命名空间）就找不到它。
 // ===========================================================================
 #if MWS_HAS_CPP26_REFLECTION
 template <typename T>
@@ -259,17 +171,8 @@ template <typename T>
 inline void json_write(std::string& out, const T& v);
 #endif
 
-// pair 的前置声明
-//
-// 原因和反射重载一样：容器重载（vector<pair<...>> 等）内部会递归调用
-// json_write(out, e)，而 e 的类型是 pair —— 那是**依赖调用**。
-// 两阶段查找规则下，只有定义点可见的声明 + ADL 才能找到候选。
-// pair 在全局命名空间（std::pair），ADL 找不到 mws::detail 里的重载，
-// 所以必须在这里前置声明。
-//
-// 不前置声明的后果：
-//   vector<pair<string,int>> 序列化时报
-//   "no matching function for call to 'json_write(std::string&, const std::pair<...>&)'"
+// pair 的前置声明：原因同上。std::pair 在全局命名空间，
+// ADL 找不到 mws::detail 里的重载，不声明则 vector<pair<...>> 编译失败。
 template <typename A, typename B>
 inline void json_write(std::string& out, const std::pair<A, B>& v);
 
@@ -363,24 +266,12 @@ inline void json_write(std::string& out, const std::pair<A, B>& v) {
 
 // ---- ADL 回退：用户提供 serialize(buf, obj) / to_json(buf, obj) / to_json(obj, buf) ----
 //
-// ⚠️ **两种 to_json 参数顺序都支持** ——
+// 两种 to_json 参数顺序都支持（文档写的是 A，实现里曾只检测 B）：
+//   形式 A：to_json(std::string& out, const T& v)
+//   形式 B：to_json(const T& v, std::string& out)
+// 先试 A 再试 B，两者都提供时 A 优先（和文档一致）。
 //
-//   形式 A：to_json(std::string& out, const T& v)   —— 填充输出缓冲
-//   形式 B：to_json(const T& v, std::string& out)   —— 同上，参数顺序相反
-//
-// 为什么两种都要支持：
-//   * 库自己的文档（文件头注释）写的是**形式 A**
-//   * 但实现里原本只检测**形式 B**
-//   -> 文档和实现不一致 —— 用户照文档写，在没有 C++26 反射的编译器上
-//      （比如 MSVC / Clang）会直接编译失败：
-//         "mws: 该类型无法序列化为 JSON"
-//
-//   两种都检测，就不会再踩这个坑。
-//   注意要先试形式 A 再试形式 B：如果用户同时提供了两个重载，
-//   形式 A 优先（和文档一致）。
-//
-// 约束：排除所有上面已经特化的类型，否则和具体重载产生歧义。
-// 另外排除「支持反射」的类型 —— 那些走下面的反射版本，避免两个候选打架。
+// 约束：排除已特化的类型和可反射的类型，避免候选歧义。
 template <typename T>
     requires JsonGeneric<T> &&
             (!IsPair<std::remove_cvref_t<T>>::value)
@@ -398,7 +289,7 @@ inline void json_write(std::string& out, const T& v) {
             "      inline void serialize(std::string& out, const YourType& v) { ... }\n"
             "    或：inline void to_json(std::string& out, const YourType& v) { ... }\n"
             "    或：inline void to_json(const YourType& v, std::string& out) { ... }\n"
-            "    ⚠️ 该函数必须放在 YourType 所在的命名空间里（ADL 规则）。\n"
+            "    注意：该函数必须放在 YourType 所在的命名空间里（ADL 规则）。\n"
             "  方案 2：改用 mws::json::JsonValue 手工构造。\n"
             "  方案 3：使用 C++26 原生反射 —— 要求编译器支持且开启反射\n"
             "    （GCC 16+ 需加 -freflection；当前构建 MWS_HAS_CPP26_REFLECTION = "
@@ -407,7 +298,7 @@ inline void json_write(std::string& out, const T& v) {
 #else
             "0，本构建不支持）。\n"
 #endif
-            "  ⚠️ 如果你确定该类型是聚合体且字段都是普通成员，\n"
+            "  注意：如果你确定该类型是聚合体且字段都是普通成员，\n"
             "     那么方案 3 不可用说明编译器缺少反射支持 —— 请改用方案 1。");
     }
 }
@@ -419,7 +310,7 @@ template <typename T>
     requires JsonReflectable<T>
 inline void json_write(std::string& out, const T& v) {
     out += '{';
-    // ⚠️ 不用 `bool first` 标志位来控制逗号：
+    // 不用 `bool first` 标志位来控制逗号：
     //
     //   GCC 在 member_array 为空时（Empty{} 这种没成员的类型）
     //   会把 `first` 判定成「只写不读」—— 报 -Wunused-but-set-variable。
@@ -571,36 +462,17 @@ public:
     // 存储：variant（C++17）替代「5 个并列字段」
     // =======================================================================
     //
-    // 为什么改？
-    //   原来的写法是 5 个并列字段：
-    //       Type type; bool boolean; double number;
-    //       std::string str; std::vector<JsonValue> array;
-    //       std::vector<pair<string,JsonValue>> object;
+    // 并列字段的做法让每个 JSON 值同时占着所有类型的空间
+    // （sizeof 曾达 160 字节，一半永不使用）。variant 只占活跃类型：
+    //   variant<monostate, bool, double, string,
+    //           vector<JsonValue>, vector<pair<string,JsonValue>>>
+    // sizeof = 40 字节；加上惰性索引（unordered_map）后 96 字节。
     //
-    //   一个 JSON 值**同时占着这 6 个字段的空间** ——
-    //   一个数字也要背着 32 字节的 string + 两个 24 字节的 vector。
-    //   sizeof(JsonValue) = 160 字节，其中 **80 字节（50%）是永不使用的**。
+    // 索引保留的原因：100 字段对象查找实测 线性 10.59 ms vs
+    // unordered_map 2.20 ms（排序 vector 8.22 ms，不值得）。
     //
-    //   改成 variant 之后，**同一时刻只有活跃类型占空间**：
-    //       variant<monostate, bool, double, string,
-    //                vector<JsonValue>, vector<pair<string,JsonValue>>>
-    //
-    //   sizeof = 40 字节 —— **比原来的 160 小 4 倍**。
-    //
-    //   加上惰性索引（unordered_map，56 字节）后是 96 字节，
-    //   仍然比原来的 160 小 40%。
-    //
-    // 为什么保留索引？
-    //   实测 100 字段对象的查找：
-    //       线性扫描       10.59 ms
-    //       unordered_map   2.20 ms   ← 5.0 倍加速
-    //       排序 vector      8.22 ms   ← 只比线性快 1.3 倍，不值 32 字节
-    //
-    // 兼容性：
-    //   原来的 6 个字段是 **public** 的，业务代码直接写 `v.number`、
-    //   `v.str`、`v.array` —— 全部保留为**访问器**，
-    //   签名和语义不变，只是背后改成从 variant 里取。
-    //   （写 `v.number = 1` 依然能编译 —— 访问器返回引用。）
+    // 兼容性：原来的 6 个 public 字段全部保留为访问器（v.number、
+    // v.str、v.array ...），签名和语义不变，背后从 variant 取。
     //
     using Array = std::vector<JsonValue>;
     using Object = std::vector<std::pair<std::string, JsonValue>>;
@@ -614,12 +486,12 @@ public:
                                  Object>;        // Object
 
 private:
-    // ⚠️ 实际的存储（variant）
+    // 实际的存储（variant）
     //
     // 放在 private：外部只能通过代理访问，
     // 这样才能保证「variant 的状态 和 type 一致」这个不变量。
     //
-    // ⚠️ 声明必须在代理类**之前** —— 代理类要访问 owner_->storage_。
+    // 声明必须在代理类**之前** —— 代理类要访问 owner_->storage_。
     Storage storage_{};
 
     // ---- 类型化存储的访问（内部用）----
@@ -648,48 +520,19 @@ private:
     }
 
 public:
-    // ---- 公开的「字段」访问器 ----
-    //
-    // ⚠️ 这些是**访问器**，不是字段 —— 但对调用方来说用法完全一样：
-    //       v.number = 1;          // 写
-    //       double x = v.number;   // 读
-    //       v.array.push_back(x);  // 调用成员函数
-    //
-    // 之所以能这样，是因为：
-    //   * 读：类型不匹配时返回**静态空对象**（不是 UB）
-    //   * 写：自动把 variant 切到对应类型
-    //
-    // ⚠️ 但要注意 —— 和原来的字段不同，**写访问器会切换类型**。
-    //    比如对一个 Array 写 `v.number = 1`，原实现是「改字段但 type 不变」
-    //    （那其实是 bug —— type 还是 Array 但 number 被改了）。
-    //    新实现是「切成 Number」，语义正确。
-    //    这也是**唯一**的行为差异，且原行为本来就是错的。
-
     // =======================================================================
-    // 公开的「字段」访问器 —— 用**代理对象**保持原有写法
+    // 公开的「字段」访问器 —— 用代理对象保持原有写法
     // =======================================================================
     //
-    // 原来的 6 个字段是 **public** 的，业务代码直接写：
-    //       v.number = 42;            // 写
-    //       double x = v.number;     // 读
-    //       v.array.push_back(x);    // 调用成员函数
-    //       for (const auto& [k, v] : j.object) { ... }
+    // 字段是 public 的，业务代码直接写 v.number = 42、v.array.push_back(x)
+    // 等。改成方法会让 100+ 调用点全得改，且 v.number 与 v.number()
+    // 极易看错，所以用代理：字段名不变，背后从 variant 取。
     //
-    // 如果改成方法（`v.number()`），**所有这些调用点都得改**（100+ 处），
-    // 而且 `v.number` 和 `v.number()` 长得几乎一样但语义不同 ——
-    // 极容易看错。
-    //
-    // 所以这里用**代理对象**：对外的字段名不变（v.number），
-    // 背后从 variant 里取。
-    //
-    //   读：类型不匹配时返回**静态空值**（不是 UB，不是垃圾值）
+    //   读：类型不匹配时返回静态空值（不是 UB）
     //   写：自动把 variant 切到对应类型
     //
-    // ⚠️ 与原实现唯一的**行为差异**：
-    //    原实现里 `v.number = 1` 只改字段、**不改 type** ——
-    //    那其实是 bug（type 还是 Array 但 number 被改了，
-    //    直接读 v.number 会拿到和 type 不匹配的值）。
-    //    新实现是「切成 Number」，语义正确。
+    // 与原实现唯一的行为差异：对 Array 写 v.number 以前只改字段不改 type
+    // （那本身是 bug），现在会切成 Number，语义正确。
 
     // ---- 数字 ----
     class NumberProxy {
@@ -778,7 +621,7 @@ public:
 
         // ---- 成员函数转发 ----
         //
-        // ⚠️ 同 ArrayProxy —— 代理不会自动继承成员函数。
+        // 同 ArrayProxy —— 代理不会自动继承成员函数。
         //    覆盖常用的那几个（不是所有 string 成员）。
         [[nodiscard]] bool empty() const noexcept {
             return static_cast<const std::string&>(*this).empty();
@@ -802,13 +645,8 @@ public:
 
         // ---- 比较运算 ----
         //
-        // ⚠️ 必须显式提供 ——
-        //    `v.str == "abc"` 里，代理隐式转成 const std::string&，
-        //    但 std::string 的 operator== 是**成员函数**，
-        //    代理->std::string 的转换对「成员运算符」不生效
-        //    （成员运算符要求左操作数**本身就是**那个类）。
-        //
-        //    所以这里手写比较，行为和 std::string 完全一致。
+        // 必须显式提供：std::string 的 operator== 是成员函数，
+        // 代理到 std::string 的转换对它不生效。
         [[nodiscard]] bool operator==(std::string_view rhs) const {
             return static_cast<const std::string&>(*this) == rhs;
         }
@@ -847,24 +685,10 @@ public:
             static const Array kEmpty;
             return kEmpty;
         }
-        // 写：转成 Array& —— 兼容 `v.array.push_back(x)`、
-        //      `v.array.clear()` 等
+        // 写：转成 Array& 以兼容 `v.array.push_back(x)` 等。
         //
-        // ⚠️ **不切换类型** —— 只有 Null（空节点）才允许变成数组。
-        //
-        //    为什么：原来的实现是普通字段 `std::vector<JsonValue> array;`，
-        //    对一个 String 节点调 `v.array.clear()` 只是清空一个**空的**
-        //    vector，`type` 仍然是 String，`str` 仍然完好。
-        //
-        //    如果这里无条件切换类型，就会变成：
-        //        JsonValue v("hello");
-        //        v.array.clear();
-        //        // -> type 变成 Array，str 被销毁！
-        //
-        //    那是**静默丢数据** —— 比原来更危险。
-        //    所以：只有 Null 节点能被「初始化」成数组；
-        //    其它类型保持原样（对该类型的 vector 操作是 no-op，
-        //    因为 Array& 拿不到 —— 见 array_mut_for_proxy）。
+        // 不切换类型（Null 节点除外）：否则对 String 节点调
+        // `v.array.clear()` 会静默销毁其内容。
         operator Array&() noexcept { return owner_->array_mut_for_proxy(); }
         ArrayProxy& operator=(const Array& a) {
             owner_->set_array(a);
@@ -873,11 +697,7 @@ public:
 
         // ---- 成员函数转发 ----
         //
-        // ⚠️ 必须显式转发 —— 代理不会自动「继承」被代理对象的成员函数。
-        //    没有这些转发，`v.array.empty()` / `v.array.size()` /
-        //    `for (auto& e : v.array)` 全都编译不过。
-        //
-        // 覆盖常用的那几个就够（不是所有 vector 成员）。
+        // 代理不会自动继承成员函数，常用的必须显式转发。
         [[nodiscard]] bool empty() const noexcept {
             return static_cast<const Array&>(*this).empty();
         }
@@ -928,8 +748,7 @@ public:
             static const Object kEmpty;
             return kEmpty;
         }
-        // ⚠️ 同 ArrayProxy —— 不切换类型（Null 节点除外）。
-        //    否则 `v.object.clear()` 会静默销毁 String 节点的内容。
+        // 同 ArrayProxy：不切换类型（Null 节点除外）
         operator Object&() noexcept { return owner_->object_mut_for_proxy(); }
         ObjectProxy& operator=(const Object& o) {
             owner_->set_object(o);
@@ -938,7 +757,7 @@ public:
 
         // ---- 成员函数转发 ----
         //
-        // ⚠️ 同 ArrayProxy —— 代理不会自动继承成员函数。
+        // 同 ArrayProxy —— 代理不会自动继承成员函数。
         [[nodiscard]] bool empty() const noexcept {
             return static_cast<const Object&>(*this).empty();
         }
@@ -977,21 +796,16 @@ public:
 
     // ---- 实际可用的「字段」----
     //
-    // ⚠️ 这些是**代理对象**，不是普通字段。
-    //    每次访问都会构造一个临时代理（几个字节，编译器会优化掉）。
-    //    代理不可拷贝（拷贝会得到两个指向同一 owner 的代理，语义混乱），
-    //    但可以赋值（`v.number = 1` 走 operator=）。
+    // 这些是代理对象（每次访问构造一个临时代理，编译器会优化掉）。
+    // 不可拷贝，但可以赋值（`v.number = 1` 走 operator=）。
     NumberProxy number{this};
     BoolProxy boolean{this};
     StringProxy str{this};
     ArrayProxy array{this};
     ObjectProxy object{this};
 
-    // 把所有代理重新指向自己（拷贝/移动之后必须调用）
-    //
-    // ⚠️ 各代理的 rebind() 是 public 的 ——
-    //    嵌套类之间**没有**自动的访问权限（不像 Java 的嵌套类规则），
-    //    所以 enclosing class 调 proxy 的 private 成员是不允许的。
+    // 把所有代理重新指向自己（拷贝/移动之后必须调用）。
+    // 代理的 rebind() 是 public 的：嵌套类之间没有自动访问权限。
     void rebind_proxies() noexcept {
         number.rebind(this);
         boolean.rebind(this);
@@ -1002,17 +816,9 @@ public:
 
     // ---- 拷贝 / 移动 ----
     //
-    // ⚠️ 必须**显式**定义 —— 因为代理成员持有 `this` 指针，
-    //    编译器生成的拷贝构造会把代理的 owner_ 一起拷贝，
-    //    结果新对象的代理还指向**旧对象**（悬垂 + 写错地方）。
-    //
-    // 所以拷贝/移动之后要「把代理重新指回自己」。
-    //
-    // ⚠️ 另外：索引**不能**直接拷贝 ——
-    //    索引的 key 是 string_view，指向 object[i].first。
-    //    拷贝后 object 的数据搬到了新地址，
-    //    拷贝来的索引就指向了**旧对象**的内存（悬垂）。
-    //    所以拷贝时**不拷索引** —— 需要时按需重建。
+    // 必须显式定义：代理成员持有 this 指针，默认拷贝会让新对象的代理
+    // 指向旧对象。索引的 key 是 string_view，指向旧对象内存，
+    // 所以也不拷贝，按需重建。
     JsonValue(const JsonValue& other)
         : storage_(other.storage_) {
         rebind_proxies();
@@ -1046,17 +852,9 @@ public:
         return *this;
     }
 
-    // ---- 类型 ----
+    // ---- 类型：读 type()，写 set_type() ----
     //
-    // 原来 `type` 是可读可写的 public 字段。
-    // 现在：
-    //   * 读 -> type() 方法
-    //   * 写 -> set_type()
-    //
-    // ⚠️ 为什么不做成代理？因为 Type 是**枚举**，
-    //    代理要同时支持「隐式转成 Type」和「从 Type 赋值」，
-    //    而 Type 和其它枚举混用时容易出歧义 ——
-    //    做成明确的方法更安全，也更不容易看错。
+    // 不做成代理：枚举代理在与其他枚举混用时有歧义风险，方法更明确。
     [[nodiscard]] Type type() const noexcept { return type_of(); }
     void set_type(Type t) { reset_to(t); }
 
@@ -1067,10 +865,8 @@ public:
         storage_ = std::move(v);
         invalidate_object_index();
     }
-    // 可变的字符串引用（供代理转发 clear/reserve/append）
-    //
-    // ⚠️ 同 array_mut_for_proxy —— **不切换类型**（Null 节点除外）。
-    //    否则 `v.str.clear()` 会静默把 Number 节点变成 String。
+    // 可变的字符串引用（供代理转发 clear/reserve/append）。
+    // 同 array_mut_for_proxy：不切换类型（Null 节点除外）。
     [[nodiscard]] std::string& str_ref() {
         if (std::holds_alternative<std::string>(storage_)) {
             return std::get<std::string>(storage_);
@@ -1100,26 +896,11 @@ public:
         return std::get<Object>(storage_);
     }
 
-    // 代理的可变访问 —— **不切换类型**（除了 Null 节点）
+    // 代理的可变访问 —— 不切换类型（Null 节点除外）。
     //
-    // ⚠️ 为什么不能像 array_mut() 那样无条件切换？
-    //
-    //    原来的 JsonValue 是普通字段：
-    //        std::vector<JsonValue> array;
-    //    对一个 String 节点调 `v.array.clear()` 只是清空一个**空的**
-    //    vector —— `type` 仍然是 String，`str` 仍然完好。
-    //
-    //    如果代理无条件切换类型，同样的代码就会变成：
-    //        JsonValue v("hello");
-    //        v.array.clear();
-    //        // -> type 变成 Array，str 被销毁
-    //
-    //    那是**静默丢数据** —— 比原来更危险。
-    //
-    //    所以规则是：
-    //       * Null 节点 -> 可以「初始化」成数组/对象（惰性初始化语义）
-    //       * 已经是数组/对象 -> 正常返回
-    //       * 其它类型 -> 返回**静态空容器**（操作是 no-op，不动原数据）
+    // 与 array_mut() 不同：无条件切换会让 `v.array.clear()` 静默销毁
+    // String 节点的内容。所以：Null 节点惰性初始化；已是目标类型正常返回；
+    // 其它类型返回静态空容器（操作是 no-op）。
     [[nodiscard]] Array& array_mut_for_proxy() {
         if (std::holds_alternative<Array>(storage_)) {
             return std::get<Array>(storage_);
@@ -1146,28 +927,21 @@ public:
 
     // ---- 对象成员查找索引（惰性）----
     //
-    // key 是 string_view，指向 object[i].first。
-    // object 是 vector —— 扩容会让元素搬家，所以**任何**对 object 的
-    // 修改都必须调用 invalidate_object_index()。
+    // key 是 string_view，指向 object[i].first；object 扩容会让元素搬家，
+    // 所以任何对 object 的修改都必须调用 invalidate_object_index()。
+    // 只有 object.size() >= kObjectIndexThreshold 时才建索引。
     //
-    // 只有 object.size() >= kObjectIndexThreshold 时才会建索引。
-    //
-    // ⚠️ 索引用 **unique_ptr 惰性分配**（而不是直接内嵌 unordered_map）：
-    //    内嵌的 unordered_map 是 56 字节 —— 比整个 variant（40 字节）还大！
-    //    而索引**只有大对象（>= 16 字段）才用得上**，
-    //    小对象（占绝大多数）永远用线性扫描。
-    //
-    //    所以用 unique_ptr：没建索引时只占 8 字节，
-    //    真正建了索引才分配那 56 字节（+ 一次堆分配）。
-    //
-    //    实测尺寸：
-    //        内嵌 unordered_map : 40 + 56 + 40(代理) = 144 字节
-    //        unique_ptr 索引    : 40 +  8 + 40(代理) =  88 字节  ← 采纳
+    // 用 unique_ptr 惰性分配：内嵌 unordered_map（56 字节）比整个 variant
+    // 还大，而小对象永远用线性扫描。
     using TransparentStringHash = detail::TransparentStringHash;
     using ObjectIndex = std::unordered_map<std::string_view, size_t,
                                            TransparentStringHash,
                                            std::equal_to<>>;
     std::unique_ptr<ObjectIndex> object_index_;
+    // build_object_index() 时的 object vector 容量。
+    // 用来判断「新增键之后旧索引的 string_view 是否还有效」：
+    // 容量没变 = 没扩容 = 旧 view 有效。
+    size_t obj_capacity_at_index_build_ = 0;
 
     // ---- 构造 ----
     JsonValue() = default;
@@ -1177,32 +951,25 @@ public:
     JsonValue(int v) : storage_(static_cast<double>(v)) {}
     JsonValue(long long v) : storage_(static_cast<double>(v)) {}
 
-    // ⚠️ 字符串构造函数是**隐式**的 ——
-    //
-    // 为什么？
-    //   业务代码里最常见的形态就是
-    //       json body = {{"userId", user_id}, {"dtoOid", dto_oid}};
-    //   这里的字面量需要隐式转成 JsonValue。
-    //   如果构造函数是 explicit，这个写法就编译不过。
-    //
-    // 隐式转换的代价：
-    //   std::string 同时能转成 std::string_view 和 JsonValue，
-    //   所以 `from_json<T>(some_string)` 会有重载歧义。
-    //   解决办法是给 from_json 加**精确匹配**的 std::string 重载
-    //   （精确匹配永远优于用户自定义转换）—— 见文件末尾。
+    // 字符串构造函数是隐式的，以支持
+    //   json body = {{"userId", user_id}, {"dtoOid", dto_oid}};
+    // 代价：std::string 同时可转 std::string_view 和 JsonValue，
+    // 所以 from_json 需要精确匹配的 std::string 重载（见文件末尾）。
     JsonValue(std::string v) : storage_(std::move(v)) {}
     JsonValue(std::string_view v) : storage_(std::string(v)) {}
     JsonValue(const char* v) : storage_(std::string(v ? v : "null")) {}
 
-    // 赋值运算符 —— 因为上面的构造函数是 explicit，
-    // `j["k"] = "v"` 需要单独的 operator= 才能工作。
-    //
-    // ⚠️ 赋值会**替换整个 variant** —— 旧类型的残留数据自动消失。
-    //    这正是原来的 `array.clear(); object.clear();` 想达到的效果，
-    //    但 variant 让它变成了「换掉整个存储」，更彻底也更高效
-    //    （不需要真的去 clear 那些 vector）。
+    // 赋值运算符：`j["k"] = "v"` 需要单独的 operator=。
+    // 赋值替换整个 variant，旧类型的残留数据自动消失。
     JsonValue& operator=(std::string_view v) {
         storage_ = std::string(v);
+        invalidate_object_index();
+        return *this;
+    }
+    // std::string 的精确匹配重载：没有它时 `j["k"] = s` 在
+    // string->JsonValue 与 string->string_view 两条用户转换之间歧义。
+    JsonValue& operator=(std::string v) {
+        storage_ = std::move(v);
         invalidate_object_index();
         return *this;
     }
@@ -1233,27 +1000,17 @@ public:
                  (!std::same_as<std::remove_cvref_t<T>, const char*>)
     JsonValue& operator=(T&& v) {
         JsonValue tmp = detail::to_dom(std::forward<T>(v));
-        // 直接搬整个 variant —— 比逐个字段赋值更彻底也更高效
-        // （旧类型的残留自动消失，不用手动 clear）。
         storage_ = std::move(tmp.storage_);
-        // object 可能被整体替换 -> 旧索引的 view 全部悬垂
-        invalidate_object_index();
+        invalidate_object_index();  // object 可能被整体替换，旧索引悬垂
         return *this;
     }
 
     // ---- 初始化列表构造（对标 nlohmann 的 json{{"k", v}, ...}）----
     //
     //   JsonValue j = {{"name", "zhangsan"}, {"age", 42}};
-    //   JsonValue j = {{"items", JsonValue::make_array()}};
     //
-    // 为什么需要？
-    //   这是 nlohmann 最常用的构造写法，也是业务代码里最常见的形态。
-    //   没有它的话，迁移过来的代码要全部改写成逐行 operator[]，
-    //   可读性会掉一截。
-    //
-    // ⚠️ 只支持**偶数个**元素（key, value 成对）。
-    //    奇数个说明写错了 —— 静默忽略最后一个会掩盖 bug，
-    //    所以这里直接忽略多余的那个（initializer_list 没法优雅地抛错）。
+    // 只支持 key/value 成对的元素；奇数个时忽略最后一个
+    // （initializer_list 没法优雅地抛错）。
     JsonValue(std::initializer_list<std::pair<std::string, JsonValue>> init) {
         storage_ = Object{};
         auto& obj = std::get<Object>(storage_);
@@ -1265,15 +1022,7 @@ public:
 
     // ---- 泛型构造：任意可序列化类型 -> DOM ----
     //
-    //   json j = some_struct;
-    //   json arr = std::vector<int>{1, 2, 3};
-    //
-    // 标量类型走上面那些专用构造函数（更快），
-    // 复杂类型走 to_dom()。
-    //
-    // ⚠️ 这里用 requires 排除 JsonValue 自己
-    //    （否则会和拷贝构造打架），也排除标量
-    //    （让它们走专用构造函数，更快）。
+    // 排除 JsonValue 自己（会和拷贝构造打架）和标量（走专用构造函数更快）。
     template <typename T>
         requires (!std::same_as<std::remove_cvref_t<T>, JsonValue>) &&
                  (!std::is_arithmetic_v<std::remove_cvref_t<T>>) &&
@@ -1298,16 +1047,10 @@ public:
 
     // ---- nlohmann 风格的工厂（方便迁移）----
     //
-    //   json::object()            -> 空对象
-    //   json::array()             -> 空数组
-    //   json::array(1, 2, 3)      -> [1, 2, 3]
+    //   json::new_object()        -> 空对象
+    //   json::new_array(1, 2, 3)   -> [1, 2, 3]
     //
-    // 和 nlohmann 的 json::array()/json::object() 语义一致，
-    // 所以从 nlohmann 迁过来的代码基本不用改。
-    //
-    // ⚠️ 名字和成员变量 object/array 冲突（不能同名），
-    //    所以工厂叫 new_object() / new_array()，
-    //    调用处写成 json::new_object() / json::new_array()。
+    // 前缀 new_ 是因为成员变量已叫 object / array。
     static JsonValue new_object() { return make_object(); }
 
     static JsonValue new_array() { return make_array(); }
@@ -1327,14 +1070,9 @@ public:
     [[nodiscard]] bool is_array() const { return type_of() == Type::Array; }
     [[nodiscard]] bool is_object() const { return type_of() == Type::Object; }
 
-    // ---- 只读下标访问（对标 nlohmann 的 const operator[]）----
+    // ---- 只读下标访问 ----
     //
-    //   const json& j = ...;
-    //   j["key"]        -> 字段不存在时返回**共享的空值**（不是崩溃）
-    //   j[0]            -> 数组下标
-    //
-    // 和可变版的区别：只读版**不会创建**字段，也不会扩容数组。
-    // 字段不存在时返回的类型是 Null 的静态对象 —— 读它的值是安全的。
+    // 与可变版不同：不创建字段、不扩容；不存在时返回静态 Null 对象。
     const JsonValue& operator[](std::string_view key) const {
         static const JsonValue kNull;
         if (type_of() != Type::Object) return kNull;
@@ -1355,28 +1093,13 @@ public:
 
     // ---- 对象成员查找 ----
     //
-    // 线性扫描还是索引？
+    // object 是保序的 vector（顺序要原样输出），查找是线性的。
+    // 惰性自适应索引：少于阈值线性扫描；超过阈值第一次 find() 时建索引，
+    // 之后 O(1)；object 被修改则索引作废、下次重建。
+    // 索引 key 是指向 object[i].first 的 string_view，vector 扩容会使其悬垂，
+    // 所以任何修改都必须作废索引。
     //
-    // object 是**保序**的 vector<pair<string, JsonValue>> ——
-    // 保序很重要（JSON 对象的字段顺序要原样输出）。
-    //
-    // 但查找是线性的：N 个字段就是 N 次字符串比较。
-    // 大 JSON（100+ 字段）每次查找都要扫一遍。
-    //
-    // 解法：**惰性自适应索引**
-    //   * object 字段数少于阈值 -> 线性扫描（小对象线性更快）
-    //   * 超过阈值 -> 第一次 find() 时建索引，之后 O(1)
-    //   * object 被修改 -> 索引作废，下次 find() 重建
-    //
-    // 索引的 key 用 string_view 指向 object[i].first ——
-    //   object 是 vector<pair<string, JsonValue>>，
-    //   元素的地址在 vector 扩容时会变 —— 所以任何修改都必须作废索引。
-    //   （我们就是这么做的，所以不会悬垂。）
-    //
-    // 阈值 16 的依据：
-    //   线性扫描 16 个字段 = 16 次 string 比较（每个约 20-40ns）
-    //   = 320-640ns；一次哈希查找约 50-100ns。
-    //   16 是分界点。
+    // 阈值 16：约 16 次字符串比较与一次哈希查找的耗时相当。
     static constexpr size_t kObjectIndexThreshold = 16;
 
     [[nodiscard]] const JsonValue* find(std::string_view key) const {
@@ -1453,7 +1176,7 @@ public:
 
     // 数组 / 对象 —— 类型不对返回空 vector
     //
-    // ⚠️ 这里**不能**像 as_bool()/as_number() 那样返回 optional：
+    // 这里**不能**像 as_bool()/as_number() 那样返回 optional：
     //    因为返回的是**内部 vector 的引用**（零拷贝），
     //    optional<引用> 是不允许的（optional 要求对象类型）。
     //
@@ -1475,11 +1198,8 @@ public:
         return kEmpty;
     }
 
-    // 能区分「类型不对」和「内容为空」的版本。
-    //
-    //   auto p = j.try_array();
-    //   if (!p) { /* 不是数组 */ }
-    //   else if (p->empty()) { /* 是数组，但是空的 */ }
+    // 能区分「类型不对」和「内容为空」的版本：
+    // nullopt = 不是数组/对象，指针指向的容器为空 = 是但内容为空。
     [[nodiscard]] std::optional<const std::vector<JsonValue>*> try_array() const {
         if (const auto* p = std::get_if<Array>(&storage_)) return p;
         return std::nullopt;
@@ -1491,14 +1211,8 @@ public:
 
     // ---- 迭代器支持（数组遍历）----
     //
-    //   for (const auto& row : j["rows"]) { ... }
-    //
-    // 直接暴露内部 vector 的迭代器 —— 简单且零开销。
-    // 注意：只对**数组**有效；对象请用 as_object() 或遍历 object 成员。
-    //
-    // ⚠️ 类型不对（非数组）时返回**静态空 vector** 的迭代器 ——
-    //    和 as_array() 的语义一致（分不清「不是数组」和「空数组」，
-    //    需要区分请用 try_array()）。
+    // 直接暴露内部 vector 的迭代器。只对数组有效；
+    // 非数组时与 as_array() 一致返回静态空 vector（需要区分请用 try_array()）。
     const std::vector<JsonValue>::const_iterator begin() const {
         return as_array().begin();
     }
@@ -1512,11 +1226,7 @@ public:
         return as_array().cend();
     }
 
-    // 按路径取值（点号分隔），找不到返回 nullptr
-    //
-    //   j.at_path("user.name")  ->  const JsonValue*
-    //
-    // 中间任一段不是对象就返回 nullptr（不抛异常）。
+    // 按点号路径取值，找不到（或中间段不是对象）返回 nullptr，不抛异常
     [[nodiscard]] const JsonValue* at_path(std::string_view path) const {
         const JsonValue* cur = this;
         size_t pos = 0;
@@ -1540,36 +1250,14 @@ public:
 
     // ---- 可变下标访问 ----
     //
-    // 对象：键存在 -> 返回它的引用；不存在 -> **就地新建**（值类型为 Null）
-    //       并追加到末尾，然后返回引用。
+    // 对象：键存在返回引用，不存在则就地新建（Null）并追加到末尾。
+    // 数组：下标越界会扩容到刚好容纳该下标（中间填 Null）。
     //
-    //   JsonValue j = JsonValue::make_object();
-    //   j["name"] = "zhangsan";        // 新建
-    //   j["name"] = "lisi";            // 覆盖
-    //   j["nested"]["id"] = 42;        // 链式：自动建出中间层对象
-    //
-    // 数组：下标越界会**扩容到刚好容纳该下标**（中间填 Null）
-    //
-    //   JsonValue a = JsonValue::make_array();
-    //   a[0] = 1;
-    //   a[2] = 3;                      // a.size() 变成 3
-    //
-    // ⚠️ 注意：往**非对象**上用字符串下标、或者往**非数组**上用数字下标，
-    //    会把当前值重置成对应类型（对象 / 数组）。
-    //    这是「惰性初始化」语义 —— 写 j["x"] 说明 j 应该是对象。
+    // 注意：往非对象上用字符串下标、往非数组上用数字下标，会把当前值
+    // 重置成对应类型（惰性初始化语义）。
     JsonValue& operator[](std::string_view key) {
-        // ⚠️ variant 化之后，「切类型」就是换掉整个 variant ——
-        //    旧类型的数据**自动消失**（不是 clear，是整个换掉）。
-        //
-        //    以前这段代码要手动清 5 个字段：
-        //        reset_to(Type::Object);
-        //        object.clear();
-        //    而且 reset_to 内部还要清 boolean/number/str/array ——
-        //    漏掉任何一个就会出现「节点同时持有两种类型的状态」
-        //    （dump 输出看着对，但内存泄漏，且直接读 v.str 会拿到错的值）。
-        //
-        //    现在换成 variant 之后，这个 bug **从根上不可能发生**：
-        //    一个节点在任意时刻只有一种类型。
+        // 切类型 = 换掉整个 variant，旧类型数据自动消失，
+        // 不可能出现「节点同时持有两种类型的状态」。
         if (type_of() != Type::Object) {
             reset_to(Type::Object);
         }
@@ -1587,17 +1275,26 @@ public:
             }
             // 不存在 -> 新增
             obj.emplace_back(std::string(key), JsonValue());
-            // ⚠️ emplace_back 可能让 vector 扩容 -> 旧索引的 view 全部悬垂
-            invalidate_object_index();
-            // 新增的这一条要记进索引
-            build_object_index();
+            // emplace_back 可能扩容使旧索引的 key view 悬垂：
+            //   没扩容 -> 旧 view 有效，增量插入新键 O(1)
+            //   扩容了 -> 必须整体重建（几何扩容，摊还 O(1)）
+            // 无条件重建是 O(n)，逐个构造对象会退化成 O(n^2)。
+            if (object_index_) {
+                if (obj.capacity() != obj_capacity_at_index_build_) {
+                    build_object_index();
+                } else {
+                    object_index_->emplace(obj.back().first, obj.size() - 1);
+                }
+            } else if (obj.size() >= kObjectIndexThreshold) {
+                build_object_index();
+            }
             return obj.back().second;
         }
         for (auto& [k, v] : obj) {
             if (k == key) return v;
         }
         obj.emplace_back(std::string(key), JsonValue());
-        // 头数刚超过阈值 -> 现在建索引
+        // 刚超过阈值 -> 建索引
         if (obj.size() >= kObjectIndexThreshold) {
             build_object_index();
         }
@@ -1615,28 +1312,13 @@ public:
         return arr[index];
     }
 
-    // 切换节点类型时清掉所有不相关的成员，
-    // 保证「一个节点只持有一种类型的数据」。
-    //
-    // ⚠️ variant 化之后这个函数变成了「换一个 variant 替代品」——
-    //    旧类型的数据**自动消失**（不是 clear，是整个换掉），
-    //    所以比原来的「逐个 clear」更彻底也更高效。
-    //
-    //    定义见类顶部的 private 区（和 storage_ 放一起）。
-
     // ---- 对象索引的建立与作废 ----
     //
-    // 索引的 key 是 string_view，指向 object[i].first。
-    // vector 扩容会让元素搬家（地址变化）-> 旧索引的 view 悬垂。
-    // 所以**任何**改动 object 的地方都必须作废索引。
+    // 索引 key 指向 object[i].first，vector 扩容会让其悬垂，
+    // 所以任何改动 object 的地方都必须作废索引。
     //
-    // ⚠️ 索引是 **unique_ptr 惰性分配**的：
-    //    * 没建过 -> object_index_ 是 nullptr（不占堆内存）
-    //    * 建过之后被作废 -> 直接释放（连 map 一起扔掉）
-    //
-    //    释放而不是 clear()，是因为「大对象被改小」的情况很罕见，
-    //    而 clear() 保留容量会让 56 字节的桶一直占着。
-    //    大对象本来就有 56 字节以上的成员，释放整个索引最干净。
+    // 索引是 unique_ptr 惰性分配的：没建过不占堆内存；作废时直接释放
+    // （而不是 clear() 保留容量，大对象被改小的情况很罕见）。
     void invalidate_object_index() {
         object_index_.reset();
     }
@@ -1652,10 +1334,9 @@ public:
         } else {
             object_index_->clear();
         }
-        // ⚠️ size * 2 在极端输入下会溢出 ——
-        //   （一个 JSON object 有 2^63 个字段是不可能的，
-        //   但恶意输入理论上能构造出接近的规模）。
-        //   加个上限保护。
+        // 记下容量：之后新增键时容量没变 = 没扩容 = 旧 view 仍有效
+        obj_capacity_at_index_build_ = obj.capacity();
+        // size * 2 在极端输入下会溢出，加个上限保护。
         size_t n = obj.size();
         object_index_->reserve(n > (SIZE_MAX / 2) ? n : n * 2);
         for (size_t i = 0; i < obj.size(); ++i) {
@@ -1664,10 +1345,7 @@ public:
         }
     }
 
-    // ---- 显式设值 ----
-    //
-    // set() 是 operator[] 的「明确版」：键不存在就新建，存在就覆盖。
-    // 语义上和 operator[] 一致，区别是 set 返回 void（不给你引用）。
+    // ---- 显式设值（语义同 operator[]，但不返回引用）----
     template <typename T>
     void set(std::string_view key, T&& value) {
         (*this)[key] = JsonValue(std::forward<T>(value));
@@ -1675,8 +1353,6 @@ public:
 
     // ---- 数组追加 ----
     void push_back(JsonValue v) {
-        // ⚠️ 类型切换时，variant 换掉整个存储 —— 旧类型数据自动消失
-        //    （见 reset_to 的说明）。
         if (type_of() != Type::Array) {
             reset_to(Type::Array);
         }
@@ -1712,39 +1388,18 @@ public:
 
     // ---- 类型化取值 + 默认值（对标 nlohmann 的 .value()）----
     //
-    //   j.value("name", "default")     -> std::string
-    //   j.value("age", 0)              -> int
-    //   j.value("ok", false)           -> bool
-    //
-    // 语义：
-    //   * 键不存在        -> 返回 fallback
-    //   * 类型不匹配      -> 返回 fallback（不抛异常，不静默给错值）
-    //   * 类型匹配        -> 返回实际值
-    //
-    // 与 nlohmann 的区别：
-    //   nlohmann 的 .value() 在「类型不匹配」时会**抛异常**，
-    //   这里选择返回 fallback —— 对「读外部 JSON」的场景更安全
-    //   （外部数据字段类型不可控，抛异常会让整个请求 500）。
-    //
-    // ⚠️ fallback 是字符串字面量时（`value("k", "")`），
-    //    返回类型是 **std::string** 而不是 const char* ——
-    //    否则调用方写 `.data()` / `.size()` 会编译失败。
-    //    这靠 ValueFallback 这个 trait 规范化。
+    // 键不存在或类型不匹配时返回 fallback，不抛异常（与 nlohmann 不同，
+    // 读外部 JSON 时更安全）。字符串字面量 fallback 经 ValueFallback
+    // 规范化为 std::string。
     template <typename T>
     [[nodiscard]] typename ValueFallback<T>::type value(std::string_view key,
                                                          T fallback = T{}) const {
         return convert_value<T>(find(key), fallback);
     }
 
-    // ---- 点号路径取值 + 默认值 ----
+    // ---- 点号路径取值 + 默认值（value() 只查顶层键）----
     //
-    //   j.value_at_path("user.name", "anon")
-    //
-    // 和 value() 的区别：value() 只查**顶层键**，
-    // value_at_path() 支持 "a.b.c" 形式的嵌套路径。
-    //
-    // ⚠️ 如果你的 JSON 键本身含点（少见但合法），
-    //    用 value() 而不是 value_at_path()。
+    // 键本身含点时请用 value() 而不是 value_at_path()。
     template <typename T>
     [[nodiscard]] typename ValueFallback<T>::type value_at_path(std::string_view path,
                                                                T fallback = T{}) const {
@@ -1763,18 +1418,10 @@ public:
 
     // ---- 序列化 ----
     //
-    // indent < 0 -> 紧凑输出（无空格）
-    // indent >= 0 -> 缩进输出，indent 是每层空格数
+    // indent < 0 紧凑输出；indent >= 0 按每层空格数缩进。
     //
-    // ⚠️ 深度保护：
-    //   dump_to 是**递归**的。解析出来的 JSON 有 max_depth 保护（默认 200），
-    //   但**手工构造**的 JsonValue 没有限制 ——
-    //   用户可以把一个自引用/无限递归的结构塞进来（比如循环引用的 DOM）。
-    //
-    //   无保护的递归 = 栈溢出 = 进程崩溃（Windows 上是 STATUS_STACK_OVERFLOW）。
-    //   所以这里加一个硬上限，超了就抛异常而不是崩。
-    //
-    //   上限取 512（比解析器的 200 宽松，允许程序化构造的深结构）。
+    // dump_to 是递归的：手工构造的 DOM 可能极深或自引用，无保护会栈溢出。
+    // 这里加硬上限（比解析器的 200 宽松），超了抛异常而不是崩溃。
     static constexpr int kMaxDumpDepth = 512;
 
     [[nodiscard]] std::string dump(int indent = -1) const {
@@ -1788,10 +1435,7 @@ public:
             throw std::runtime_error(
                 "JSON: maximum nesting depth exceeded during serialization");
         }
-        // ⚠️ 用 std::visit 直接遍历 variant ——
-        //    比「switch type + 分支里再取字段」快：
-        //    只做**一次** variant 的 index 分派，
-        //    而且编译器能直接把每个分支优化成「直接读那个替代品」。
+        // 用 std::visit：只做一次 index 分派，编译器能优化成直接读替代品
         std::visit([&](auto&& val) {
             using V = std::remove_cvref_t<decltype(val)>;
             if constexpr (std::is_same_v<V, std::monostate>) {
@@ -1835,9 +1479,7 @@ public:
 
 private:
     // fallback -> 返回类型的转换
-    //
-    // 当返回类型是 std::string 而 fallback 是 const char* 时，
-    // 需要显式构造（不能直接 return fallback）。
+    // （返回 std::string 而 fallback 是 const char* 时需要显式构造）
     template <typename R, typename T>
     static R to_result(const T& fallback) {
         if constexpr (std::same_as<R, std::string>) {
@@ -1854,13 +1496,8 @@ private:
     }
 
     // 把一个 JsonValue 转成目标类型 R（带 fallback）。
-    //
-    // ⚠️ value() 和 value_at_path() 共用这一个实现。
-    //    早期两者各写了一份**完全一样**的转换逻辑 ——
-    //    改了一处（比如加了 bool->number 的转换）忘了改另一处，
-    //    于是 "顶层取值" 和 "点号路径取值" 行为静默分叉。
-    //
-    // v == nullptr 表示「没找到」-> 返回 fallback。
+    // value() 和 value_at_path() 共用，避免两处逻辑漂移。
+    // v == nullptr 表示「没找到」。
     template <typename T>
     typename ValueFallback<T>::type convert_value(const JsonValue* v,
                                                   const T& fallback) const {
@@ -1876,9 +1513,7 @@ private:
             return to_result<R>(fallback);
         } else if constexpr (std::is_arithmetic_v<R>) {
             if (v->type() == Type::Number) {
-                // ⚠️ 不能直接 static_cast<R>(v->number) ——
-                //   JSON 数字可能是 1e300，转成 int 是 UB。
-                //   越界时返回 fallback。
+                // 不能直接 static_cast<R>：1e300 转 int 是 UB，越界时用 fallback
                 R out{};
                 if (detail::double_to_arith(static_cast<double>(v->number), out)) {
                     return out;
@@ -1894,11 +1529,9 @@ private:
                 return std::string(static_cast<const std::string&>(v->str));
             }
             if (v->type() == Type::Number) {
-                // 数字转字符串：整数不要小数点
-                //
-                // ⚠️ 必须用 detail::double_to_ll() ——
-                //   `v->number == static_cast<long long>(v->number)` 这种写法
-                //   会**先执行转换**，对 1e300 / inf / NaN 就是 UB。
+                // 数字转字符串：整数不带小数点。
+                // 必须用 double_to_ll()：直接比较会先执行转换，对
+                // 1e300 / inf / NaN 是 UB。
                 const double d = static_cast<double>(v->number);
                 long long n = 0;
                 if (detail::double_to_ll(d, n) && static_cast<double>(n) == d) {
@@ -1928,16 +1561,9 @@ private:
     // 整数优先走整数路径（避免 42 变成 42.000000）；
     // 浮点用 to_chars 的最短往返模式。
     static void write_number(std::string& out, double v) {
-        // 注意检查顺序：**先做范围判断，再做整数转换**。
-        //
-        // 写成 `v == static_cast<long long>(v) && v >= MIN && v <= MAX`
-        // 是错的 —— C++ 的 && 是短路的，但转换在左边，
-        // 所以对 1e300 / inf / NaN 会先执行
-        // `static_cast<long long>(v)`，那是**未定义行为**
-        // （超出 long long 范围时转换结果未定义）。
-        // 范围判断写在后面等于没写 —— 它是死代码。
-        //
-        // 正确做法：detail::double_to_ll() 内部先判范围再转换。
+        // 必须先做范围判断再转换：`v == (long long)v && v >= MIN` 的
+        // 转换在左边，对 1e300 / inf / NaN 是 UB。double_to_ll() 内部
+        // 先判范围。
         long long n = 0;
         if (detail::double_to_ll(v, n) && static_cast<double>(n) == v) {
             char buf[32];
@@ -1948,8 +1574,7 @@ private:
             }
         }
         if (!std::isfinite(v)) {
-            // NaN / inf 在 JSON 里没有对应字面量。
-            // 写成 null 是最接近的合法表示（很多 JSON 库也这么做）。
+            // NaN / inf 在 JSON 里没有字面量，写成 null
             out += "null";
             return;
         }
@@ -1965,16 +1590,9 @@ private:
 
 // ---- JsonValue 自身（DOM）的序列化 ----
 //
-// 必须放在 JsonValue 类**之后**（要调用它的 dump_to）。
-// 有了这个重载，to_json(dom) 就能直接把 DOM 序列化回字符串 ——
-// 否则会掉进 ADL 回退分支然后撞上 static_assert
-//（"该类型无法序列化为 JSON"）。
-//
-// 为什么不用通用模板 + concepts？
-//   JsonValue 有构造函数，**不是聚合类型**，所以走不了反射路径；
-//   它的 `array`/`object` 是 vector，理论上会被 JsonSequence/JsonMap 捕获，
-//   但那样会序列化成 `[[...],[["k",v]]]` —— 不是 JSON 对象的形状，不对。
-//   所以必须给一个专门的重载。
+// 必须放在类之后（要调用 dump_to）。必须专门重载：JsonValue 不是聚合
+// 类型（走不了反射），若被 JsonSequence/JsonMap 捕获会序列化成
+// `[[...],[["k",v]]]` 而不是对象的形状。
 inline void json_write(std::string& out, const JsonValue& v) {
     v.dump_to(out);
 }
@@ -1982,20 +1600,9 @@ inline void json_write(std::string& out, const JsonValue& v) {
 // ===========================================================================
 // 类型 -> DOM 的转换（to_dom）
 //
-// 为什么需要？
-//   业务代码经常要把**任意可序列化类型**放进 DOM：
-//       result["weeks"] = ranges;              // vector<DateRangeStatistics>
-//       result["total"] = all_counts;          // map<string, int>
-//       json body = {{"data", some_struct}};    // 自定义 struct
-//
-//   如果 JsonValue 只有标量构造函数，这些都写不了。
-//
-// 实现方式：**复用 json_write**。
-//   把任意类型序列化成字符串，再解析回 DOM ——
-//   正确性有保证（只有一条序列化路径），代价是有一次额外的解析。
-//
-//   对于「容器 of 标量」这种高频场景，额外开了快速路径 ——
-//   直接构造，不走字符串往返。
+// 兜底做法是复用 json_write：序列化成字符串再解析回 DOM
+// （只有一条序列化路径，正确性有保证，代价是一次额外解析）。
+// 标量和容器有直接构造的快速路径，不走字符串往返。
 // ===========================================================================
 
 // ---- 标量特化（直接构造，不走字符串往返）----
@@ -2066,13 +1673,7 @@ JsonValue to_dom(const std::pair<A, B>& v) {
 }
 
 // ---- 兜底：走 json_write 序列化再解析回来 ----
-//
-// 覆盖：自定义 struct（ADL 钩子 / C++26 反射）
-//
-// 为什么这样就够了？
-//   to_json(v) 能处理所有 json_write 支持的类型，
-//   而 mws::json::parse 能解析任何合法 JSON ——
-//   所以「序列化再解析」一定能得到等价的 DOM。
+// 覆盖自定义 struct（ADL 钩子 / C++26 反射）。
 template <typename T>
     requires JsonGeneric<std::remove_cvref_t<T>> ||
              JsonReflectable<std::remove_cvref_t<T>>
@@ -2081,18 +1682,10 @@ JsonValue to_dom(T&& v);
 // 极简 JSON 解析器
 class JsonParser {
 public:
-    // 默认最大嵌套深度
+    // 默认最大嵌套深度。
     //
-    // 为什么需要限制？
-    //   JSON 是递归下降解析的，深度 = 递归层数。
-    //   一个 10 万层的 "[[[[[...]]]]]" 就能把栈打爆 ->
-    //   **栈溢出崩溃**（不是抛异常，是直接段错误 / 进程挂掉）。
-    //
-    //   这是典型的「小体积 DoS」：
-    //     * 请求体很小（几百 KB）
-    //     * 但足以打崩整个进程
-    //
-    // 正常的 JSON 嵌套不会超过几十层，200 已经非常宽松了。
+    // 递归下降解析的深度 = 递归层数，一个小体积的 "[[[[...]]]]" 就能
+    // 栈溢出打崩进程。正常 JSON 不会超过几十层，200 已非常宽松。
     static constexpr int kDefaultMaxDepth = 200;
 
     explicit JsonParser(std::string_view text)
@@ -2109,20 +1702,8 @@ public:
         skip_ws();
         JsonValue v = parse_value();
 
-        // ---- 必须把**整个**输入都消费掉 ----
-        //
-        // 为什么需要这一步？
-        //   顶层是一个裸数字时，解析完数字就结束了，
-        //   后面残留的内容（比如 "1.2.3" 里的 ".3"）没人检查。
-        //
-        //   在对象 / 数组里不会有这个问题 ——
-        //   parse_object / parse_array 会 expect('}') / expect(']')，
-        //   遇到残留字符就报错了。
-        //
-        //   但顶层裸值会漏过去：
-        //     "1.2.3" -> 解析出 1.2，".3" 被静默忽略
-        //
-        //   严格 JSON 要求「顶层值之后只能有空白」。
+        // 必须把整个输入都消费掉：顶层裸值（"1.2.3"）否则会留下残留，
+        // 严格 JSON 要求顶层值之后只能有空白。
         skip_ws();
         if (!eof()) fail("trailing content after JSON value");
 
@@ -2149,7 +1730,7 @@ private:
         }
     }
 
-    // 跳过 UTF-8 BOM（有些客户端 / 文件会带上）
+        // 跳过 UTF-8 BOM
     void skip_bom() {
         if (s_.size() >= 3 &&
             static_cast<unsigned char>(s_[0]) == 0xEF &&
@@ -2188,9 +1769,7 @@ private:
             }
         }
 
-        // ---- 深度检查 ----
-        //
-        // 超过上限就报错，避免栈溢出。
+        // ---- 深度检查（避免栈溢出）----
         if (depth_ >= max_depth_) {
             fail("maximum nesting depth exceeded");
         }
@@ -2278,12 +1857,29 @@ private:
     std::string parse_string() {
         expect('"');
         std::string out;
-        while (!eof()) {
-            char c = s_[i_++];
-            if (c == '"') return out;
+        // 不要按「到文档末尾的距离」reserve：那是整个剩余文档而不是
+        // 当前字符串长度。交给 append 的摊还增长即可。
+        const char* const base = s_.data();
+        const char* const end = base + s_.size();
+        const char* p = base + i_;
+        while (p < end) {
+            // ---- 快路径：一口气拷到下一个 '"' / '\\' / 控制字符 ----
+            const char* run = p;
+            while (run < end) {
+                const auto c = static_cast<unsigned char>(*run);
+                if (c == '"' || c == '\\' || c < 0x20) break;
+                ++run;
+            }
+            if (run > p) {
+                out.append(p, run);
+                p = run;
+            }
+            if (p >= end) break;
+            char c = *p++;
+            if (c == '"') { i_ = static_cast<size_t>(p - base); return out; }
             if (c == '\\') {
-                if (eof()) fail("unterminated escape");
-                char e = s_[i_++];
+                if (p >= end) fail("unterminated escape");
+                char e = *p++;
                 switch (e) {
                     case '"': out += '"'; break;
                     case '\\': out += '\\'; break;
@@ -2294,16 +1890,13 @@ private:
                     case 'r': out += '\r'; break;
                     case 't': out += '\t'; break;
                     case 'u': {
+                        // parse_hex4 用 i_ 游标，先把 p 同步过去
+                        i_ = static_cast<size_t>(p - base);
                         unsigned cp = parse_hex4();
                         // ---- 代理对（surrogate pair）----
                         //
-                        // UTF-16 的代理对要用两个 \u 转义表示一个字符：
-                        //   高代理 0xD800-0xDBFF + 低代理 0xDC00-0xDFFF
-                        //   比如 U+1F600（😀）= "\ud83d\ude00"
-                        //
-                        // 不处理的话，两个代理会被当成独立的码点，
-                        // 编出**非法 UTF-8**（CESU-8 那种）——
-                        // 后面拿去做 SQL / HTML / 文件名都可能出问题。
+                        // 高代理 0xD800-0xDBFF + 低代理 0xDC00-0xDFFF 合成为一个码点。
+                        // 不处理会编出非法 UTF-8（CESU-8），下游可能出问题。
                         if (cp >= 0xD800 && cp <= 0xDBFF) {
                             // 后面必须紧跟 \uXXXX
                             if (i_ + 1 >= s_.size() || s_[i_] != '\\' ||
@@ -2322,6 +1915,7 @@ private:
                             fail("unpaired low surrogate");
                         }
                         append_utf8(out, cp);
+                        p = base + i_;   // 同步回指针游标
                         break;
                     }
                     default: fail("bad escape");
@@ -2331,14 +1925,8 @@ private:
 
             // ---- 未转义的控制字符 ----
             //
-            // RFC 8259 §7：字符串里的 U+0000 ~ U+001F **必须**转义。
-            // 之前是直接收进 out —— 于是 "\n"（真正的换行字节）
-            // 会被当成合法字符串内容。
-            //
-            // 危害：
-            //   * 反序列化出来的值里带裸控制字符，
-            //     直接写进日志 / HTML / SQL 就是注入面
-            //   * 和别的 JSON 实现互操作时行为不一致
+            // RFC 8259 §7：U+0000 ~ U+001F 必须转义，否则值里带裸控制字符，
+            // 写进日志 / HTML / SQL 就是注入面。
             if (static_cast<unsigned char>(c) < 0x20) {
                 fail("unescaped control character in string");
             }
@@ -2371,25 +1959,11 @@ private:
         return v;
     }
 
-    // 解析数字
+    // 解析数字，严格按 RFC 8259：
+    //   number = [ "-" ] int [ frac ] [ exp ]，int 不允许前导 0
     //
-    // 严格按 JSON 规范（RFC 8259）：
-    //
-    //   number = [ "-" ] int [ frac ] [ exp ]
-    //   int    = "0" | ( digit1-9 *DIGIT )        <- 不能有前导 0
-    //   frac   = "." 1*DIGIT
-    //   exp    = ("e" | "E") [ "+" | "-" ] 1*DIGIT
-    //
-    // 之前的实现是「一直吃到下一个非数字字符」，所以这些**非法**的输入
-    // 都会被当成合法数字吞掉（strtod 只解析前缀，剩下的被丢弃）：
-    //
-    //   "1.2.3"  -> 1.2   （".3" 被静默吞掉）
-    //   "1e"     -> 1     （"e" 被静默吞掉）
-    //   "--5"    -> 0     （第二个 '-' 之后是 "5"）
-    //   "+5"     -> 5     （JSON 不允许前导 '+'）
-    //   "007"    -> 7     （JSON 不允许前导 0）
-    //
-    // 静默接受非法输入比报错更危险 —— 下游拿到的是一个「看起来对」的值。
+    // 必须严格："1.2.3" / "1e" / "007" 这类非法输入若被前缀解析吞掉，
+    // 下游会拿到一个「看起来对」的值。
     JsonValue parse_number() {
         size_t start = i_;
 
@@ -2438,15 +2012,8 @@ private:
         JsonValue v;
         v.set_type(JsonValue::Type::Number);
 
-        // 用 from_chars 而不是 strtod：
-        //   1. **零分配** —— strtod 需要 NUL 结尾的字符串，
-        //      之前的写法每次解析一个数字都要构造一个临时 std::string
-        //      （一万个数字的数组 = 一万次堆分配）。
-        //      from_chars 直接在原缓冲区上解析。
-        //   2. **精确往返** —— from_chars 是最短往返表示。
-        //   3. **范围检查** —— strtod 溢出时返回 HUGE_VAL 并置 errno=ERANGE，
-        //      之前的写法没检查，于是 1e400 会变成 inf 混进 DOM，
-        //      dump() 时又被写成 null（内容静默损坏）。
+        // 用 from_chars 而不是 strtod：零分配（无需 NUL 结尾的临时串）、
+        // 最短往返表示、且能检查范围（strtod 溢出会静默变成 inf）。
         double d = 0;
         const char* first = s_.data() + start;
         const char* last = s_.data() + i_;
@@ -2461,13 +2028,7 @@ private:
 };
 
 // ---- to_dom 的兜底实现（需要 JsonParser 已定义）----
-//
-// 覆盖：自定义 struct（ADL 钩子 / C++26 反射）
-//
-// 为什么这样就够了？
-//   to_json(v) 能处理所有 json_write 支持的类型，
-//   而 JsonParser 能解析任何合法 JSON ——
-//   所以「序列化再解析」一定能得到等价的 DOM。
+// 覆盖自定义 struct（ADL 钩子 / C++26 反射）：序列化再解析得到等价 DOM。
 template <typename T>
     requires JsonGeneric<std::remove_cvref_t<T>> ||
              JsonReflectable<std::remove_cvref_t<T>>
@@ -2477,35 +2038,23 @@ JsonValue to_dom(T&& v) {
     return parser.parse();
 }
 
-// ---- 反序列化的类型标记 ----
-//
-// 复用上面定义的 IsSpecialized / JsonSequence / JsonMap / JsonOptional ——
-// 读写两侧对「什么类型有专门处理」的判断完全一致，
-// 用同一套 trait 避免两边漂移。
-//
-// 唯一区别：写侧把 const char* / char* / bool 也算「已特化」，
-// 读侧这些类型分别由 is_arithmetic_v（bool）和字符串重载处理，
-// 所以读侧的排除条件里没有 bool —— 但 bool 本来就不是
-// JsonSequence / JsonMap / JsonOptional，所以不冲突。
+// ---- 反序列化复用与写侧相同的 trait（IsSpecialized / JsonSequence /
+// JsonMap / JsonOptional），避免读写两侧漂移。
+// 区别：const char* / char* / bool 在读侧由算术或字符串重载处理。
 
-// ---- 反射反序列化的前置声明 ----
-//
-// 同 json_write：容器重载内部是依赖调用，
-// 反射重载必须前置声明，否则嵌套类型找不到它。
+// ---- 反射反序列化的前置声明（同 json_write：依赖调用需要可见声明）----
 #if MWS_HAS_CPP26_REFLECTION
 template <typename T>
     requires JsonReflectable<T>
 inline void json_read(const JsonValue& j, T& out);
 #endif
 
-// pair 的前置声明（同 json_write：容器重载内部是依赖调用，
-// pair 在全局命名空间，ADL 找不到 mws::detail 里的重载）
+// pair 的前置声明（同 json_write：std::pair 在全局命名空间，ADL 找不到这里）
 template <typename A, typename B>
 inline void json_read(const JsonValue& j, std::pair<A, B>& out);
 
 // ---- 从 DOM 读到具体类型 ----
-//
-// 同样注意：前向声明必须带约束，否则会成为「万能候选」造成歧义。
+// 前向声明必须带约束，否则会成为「万能候选」造成歧义。
 template <typename T>
     requires JsonGeneric<T>
 void json_read(const JsonValue& j, T& out);
@@ -2551,10 +2100,8 @@ inline void json_read(const JsonValue& j, T& out) {
         }
     } else {
         if (j.type() == JsonValue::Type::Number) {
-            // ⚠️ double -> 整数的转换在越界时是 **UB**
-            //   （[conv.fpint]/1）。j.number 来自 JSON 文本，
-            //   可以是 1e300 这种值。
-            //   用 double_to_arith 安全转换（越界时钳到目标类型边界）。
+            // double -> 整数在越界时是 UB（[conv.fpint]/1），
+            // 而 j.number 可能来自 JSON 文本的 1e300。
             if (!detail::double_to_arith(static_cast<double>(j.number), out)) {
                 throw std::runtime_error(
                     "JSON: number out of range for target type");
@@ -2617,13 +2164,7 @@ inline void json_read(const JsonValue& j, T& out) {
     }
 }
 
-// pair（和 json_write 的 pair 重载对称）
-//
-// 之前只有写没有读 —— 反序列化 std::pair 会掉进 ADL 回退分支，
-// 然后撞上 static_assert（"该类型无法从 JSON 反序列化"）。
-// 写侧能写、读侧不能读 —— 这是不对称的。
-//
-// 格式：pair 写成 JSON 数组 [a, b]，所以读的时候也按数组读。
+// pair（和 json_write 的 pair 重载对称）：写成 [a, b]，按数组读。
 template <typename A, typename B>
 inline void json_read(const JsonValue& j, std::pair<A, B>& out) {
     const auto& arr = static_cast<const JsonValue::Array&>(j.array);
@@ -2651,7 +2192,7 @@ inline void json_read(const JsonValue& j, T& out) {
             "mws: 该类型无法从 JSON 反序列化。\n"
             "  方案 1（推荐，任何编译器都可用）：为该类型提供自由函数（ADL 可找到）：\n"
             "      inline void from_json(const mws::json::JsonValue& j, YourType& v) { ... }\n"
-            "    ⚠️ 该函数必须放在 YourType 所在的命名空间里（ADL 规则）。\n"
+            "    注意：该函数必须放在 YourType 所在的命名空间里（ADL 规则）。\n"
               "  方案 2：改用 mws::json::JsonValue 手工读取（.find() / .as_number() 等）。\n"
             "  方案 3：使用 C++26 原生反射 —— 要求编译器支持且开启反射\n"
             "    （GCC 16+ 需加 -freflection；当前构建 MWS_HAS_CPP26_REFLECTION = "
@@ -2660,7 +2201,7 @@ inline void json_read(const JsonValue& j, T& out) {
 #else
             "0，本构建不支持）。\n"
 #endif
-            "  ⚠️ 序列化方向和反序列化方向是**独立**的 ——\n"
+            "  注意：序列化方向和反序列化方向是独立的 ——\n"
             "     写了 serialize() 不等于自动有 from_json()，两边都要各自提供。");
     }
 }
@@ -2704,17 +2245,8 @@ inline T from_json(const JsonValue& dom) {
 
 // ---- const char* / std::string 重载（消除歧义）----
 //
-// 为什么需要？
-//   JsonValue 的字符串构造函数是**隐式**的（为了支持
-//   `json body = {{"userId", user_id}}` 这种最常见的构造写法）。
-//   代价是 std::string 同时能转成 std::string_view 和 JsonValue，
-//   于是 `from_json<T>(some_string)` 会二义性报错。
-//
-//   加**精确匹配**的重载就能解决 ——
-//   精确匹配（identity conversion）永远优于用户自定义转换。
-//
-//   顺带把 std::string 也加进来，
-//   这样 from_json<T>(std::string) 不需要额外的字符串拷贝。
+// JsonValue 的字符串构造是隐式的，std::string 同时可转 string_view 和
+// JsonValue，from_json<T>(s) 会二义。精确匹配重载优先级更高，且免拷贝。
 template <typename T>
 inline T from_json(const char* text) {
     return from_json<T>(std::string_view(text ? text : ""));
@@ -2730,42 +2262,20 @@ inline T from_json(const std::string& text) {
 // ===========================================================================
 // mws::json —— 公开 API
 //
-// ===========================================================================
-// 为什么 JSON 在一个「Web 库」里？
+// JSON 属于数据格式层，不依赖任何 Web 类型，纯客户端也能直接用。
 //
-//   mws 的核心卖点是「单头文件 + 单静态库，零第三方依赖」。
-//   如果让用户自带 JSON 库（nlohmann 等），就多了一个外部依赖，
-//   正好破坏这个卖点。
-//
-//   所以 JSON 是 mws 的一部分 —— 但它属于**数据格式层**，不是 Web 层。
-//
-// 分层：
-//   ┌─────────────────────────────────────────────────┐
-//   │  Web 层  mws::Server / Req / Res / Router / WS  │  ← HTTP 协议
-//   ├─────────────────────────────────────────────────┤
-//   │  数据格式层  mws::json                          │  ← 与 Web 无关
-//   │    (JsonValue / JsonParser / to_json / from_json)│
-//   ├─────────────────────────────────────────────────┤
-//   │  传输层  uWebSockets / uSockets / zlib / brotli   │  ← 底层实现
-//   └─────────────────────────────────────────────────┘
-//
-// 数据格式层**不依赖任何 Web 类型** ——
-// 所以纯客户端（mws_client.hpp）和纯数据处理场景都能直接用，
-// 不用把服务端那一大堆东西拉进来。
-//
-// 用法：
 //   using namespace mws::json;
 //
-//   // 1. 强类型（推荐）：零样板
+//   // 1. 强类型（推荐）：C++26 反射可用时零样板
 //   struct User { int id; std::string name; };
-//   std::string s = mws::json::to_json(user);   // 反射自动
+//   std::string s = mws::json::to_json(user);
 //   User u = mws::json::from_json<User>(s);
 //
 //   // 2. DOM：结构不固定时
 //   auto dom = mws::json::parse(text);
-//   std::string name = dom.value_at_path("user.name", "anon"); // 点号路径
-//   dom["meta"]["count"] = 42;                                 // 链式写入
-//   std::string out = dom.dump(2);                              // 缩进输出
+//   std::string name = dom.value_at_path("user.name", "anon");
+//   dom["meta"]["count"] = 42;
+//   std::string out = dom.dump(2);
 // ===========================================================================
 namespace json {
 
@@ -2780,26 +2290,12 @@ inline JsonValue parse(std::string_view text) {
 
 // ---- 解析（不抛异常）----
 //
-// ⚠️ parse() 在非法输入上会 **throw**（std::runtime_error）。
+// parse() 在非法输入上会 throw。对用户可控的输入（HTTP body、配置、
+// 上游响应）请用 try_parse()：异常穿过 C 栈帧（uWS 回调）可能导致
+// 整个进程 terminate。
 //
-//    对**可信**输入（自己生成、自己知道合法的）用 parse() 没问题；
-//    但对**用户可控**的输入（HTTP body、配置文件、上游 API 响应）
-//    直接用 parse() 有一个真实风险：
-//
-//      * 异常会一路逃出你的 handler；
-//      * 如果 handler 在 uWS 的回调栈里，异常穿过 C 栈帧
-//        在 MSVC 上是**未定义行为**，实践中会 std::terminate
-//        —— 整个服务器进程挂掉（拒绝服务）。
-//
-//    所以：处理不可信输入时用 try_parse()，它返回 nullopt 而不是抛。
-//
-//      auto v = mws::json::try_parse(body);
-//      if (!v) { res.bad_request("invalid JSON"); return; }
-//
-//    或者用带错误信息的版本：
-//
-//      auto v = mws::json::try_parse(body, &err);
-//      if (!v) { res.bad_request(err); return; }
+//   auto v = mws::json::try_parse(body, &err);
+//   if (!v) { res.bad_request(err); return; }
 inline std::optional<JsonValue> try_parse(std::string_view text,
                                           std::string* error = nullptr) {
     try {
@@ -2828,15 +2324,9 @@ inline T from_json(const JsonValue& dom) {
     return detail::from_json<T>(dom);
 }
 
-// std::string / const char* 的精确匹配重载
-//
-// JsonValue 的字符串构造函数是**隐式**的（为了支持
-// `json body = {{"userId", user_id}}` 这种最常见的构造写法），
-// 代价是 std::string 同时能转成 string_view 和 JsonValue ——
-// 于是 from_json<T>(std::string) 会二义性报错。
-//
-// 精确匹配（identity conversion）永远优于用户自定义转换，
-// 所以加这两个重载就能消歧。
+// std::string / const char* 的精确匹配重载：
+// JsonValue 的字符串构造是隐式的，std::string 同时可转 string_view 和
+// JsonValue，没有这两个重载 from_json<T>(s) 会二义。
 template <typename T>
 inline T from_json(const std::string& text) {
     return detail::from_json<T>(std::string_view(text));
