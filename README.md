@@ -375,8 +375,8 @@ res.html("<h1>hi</h1>");
 res.json(my_struct);          // C++26 反射自动序列化
 res.bytes(data, "application/octet-stream");
 
-// 文件响应（失败返回 false，不会尝试发送空响应）
-if (!res.download("./reports/report.pdf", "report.pdf")) return;
+// download() 返回 Res&（失败时自己写错误响应）；json_file() 返回 bool。
+res.download("./reports/report.pdf", "report.pdf");
 if (!res.json_file("./data/config.json")) return;
 
 // ---- 统一响应格式（envelope）----
@@ -502,6 +502,7 @@ srv.use(mw, order::HIGH);        // order::HIGH / NORMAL / LOW
 **per-route 切面**（只作用于一个路由，优先级高于全局中间件）：
 
 ```cpp
+// aspects 是示例里的用户自定义命名空间，不是 mws 内建 API。
 srv.get("/api/user", handler, aspects::AuthAspect{});
 srv.post("/api/order", handler, aspects::AuthAspect{}, aspects::RateLimit{});
 ```
@@ -2816,7 +2817,7 @@ deployment_cfg.merge(config::dotenv_source(".env"));
 deployment_cfg.merge(config::ini_source("config.ini"));
 ```
 
-当前 `from_env_with_dotenv()` 同样是 `.env` 优先于环境变量。
+当前 `from_env_with_dotenv()` 是**环境变量优先于 `.env`**；同名键以真实环境变量为准。
 这些工厂函数尚不提供通常期望的“环境变量覆盖文件”语义；需要这种行为时，
 使用上面的手动合并顺序。单个键需要显式覆盖时使用 `set()`。
 
@@ -3124,7 +3125,7 @@ cd build
 ./typed_test           # 带类型取值              
 ./cors_test            # CORS 中间件             
 ./ratelimit_gc_test    # 限流器 GC（内存泄漏防护）
-./ratelimit_ip_test    # 按 IP 限流（429 真的生效）14
+./ratelimit_ip_test    # 按 IP 限流（429 真的生效）
 ./json_robust_test     # JSON 健壮性             
 ./decompress_test      # 内容解码 / 解压炸弹防护  
 ./redirect_test        # 客户端重定向 URL 解析    
@@ -3145,7 +3146,7 @@ cd build
 一键全功能演示 + 自检：
 
 ```bash
-./build/mws_demo.exe --selftest    # Windows（31 项自检，覆盖服务端/客户端/WS/SSE/校验/约束/AOP）
+./build/mws_demo.exe --selftest    # Windows（9 组 / 约 32 项检查，覆盖服务端/客户端/WS/SSE/校验/约束/AOP）
 ./build/mws_demo --selftest        # Linux / macOS
 ./build/mws_demo                   # 交互式启动（Ctrl+C 退出）
 ```

@@ -1114,6 +1114,12 @@ public:
             if (!object_index_) {
                 const_cast<JsonValue*>(this)->build_object_index();
             }
+            // 代理暴露的 Object& 可能被外部 clear()/erase()，容量不变但
+            // key 的 string_view 已失效；索引大小/容量任一不匹配都要重建。
+            if (object_index_ && (object_index_->size() != obj.size() ||
+                                  obj_capacity_at_index_build_ != obj.capacity())) {
+                const_cast<JsonValue*>(this)->build_object_index();
+            }
             if (object_index_) {
                 auto it = object_index_->find(key);
                 if (it == object_index_->end()) return nullptr;
@@ -1268,6 +1274,11 @@ public:
         // 大对象走索引（和小对象一样保序 —— 索引只影响查找，不影响顺序）
         if (obj.size() >= kObjectIndexThreshold) {
             if (!object_index_) {
+                build_object_index();
+            }
+            // 同 find()：ObjectProxy 的 mutable 访问可能绕过显式写入路径。
+            if (object_index_ && (object_index_->size() != obj.size() ||
+                                  obj_capacity_at_index_build_ != obj.capacity())) {
                 build_object_index();
             }
             if (object_index_) {

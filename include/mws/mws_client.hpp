@@ -1459,10 +1459,14 @@ private:
 
         int redirects = 0;
         bool skip_jar_cookies = false;
+        // 跨 origin 后，必须从后续每跳的请求头里继续排除凭据。
+        // default_headers_ 会在 do_request() 里重新合并，所以不能只改 headers。
+        bool suppress_credentials = false;
         while (true) {
             auto res = do_request(method, cur_path, body, headers, auth,
                                   content_type, nullptr, cur_host, cur_port,
-                                  nullptr, skip_jar_cookies);
+                                  nullptr, skip_jar_cookies,
+                                  suppress_credentials);
             if (!res) return std::nullopt;
 
             if (detail::is_redirect_status(res->status) && max_redirects_ > 0 &&
@@ -1539,6 +1543,7 @@ private:
                         // 用户手写的 Cookie 头也不能跨 origin 发送。
                         headers.erase("cookie");
                         skip_jar_cookies = true;
+                        suppress_credentials = true;
                     }
 
                     cur_path = new_path;
@@ -2000,7 +2005,9 @@ private:
         if (ctx->aborted) return 0;
 
         // body_limit_ 限制的是内存缓冲，流式回调模式不缓存完整响应，不能套它。
-        const size_t limit = ctx->streaming ? 0 : ctx->owner->body_limit_;
+        // 流式响应用 idle timeout 控制单块等待；解压仍必须有输出上限，
+        // 否则一个很小的压缩块可以膨胀成任意大的内存占用。
+        const size_t limit = ctx->owner->body_limit_;
         if (limit > 0 && ctx->received > limit - std::min(limit, len)) {
             ctx->error_msg = "响应体超过上限";
             ctx->aborted = true;
@@ -2057,7 +2064,8 @@ private:
         AuthInfo auth, const std::string& content_type,
         ConnState::ChunkCallback on_chunk,
         const std::string& target_host = "", int target_port = 0,
-        OpenCallback on_open = nullptr, bool skip_jar_cookies = false) {
+        OpenCallback on_open = nullptr, bool skip_jar_cookies = false,
+        bool suppress_credentials = false) {
         ClientRequest creq;
         creq.method = method;
         creq.path = path;
@@ -2067,7 +2075,17 @@ private:
             detail::lower_inplace(lk);
             creq.headers.emplace(std::move(lk), v);
         }
-        for (auto& [k, v] : default_headers_) creq.headers.emplace(k, v);
+        for (auto& [k, v] : default_headers_) {
+            if (suppress_credentials &&
+                (k == "authorization" || k == "proxy-authorization" ||
+                 k == "cookie")) continue;
+            creq.headers.emplace(k, v);
+        }
+        if (suppress_credentials) {
+            creq.headers.erase("authorization");
+            creq.headers.erase("proxy-authorization");
+            creq.headers.erase("cookie");
+        }
         for (const auto& fn : interceptors_) {
             if (fn.on_request && !fn.on_request(creq)) {
                 ClientResponse aborted;

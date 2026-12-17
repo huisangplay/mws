@@ -239,6 +239,20 @@ static void test_file_io() {
     fs::remove_all(dir);
 }
 
+static void test_object_proxy_index_invalidation() {
+    JsonValue v = JsonValue::make_object();
+    for (int i = 0; i < 20; ++i) {
+        v[std::to_string(i)] = i;
+    }
+    CHECK_EQ(v.value("19", 0), 19, "索引建立后可查找");
+    // ObjectProxy::clear() 通过 Object& 绕过显式写入路径；索引必须重建，
+    // 否则 find() 会按旧下标访问越界元素。
+    v.object.clear();
+    CHECK(v.find("19") == nullptr, "proxy clear 后旧索引失效");
+    v["fresh"] = 1;
+    CHECK_EQ(v.value("fresh", 0), 1, "proxy clear 后可继续写入并查找");
+}
+
 int main() {
     std::printf("=== mws::json 测试 ===\n");
     test_write();
@@ -247,6 +261,7 @@ int main() {
     test_typed();
     test_generic_assign();
     test_file_io();
+    test_object_proxy_index_invalidation();
 
     if (g_fail == 0) {
         std::printf("\n全部通过\n");
