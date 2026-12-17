@@ -248,7 +248,8 @@ inline bool deflate_message(z_stream* zs, std::string_view in,
 // 解压前必须把 00 00 FF FF 补回尾部（RFC 7692 §7.2.2），
 // 否则 zlib 不知道消息结束、会一直等数据。
 inline bool inflate_message(z_stream* zs, std::string_view in,
-                            std::string& out, CodecBuffers* buffers = nullptr) {
+                            std::string& out, CodecBuffers* buffers = nullptr,
+                            size_t max_output = std::numeric_limits<size_t>::max()) {
     out.clear();
     if (in.empty()) return true;
 
@@ -275,11 +276,16 @@ inline bool inflate_message(z_stream* zs, std::string_view in,
         }
 
         size_t produced = obuf.size() - zs->avail_out;
+        if (produced > max_output - out.size()) return false;
         out.append(reinterpret_cast<const char*>(obuf.data()), produced);
 
         if (ret == Z_STREAM_END) break;
         if (produced == 0 && zs->avail_in == 0) break;
-        if (zs->avail_out == 0 && &obuf != &buf) obuf.resize(obuf.size() * 2);
+        if (zs->avail_out == 0 && &obuf != &buf) {
+            // 输出上限也要约束解压缓冲，避免 zip bomb 把内存吃满。
+            if (obuf.size() >= max_output) return false;
+            obuf.resize(std::min(obuf.size() * 2, max_output));
+        }
     } while (zs->avail_out == 0 || zs->avail_in > 0);
 
     return true;
@@ -978,11 +984,16 @@ private:
                     std::string out;
                     detail_ws::CodecBuffers codec_bufs;
                     if (!detail_ws::inflate_message(&inflate_zs_, payload, out,
-                                                    &codec_bufs)) {
-                        set_error("解压失败");
+                                                    &codec_bufs,
+                                                    max_message_size_)) {
+                        set_error("解压失败或超过大小上限");
                         return;
                     }
                     payload = std::move(out);
+                }
+                if (payload.size() > max_message_size_) {
+                    set_error("消息超过大小上限");
+                    return;
                 }
                 dispatch_data(opcode, payload);
                 break;
@@ -1005,9 +1016,14 @@ private:
                 if (deflate_active_) {
                     std::string out;
                     detail_ws::CodecBuffers codec_bufs;
+                    const size_t remaining_limit =
+                        frag_buf_.size() >= max_message_size_
+                            ? 0
+                            : max_message_size_ - frag_buf_.size();
                     if (!detail_ws::inflate_message(&inflate_zs_, payload, out,
-                                                    &codec_bufs)) {
-                        set_error("解压失败");
+                                                    &codec_bufs,
+                                                    remaining_limit)) {
+                        set_error("解压失败或超过大小上限");
                         return;
                     }
                     payload = std::move(out);

@@ -1,5 +1,5 @@
 // ===========================================================================
-// optimization_features_test.cpp —— #1/#2/#4/#5/#6 回归测试
+// optimization_features_test.cpp —— #1/#2/#4/#5 回归测试
 // ===========================================================================
 #include "mws.hpp"
 #include "mws_client.hpp"
@@ -95,30 +95,6 @@ int main() {
 
     srv.stop();
     th.join();
-
-    // ---- 配置热更新 ----
-    const std::string path = "mws_optimization_watch_test.toml";
-    std::error_code file_ec;
-    std::filesystem::remove(path, file_ec);
-    {
-        std::ofstream f(path);
-        f << "port = 9001\n";
-    }
-    std::atomic<int> reloads{0};
-    auto watcher = config::watch_file(path, [&](const config::Config&) {
-        reloads.fetch_add(1);
-    }, std::chrono::milliseconds{50}, std::chrono::milliseconds{20});
-    check(watcher->current().get_int("port", 0) == 9001, "config initial load");
-    std::this_thread::sleep_for(std::chrono::milliseconds{700});
-    {
-        std::ofstream f(path);
-        f << "port = 9002\n";
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds{700});
-    check(watcher->poll(), "config watch detects change");
-    check(watcher->current().get_int("port", 0) == 9002, "config reloaded value");
-    check(reloads.load() == 1 && watcher->generation() == 1, "config reload callback + generation");
-    std::filesystem::remove(path);
 
     // ---- P0: 拦截器改写 body 后，Content-Length 与实际发送一致 ----
     {

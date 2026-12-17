@@ -136,10 +136,11 @@ struct TransparentStringHash {
     // NaN / inf 直接排除
     if (!std::isfinite(v)) return false;
 
-    // long long 的范围。2^63 本身不能被表示，上界用近似值。
-    constexpr double kMin = -9.2233720368547758e18;  // LLONG_MIN
-    constexpr double kMax =  9.2233720368547758e18;  // LLONG_MAX
-    if (v < kMin || v > kMax) return false;
+    // long long 的范围。kMax = 2^63（不是 LLONG_MAX，但 double 只能近似到 2^63），
+    // 因此上界必须开区间：v == kMax 时 static_cast 是 UB。
+    constexpr double kMin = -9223372036854775808.0;  // LLONG_MIN，精确
+    constexpr double kMax =  9223372036854775808.0;  // 2^63，开区间上界
+    if (v < kMin || v >= kMax) return false;
 
     out = static_cast<long long>(v);
     return true;
@@ -162,8 +163,8 @@ struct TransparentStringHash {
 // ===========================================================================
 [[nodiscard]] inline long long double_to_ll_sat(double v) noexcept {
     if (std::isnan(v)) return 0;
-    if (v >= 9.2233720368547758e18) return LLONG_MAX;   // LLONG_MAX
-    if (v <= -9.2233720368547758e18) return LLONG_MIN;  // LLONG_MIN
+    if (v >= 9223372036854775808.0) return LLONG_MAX;   // 2^63
+    if (v <= -9223372036854775808.0) return LLONG_MIN;  // LLONG_MIN
     return static_cast<long long>(v);
 }
 

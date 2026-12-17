@@ -1,5 +1,5 @@
 // ===========================================================================
-// middleware_features.cpp —— #1/#2/#4/#5/#6 功能演示
+// middleware_features.cpp —— #1/#2/#4/#5 功能演示
 //
 //   cmake --build build --target middleware_features
 //   ./build/middleware_features.exe
@@ -9,7 +9,6 @@
 //   * X-Request-ID 透传 / 自动生成
 //   * JWT HS256 签发/校验 + Bearer 角色中间件 + 签名 Cookie
 //   * Client 拦截器（注入头 / 记录响应）+ 显式 no_timeout()
-//   * config::watch_file 配置热更新
 // ===========================================================================
 #include "mws.hpp"
 #include "mws_client.hpp"
@@ -18,8 +17,6 @@
 
 #include <chrono>
 #include <cstdio>
-#include <filesystem>
-#include <fstream>
 #include <string>
 #include <thread>
 
@@ -75,25 +72,6 @@ int main() {
                     metrics->quantile("/hello", "GET", 0.90),
                     metrics->quantile("/hello", "GET", 0.99));
     }
-
-    // ---- #6 配置热更新 ----
-    // 生产环境建议在 watcher 回调中只做校验/日志，真正的重建/重启由主循环协调。
-    const std::string path = "mws_watch_demo.toml";
-    {
-        std::ofstream f(path);
-        f << "port = 18180\n";
-    }
-    auto watcher = config::watch_file(path, [](const config::Config& cfg) {
-        std::printf("[watch] port=%d\n", cfg.get_int("port", 0));
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds{50});
-    {
-        std::ofstream f(path);
-        f << "port = 18181\n";
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds{400});
-    watcher->poll();
-    std::filesystem::remove(path);
 
     srv.stop();
     th.join();

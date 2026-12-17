@@ -231,7 +231,7 @@ cli.deflate_active();     // 服务端是否同意
 P50/P90/P99（通过 `MetricsRegistry::quantile()`）、in-flight gauge、请求/响应字节数。
 
 同时补齐了 Request ID 透传、JWT HS256 / 签名 Cookie / Basic / 角色校验、
-Client 拦截器链、配置 `watch_file` 热更新；详见 README 和
+Client 拦截器链；详见 README 和
 `examples/middleware_features.cpp`。
 
 ---

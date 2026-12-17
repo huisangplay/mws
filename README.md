@@ -2854,24 +2854,6 @@ bool dbg = mws::env::get_bool("DEBUG", false);
 
 ---
 
-## 八·六·一、配置热更新（`watch_file`）
-
-```cpp
-#include "mws_config.hpp"
-
-auto watcher = mws::config::watch_file("app.toml", [](const mws::config::Config& cfg) {
-    // 更新运行期状态（回调在调用 poll() 的线程执行）
-});
-watcher->start();                      // 后台线程自动轮询
-// 或主线程定期调用 watcher->poll();   // 不需要额外线程
-
-auto cfg = watcher->current();         // 线程安全读取最新配置
-auto gen = watcher->generation();      // 每次成功 reload +1
-```
-
-文件变化后经过 100ms debounce 才读取，避免读到写入中的半截文件；
-解析失败时保留旧配置并触发 `on_error` 回调。`interval` / `debounce` 可自定义。
-
 ## 九、构建
 
 ```bash

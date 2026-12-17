@@ -1144,25 +1144,6 @@ inline void ratelimit_ok(Res& res, const ratelimit::Result& r) {
 template <typename S, typename KeyFn>
 void rate_limit(S& srv, std::shared_ptr<ratelimit::Limiter> limiter,
                 KeyFn key_fn, int status_code = 429) {
-    // ---- 自动 GC ----
-    //
-    // 内存限流器会为每个 key（每个 IP）留一条记录，必须定期清理
-    // limiter->gc()。自定义限流器（如 Redis 版）的 gc() 是空实现。
-    // 线程用 weak_ptr 探测 limiter，limiter 释放后自行退出。
-    //
-    // 第一次 GC 在 30 秒后（不是 60 秒）：短命进程（测试 / CI）
-    // 根本活不到 60 秒，30 秒是折中。
-    std::weak_ptr<ratelimit::Limiter> weak = limiter;
-    std::thread gc_thread([weak]() {
-        for (;;) {
-            std::this_thread::sleep_for(std::chrono::seconds(30));
-            auto l = weak.lock();
-            if (!l) break;          // 限流器已经没了 -> 退出
-            l->gc(std::chrono::seconds(300));
-        }
-    });
-    gc_thread.detach();
-
     srv.use(
         [limiter, key_fn, status_code](const Req& req, Res& res, const Next& next) {
             std::string key(key_fn(req));

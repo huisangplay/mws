@@ -42,10 +42,6 @@ int main(){
  // 8: future async
  { auto fut=cli.get_async("/hello"); auto r=fut.get(); check(r&&r->status==200&&r->body=="hi","item8 get_async"); }
  { auto fut=cli.post_async("/echo","abc","text/plain"); auto r=fut.get(); check(r&&r->body=="abc","item8 post_async"); }
- // 8: callback async
- { std::atomic<bool> done{false}; std::string body; cli.get_async("/hello",{},{},[&](std::optional<ClientResponse> r){ if(r) body=r->body; done=true; });
-   for(int i=0;i<100&&!done.load();++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-   check(done.load()&&body=="hi","item8 callback get_async"); }
  // 10: socket hook fired
  check(sock_calls.load()>0,"item10 socket_option hook fired",std::to_string(sock_calls.load()));
 

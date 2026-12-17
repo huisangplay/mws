@@ -454,6 +454,17 @@ inline void write_range_not_satisfiable(ResPtr* res, uintmax_t total_size) {
         }()}});
 }
 
+// CRLF 注入防护：HTTP 头名/值中不允许出现 CR、LF 或 NUL。
+// cookie() 内部已有类似校验，但 set_header()/add_header()/type() 是通用入口，
+// 用户传入的 Origin、Location、trace id 等都可能来自请求，必须统一拦截。
+inline bool header_field_has_control(std::string_view v) noexcept {
+    return v.find_first_of("\r\n\0", 0, 3) != std::string_view::npos;
+}
+inline bool header_name_has_control(std::string_view v) noexcept {
+    return v.empty() || header_field_has_control(v) ||
+           v.find(':') != std::string_view::npos;
+}
+
 }  // namespace detail
 
 // 前置声明：Res 的异步接口需要一个线程池指针
@@ -1308,13 +1319,13 @@ struct SseProbeEntry {
 //       sse->send("hello");
 //       sse->comment("keep-alive");
 //
-//       std::thread([sse]() mutable {
+//       auto worker = srv.pool().submit([sse]() mutable {
 //           for (int i = 0; i < 10 && !sse->closed(); ++i) {
 //               std::this_thread::sleep_for(std::chrono::seconds(1));
 //               sse->send("tick " + std::to_string(i));
 //           }
 //           sse->done();
-//       }).detach();
+//       });
 //   });
 //
 // 线程安全：
@@ -2195,6 +2206,10 @@ class Res {
     // 多线程访问，所以用 write_mtx_（和 write() 同一把锁）保护，
     // 且只在 detached_ 时才真正加锁。锁内不碰 header_index_，无环路。
     Res& set_header(std::string_view key, std::string_view value) {
+        if (detail::header_name_has_control(key) ||
+            detail::header_field_has_control(value)) {
+            return *this;
+        }
         std::unique_lock<std::recursive_mutex> lk(*write_mtx_, std::defer_lock);
         if (detached_.load(std::memory_order_acquire)) {
             lk.lock();
@@ -2276,6 +2291,10 @@ class Res {
     //   用 header() 发多个 Set-Cookie 的话，前一个会被后一个覆盖掉 ——
     //   cookie 就丢了。add_header() 解决这个。
     Res& add_header(std::string_view key, std::string_view value) {
+        if (detail::header_name_has_control(key) ||
+            detail::header_field_has_control(value)) {
+            return *this;
+        }
         // 跨线程保护（见 set_header 的说明）。
         std::unique_lock<std::recursive_mutex> lk(*write_mtx_, std::defer_lock);
         if (detached_.load(std::memory_order_acquire)) {
@@ -3757,6 +3776,7 @@ private:
     // 所以：字符串字面量（mime::TEXT 这种 constexpr）直接存 view；
     // 其他情况拷贝到 owned_mime_ 里，让 view 指向它。
     void set_mime(std::string_view m) {
+        if (detail::header_field_has_control(m)) return;
         // 常见情况：静态字面量（长度小且以 ';' 或已知的 MIME 结尾），
         // 直接存 view 即可（调用方保证生命周期，比如 mime::TEXT）。
         // 但我们无法区分「字面量」和「临时对象」，

@@ -446,8 +446,11 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
     out.reserve(24);
     detail::put_civil_datetime(out, c);
     out += '.';
-    detail::put2(out, static_cast<int>(ms / 10));
-    detail::put2(out, static_cast<int>(ms % 10));
+    // 3 位毫秒（%03d），不是两个 put2() 拼出的 4 位。
+    const int ms_int = static_cast<int>(ms);
+    out += static_cast<char>('0' + (ms_int / 100) % 10);
+    out += static_cast<char>('0' + (ms_int / 10) % 10);
+    out += static_cast<char>('0' + ms_int % 10);
     out += 'Z';
     return out;
 }
@@ -677,9 +680,9 @@ inline std::optional<int> month_from_name(std::string_view s) noexcept {
     // 换算成毫秒（Duration 的基准单位）
     total *= 1000.0;
 
-    // 溢出检查：double -> int64
-    constexpr double kMax = 9.2233720368547758e18;  // 2^63
-    if (total > kMax || total < -kMax) return std::nullopt;
+    // 溢出检查：double -> int64 必须使用开区间，值等于 2^63 时转换是 UB。
+    constexpr double kMax = 9223372036854775808.0;  // 2^63，开区间上界
+    if (!(total >= -kMax && total < kMax)) return std::nullopt;
 
     return Duration{static_cast<int64_t>(total)};
 }

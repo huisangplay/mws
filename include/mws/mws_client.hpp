@@ -1247,9 +1247,6 @@ public:
     // ---- 异步 API（item 8）----
     // 同步阻塞的 get/post 等不会变。*_async 在后台线程用一份配置克隆执行，
     // 调用线程立即返回；future 的结果与同步版完全一致（失败=nullopt）。
-    // 注意：不要在 async_future 析构时阻塞太久——std::async 的 future 析构会等待，
-    // 需要立即返回的场景请用回调重载（内部 detach 线程后不管）。
-    using AsyncCallback = std::function<void(std::optional<ClientResponse>)>;
     [[nodiscard]] std::future<std::optional<ClientResponse>> request_async(
         std::string method, std::string path, std::string body = "",
         std::map<std::string, std::string> headers = {}, std::string content_type = "",
@@ -1301,28 +1298,6 @@ public:
             return c.head(std::move(p), std::move(h), std::move(a));
         });
     }
-    // 回调版（fire-and-forget，后台线程完成后调用 cb；cb 为空则等同丢弃结果）
-    void request_async(std::string method, std::string path, std::string body,
-                       std::map<std::string, std::string> headers, std::string content_type,
-                       AuthInfo auth, AsyncCallback cb) {
-        async_cb([m = std::move(method), p = std::move(path), b = std::move(body),
-                  h = std::move(headers), ct = std::move(content_type), a = std::move(auth)](Client& c) mutable {
-            return c.request(std::move(m), std::move(p), std::move(b), std::move(h), std::move(ct), std::move(a));
-        }, std::move(cb));
-    }
-    void get_async(std::string path, std::map<std::string, std::string> headers, AuthInfo auth, AsyncCallback cb) {
-        async_cb([p = std::move(path), h = std::move(headers), a = std::move(auth)](Client& c) mutable {
-            return c.get(std::move(p), std::move(h), std::move(a));
-        }, std::move(cb));
-    }
-    void post_async(std::string path, std::string body, std::string content_type,
-                    std::map<std::string, std::string> headers, AuthInfo auth, AsyncCallback cb) {
-        async_cb([p = std::move(path), b = std::move(body), ct = std::move(content_type),
-                  h = std::move(headers), a = std::move(auth)](Client& c) mutable {
-            return c.post(std::move(p), std::move(b), std::move(ct), std::move(h), std::move(a));
-        }, std::move(cb));
-    }
-
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
@@ -2283,15 +2258,6 @@ private:
             return fn(*c);
         });
     }
-    template <typename Fn>
-    void async_cb(Fn fn, AsyncCallback cb) const {
-        auto cloned = clone_for_async();
-        std::thread([c = std::move(cloned), fn = std::move(fn), cb = std::move(cb)]() mutable {
-            auto r = fn(*c);
-            if (cb) cb(std::move(r));
-        }).detach();
-    }
-
     // ---- 内容解码 ----
     //
     // 真正的实现放在 mws_decompress.hpp 里（客户端和服务端共用）。
