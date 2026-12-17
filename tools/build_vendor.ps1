@@ -33,6 +33,9 @@ $deps = @(
   @{ name = "usockets";    repo = "https://github.com/uNetworking/uSockets.git";    tag = "v0.8.8" }
   @{ name = "uwebsockets"; repo = "https://github.com/uNetworking/uWebSockets.git"; tag = "v20.81.0" }
   @{ name = "zlib";        repo = "https://github.com/madler/zlib.git";             tag = "v1.3.1" }
+  @{ name = "zlib-ng";     repo = "https://github.com/zlib-ng/zlib-ng.git";         tag = "2.3.3" }
+  @{ name = "curl";        repo = "https://github.com/curl/curl.git";              tag = "curl-8_24_0" }
+  @{ name = "tomlplusplus"; repo = "https://github.com/marzer/tomlplusplus.git";   tag = "v3.5.1" }
   @{ name = "brotli";      repo = "https://github.com/google/brotli.git";          tag = "v1.1.0" }
   @{ name = "zstd";        repo = "https://github.com/facebook/zstd.git";          tag = "v1.5.7" }
   @{ name = "libuv";       repo = "https://github.com/libuv/libuv.git";            tag = "v1.51.0" }
@@ -87,10 +90,13 @@ try {
     -DFETCHCONTENT_SOURCE_DIR_USOCKETS="$depsDir\usockets-src" `
     -DFETCHCONTENT_SOURCE_DIR_UWEBSOCKETS="$depsDir\uwebsockets-src" `
     -DFETCHCONTENT_SOURCE_DIR_ZLIB="$depsDir\zlib-src" `
+    -DFETCHCONTENT_SOURCE_DIR_ZLIB_NG="$depsDir\zlib-ng-src" `
+    -DFETCHCONTENT_SOURCE_DIR_CURL="$depsDir\curl-src" `
+    -DFETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS="$depsDir\tomlplusplus-src" `
     -DFETCHCONTENT_FULLY_DISCONNECTED=OFF `
     ..\..\CMakeLists.txt 2>&1 | Out-Null
 
-  cmake --build . --target uSockets zlibstatic uv_a brotlienc brotlidec brotlicommon 2>&1 | Out-Null
+  cmake --build . --target uSockets zlibstatic uv_a libcurl_static tomlplusplus_static brotlienc brotlidec brotlicommon 2>&1 | Out-Null
   if (TARGET -ne $null) { }
 } finally {
   Pop-Location
@@ -102,13 +108,18 @@ try {
 Write-Host "[3/4] 收集头文件 ..."
 
 New-Item -ItemType Directory -Force -Path $vInc, $vLib | Out-Null
-foreach ($sub in @("uWebSockets", "uSockets", "zlib", "brotli", "zstd", "libuv")) {
+foreach ($sub in @("uWebSockets", "uSockets", "zlib", "zlib-ng", "curl", "toml++", "brotli", "zstd", "libuv")) {
   New-Item -ItemType Directory -Force -Path (Join-Path $vInc $sub) | Out-Null
 }
 
 Copy-Item "$depsDir\uwebsockets-src\src\*.h"  "$vInc\uWebSockets\" -Force
 Copy-Item "$depsDir\usockets-src\src\libusockets.h" "$vInc\uSockets\" -Force
 Copy-Item "$depsDir\zlib-src\*.h"             "$vInc\zlib\" -Force
+Copy-Item "$depsDir\curl-src\include\curl\*.h" "$vInc\curl\" -Force
+Copy-Item "$depsDir\tomlplusplus-src\include\toml++\*.hpp" "$vInc\toml++\" -Force
+Copy-Item "$depsDir\tomlplusplus-src\include\toml++\*.h" "$vInc\toml++\" -Force -ErrorAction SilentlyContinue
+Copy-Item "$depsDir\tomlplusplus-src\include\toml++\impl\*.hpp" "$vInc\toml++\impl\" -Force
+Copy-Item "$depsDir\tomlplusplus-src\include\toml++\impl\*.inl" "$vInc\toml++\impl\" -Force
 Copy-Item "$depsDir\brotli-src\c\include\brotli\*.h" "$vInc\brotli\" -Force
 Copy-Item "$depsDir\zstd-src\lib\zstd.h"      "$vInc\zstd\" -Force
 Copy-Item "$depsDir\zstd-src\lib\zstd_errors.h" "$vInc\zstd\" -Force -ErrorAction SilentlyContinue
@@ -118,6 +129,10 @@ Copy-Item "$depsDir\libuv-src\include\uv\*.h"  "$vInc\libuv\" -Force
 # zconf.h 是 CMake 生成的，源码树里没有
 $zconf = Get-ChildItem "$depsDir\zlib-build\zconf.h" -ErrorAction SilentlyContinue
 if ($zconf) { Copy-Item $zconf.FullName "$vInc\zlib\" -Force }
+foreach ($h in @('zlib.h','zconf.h','zlib_name_mangling.h')) {
+  $generated = Get-ChildItem "$depsDir\zlib-ng-build\$h" -ErrorAction SilentlyContinue
+  if ($generated) { Copy-Item $generated.FullName "$vInc\zlib-ng\" -Force }
+}
 
 # ---------------------------------------------------------------------------
 # 4. 收集静态库
@@ -128,6 +143,9 @@ $libs = @{
   "libuSockets.a"     = @("$fetchBuild\libuSockets.a", "$depsDir\usockets-build\libuSockets.a")
   "libuv.a"           = @("$depsDir\libuv-build\libuv.a")
   "libzlibstatic.a"   = @("$depsDir\zlib-build\libzlibstatic.a")
+  "libzlibng.a"       = @("$depsDir\zlib-ng-build\libz.a")
+  "libcurl.a"         = @("$fetchBuild\lib\libcurl.a", "$depsDir\curl-build\lib\libcurl.a")
+  "libtomlplusplus.a" = @("$depsDir\tomlplusplus-build\libtomlplusplus.a", "$fetchBuild\libtomlplusplus.a")
   "libbrotlicommon.a" = @("$depsDir\brotli-build\libbrotlicommon.a")
   "libbrotlidec.a"    = @("$depsDir\brotli-build\libbrotlidec.a")
   "libbrotlienc.a"    = @("$depsDir\brotli-build\libbrotlienc.a")

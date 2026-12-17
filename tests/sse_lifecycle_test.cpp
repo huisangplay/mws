@@ -115,6 +115,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // libcurl 的低速超时按整秒计：timeout < 1000ms 会被算成 1s，
+    // 所以让等待窗口略大于客户端的 800ms 超时，避免并发运行时偶发卡住。
+    constexpr int kClientWaitMs = 1200;
+
     // =====================================================================
     SECTION("1. handler 返回后 Res 销毁，SSE 仍能广播（write_mtx_ 悬垂回归）");
     //
@@ -176,7 +180,7 @@ int main(int argc, char** argv) {
             std::atomic<bool> ready{false};
             std::thread t([&] {
                 Client c(base);
-                c.timeout(std::chrono::milliseconds(800));
+                c.timeout(std::chrono::milliseconds(kClientWaitMs));
                 // 响应本身不是断言目标，显式丢弃。
                 (void)c.stream_sse("/events/gone" + std::to_string(round),
                              [](std::string_view, std::string_view) {
@@ -195,11 +199,14 @@ int main(int argc, char** argv) {
             }
 
             // 客户端线程会因为超时而断开连接。
-            // 同时主线程不停地广播 —— 不断撞「断开」那个窗口。
+            // 同时定期广播 —— 保留断开/写交叉窗口，但不把读循环饿死。
+            // 这个用例是竞态冒烟测试，不是压力测试；广播过密会让
+            // libcurl 的低速超时迟迟不触发，并发运行时偶发挂死。
             std::atomic<bool> stop{false};
             std::thread broadcaster([&] {
                 while (!stop.load()) {
                     (void)g_hub->broadcast("race", "x");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 }
             });
 
@@ -222,7 +229,7 @@ int main(int argc, char** argv) {
             std::atomic<bool> ready{false};
             std::thread t([&] {
                 Client c(base);
-                c.timeout(std::chrono::milliseconds(300));
+                c.timeout(std::chrono::milliseconds(kClientWaitMs));
                 // 响应本身不是断言目标，显式丢弃。
                 (void)c.stream_sse("/events/leaky",
                              [](std::string_view, std::string_view) {
@@ -245,7 +252,7 @@ int main(int argc, char** argv) {
         }
 
         // 客户端超时断开 -> 服务端 onAborted -> 摘除订阅者
-        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        std::this_thread::sleep_for(std::chrono::milliseconds(kClientWaitMs + 200));
         int after = static_cast<int>(g_hub->total_subscribers());
         std::printf("     断开前 %d, 断开后 %d\n", before, after);
         CHECK(after < before, "断开后订阅者被摘除（没有泄漏）");
@@ -259,7 +266,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 8; ++i) {
             threads.emplace_back([&, i] {
                 Client c(base);
-                c.timeout(std::chrono::milliseconds(500 + i * 60));
+                c.timeout(std::chrono::milliseconds(kClientWaitMs + i * 60));
                 // 响应本身不是断言目标（断言的是并发连接数），显式丢弃。
                 (void)c.stream_sse("/events/multi",
                              [](std::string_view, std::string_view) {
@@ -277,7 +284,7 @@ int main(int argc, char** argv) {
         for (auto& th : threads) {
             if (th.joinable()) th.join();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::this_thread::sleep_for(std::chrono::milliseconds(kClientWaitMs));
         g_hub->close_all();
         CHECK(true, "多订阅者同时断开没有崩溃");
     }

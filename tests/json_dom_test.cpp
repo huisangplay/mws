@@ -4,6 +4,8 @@
 #include "mws_json.hpp"
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <string>
 #include <vector>
@@ -201,6 +203,42 @@ static void test_generic_assign() {
     CHECK_EQ(result.value("b", false), true, "bool 赋值");
 }
 
+struct FileRecord { int id; std::string name; };
+
+static void test_file_io() {
+    std::printf("[文件读写]\n");
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "mws_json_file_test";
+    fs::create_directories(dir);
+    fs::path path = dir / "record.json";
+    FileRecord value{42, "mws"};
+    std::string error;
+
+    CHECK(mws::json::to_file(path.string(), value, 2, &error), "to_file 成功");
+    CHECK(error.empty(), "to_file 无错误信息");
+    auto loaded = mws::json::from_file<FileRecord>(path.string(), &error);
+    CHECK(loaded.has_value(), "from_file 成功");
+    if (loaded) {
+        CHECK_EQ(loaded->id, 42, "from_file id");
+        CHECK_EQ(loaded->name, std::string("mws"), "from_file name");
+    }
+    auto dom = mws::json::parse_file(path.string(), &error);
+    CHECK(dom.has_value(), "parse_file 成功");
+    if (dom) CHECK_EQ(dom->value("name", std::string()), std::string("mws"), "parse_file DOM");
+
+    { std::ofstream f(path, std::ios::binary | std::ios::trunc); f << "\xEF\xBB\xBF" << "{\"id\":1,\"name\":\"bom\"}"; }
+    auto bom = mws::json::from_file<FileRecord>(path.string(), &error);
+    CHECK(bom.has_value() && bom->name == "bom", "识别 UTF-8 BOM");
+    auto bom_dom = mws::json::from_file<JsonValue>(path.string(), &error);
+    CHECK(bom_dom.has_value() && bom_dom->value("name", std::string()) == "bom",
+          "from_file<JsonValue> 返回 DOM");
+
+    error.clear();
+    CHECK(!mws::json::parse_file((dir / "missing.json").string(), &error).has_value(), "文件不存在返回 nullopt");
+    CHECK(!error.empty(), "文件不存在填充错误信息");
+    fs::remove_all(dir);
+}
+
 int main() {
     std::printf("=== mws::json 测试 ===\n");
     test_write();
@@ -208,6 +246,7 @@ int main() {
     test_dump();
     test_typed();
     test_generic_assign();
+    test_file_io();
 
     if (g_fail == 0) {
         std::printf("\n全部通过\n");

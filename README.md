@@ -19,14 +19,14 @@
 
 ```
 cpp_web_demo/
-├── include/mws/      ← 22 个公开头文件（对外 API）
+├── include/mws/      ← 24 个公开头文件（对外 API）
 ├── include/logger.hpp ← 自研日志库（框架不依赖，可选）
 ├── vendor/           ← 本地化依赖（头文件 + 预编译静态库）—— 离线构建用
-├── tests/            ← 70 个测试源文件（ctest 共注册 58 项，含 1 个文档自检；另有 tests/release/ 发布冒烟测试）
+├── tests/            ← 70 个已跟踪测试源文件 + 2 个诊断辅助文件（ctest 共注册 58 项，含 1 个文档自检；另有 tests/release/ 发布冒烟测试）
 │   └── release/      ← 发布产物的冒烟测试（只用 build/release/ 编译）
-├── examples/         ← 3 个演示程序
+├── examples/         ← 4 个演示程序
 ├── tools/            ← 辅助脚本（压测 / WS 客户端 / vendor 重建 / 发布打包 / include guard）
-├── public/           ← 静态资源（演示用）
+├── public/           ← 演示程序运行时生成的静态文件（.gitignore 已忽略，可删除）
 ├── CMakeLists.txt
 └── run_tests.ps1     ← 回归测试脚本
 ```
@@ -37,6 +37,8 @@ cpp_web_demo/
 
 | 文件 | 内容 | 依赖 |
 |---|---|---|
+| `mws_crypto.hpp` | HMAC / PBKDF2 / 安全比较等加密工具 | 内部（`mws_middleware.hpp` 认证工具已内建） |
+| `mws_static_bridge.hpp` | toml++ 静态库桥接（可选独立使用） | 内部（源码静态库已内建） |
 | `mws.hpp` | 核心：`Server` / `Req` / `Res` / 路由 / 中间件 / 切面 | 服务端必需 |
 | `mws_client.hpp` | HTTP 客户端：`Client` / `ConnectionPool` / 流式 / 压缩 / 重试 / 代理 | 客户端时 include |
 | `mws_client.hpp` 里的 `mws::http` | HTTP 协议辅助函数（cookie 匹配 / URL 解析 / Location 解析）—— 公开可复用 | 客户端时 include |
@@ -372,6 +374,10 @@ res.text("plain");
 res.html("<h1>hi</h1>");
 res.json(my_struct);          // C++26 反射自动序列化
 res.bytes(data, "application/octet-stream");
+
+// 文件响应（失败返回 false，不会尝试发送空响应）
+if (!res.download("./reports/report.pdf", "report.pdf")) return;
+if (!res.json_file("./data/config.json")) return;
 
 // ---- 统一响应格式（envelope）----
 //
@@ -1154,6 +1160,63 @@ files.serve(srv, "/static");       // /static/app.js 对应 ./public/app.js
 `serve()` 为非根前缀注册独立路由（`prefix + "/*"`），前缀外请求由 handler
 自己回 404，**多个 StaticFiles 可以共存**，各自管理自己的前缀。
 
+### Prometheus / OpenMetrics 指标
+
+```cpp
+#include "mws_middleware.hpp"
+
+auto metrics = mws::mw::prometheus(srv);   // 采集全部请求 + 注册 /metrics
+
+double p99 = metrics->quantile("/api/hello", "GET", 0.99);
+```
+
+指标：`mws_http_requests_total{route,method,status}`、
+`mws_http_request_duration_seconds_bucket{route,method,le}`、
+`mws_http_requests_in_flight`、`mws_http_request_bytes_total`、
+`mws_http_response_bytes_total`。`le` bucket 默认 5ms~5s。
+
+默认用路由模板（如 `/users/:id`）作为 `route` label，避免把动态 path 当 label
+导致时间序列爆炸。只有显式开启 `MetricsOptions::use_path_label` 才用原始 path。
+`mws_http_response_bytes_total` 统计的是真实写出的响应字节（含 `res.write()`）。
+
+### Request ID / Trace ID
+
+```cpp
+srv.use(mws::mw::request_id());
+srv.get("/x", [](const mws::Req& req, mws::Res&) {
+    auto id = mws::mw::request_id_of(req);   // 优先 X-Request-ID，其次 X-Trace-ID
+});
+```
+
+默认把客户端传入的 ID 回写到响应 `X-Request-ID`；非法/缺失 ID 会生成 16 位 hex。
+可以把 `id` 写进业务日志，作为全链路追踪的关联键。
+
+### 认证工具包（JWT / 签名 Cookie / Basic / Role）
+
+```cpp
+#include "mws_middleware.hpp"
+
+const std::string secret = "replace-with-at-least-32-random-bytes";
+
+// 签名 Cookie：<payload>.<base64url(HMAC-SHA256)>
+auto value = mws::mw::auth::sign_cookie("user:42", secret);
+if (auto payload = mws::mw::auth::verify_cookie(value, secret)) { /* ... */ }
+
+// JWT HS256（带 exp）
+mws::json::JsonValue claims = mws::json::JsonValue::make_object();
+claims["sub"] = std::string_view("alice");
+claims["role"] = std::string_view("admin");
+auto token = mws::mw::auth::jwt_sign(claims, secret, std::chrono::hours{1});
+if (auto verified = mws::mw::auth::jwt_verify(token, secret)) { /* ... */ }
+
+// Basic 认证 / Bearer JWT + 角色校验
+srv.use("/admin", mws::mw::auth::basic_auth({{"admin", "pass"}}));
+srv.use("/api", mws::mw::auth::require_roles({"admin"}, secret));
+```
+
+JWT `role` claim 支持字符串或字符串数组。`require_roles` 默认满足任一角色即可；
+第三个参数传 `false` 改为「全部角色都要满足」。HMAC 校验使用常量时间比较。
+
 ---
 
 ## 六·八、优雅退出（`mws_signal.hpp`）
@@ -1510,7 +1573,6 @@ if (r) {
     r->is_json();
     r->text();                     // body 的 string_view
     r->json<User>();               // 反序列化（失败返回 nullopt）
-    r->parse_json<User>();         // 反序列化（失败抛异常）
 }
 ```
 
@@ -1558,11 +1620,42 @@ cli.follow_redirects(5);                 // 最多跟随 5 次 3xx（0 = 不跟�
 > `timeout()` 是**每次底层 HTTP 往返**的超时预算；重试、跟随重定向会重新开始预算。
 > 重试退避时间另计，因此整次调用可能超过设置时长，不能将它当作跨重试/重定向的总期限。
 
+默认 `timeout=30s`、`connect_timeout=10s`（fail-closed）。确实需要等待无限长时显式关闭：
+
+```cpp
+cli.no_timeout();                  // timeout / connect_timeout 都置 0
+cli.timeout(std::chrono::seconds{30});  // 之后也可以重新打开
+```
+
+### Client 拦截器（客户端 AOP）
+
+```cpp
+cli.use([](mws::ClientRequest& r) {
+    r.headers["x-trace-id"] = "trace-id";
+    return true;               // false = 取消本次请求，返回 status=0
+});
+cli.use([](const mws::ClientRequest& r, mws::ClientResponse& res) {
+    std::printf("%s -> %d\n", r.url.c_str(), res.status);
+});
+```
+
+`on_request` 按注册顺序执行，可以改 `method/path/body/headers`；`on_response`
+在一次真实 HTTP 往返后执行。异步调用和连接池会继承拦截器。
+
 ### 7.1·二、GET 的几个变体
 
 ```cpp
 // GET + 自动解析 JSON（失败返回 nullopt）
 auto user = cli.get_json<User>("/users/1");
+
+// POST JSON + 自动解析响应（失败返回 nullopt）
+auto created = cli.post_json_as<CreateUserRequest, User>("/users", {
+    .name = "alice",
+});
+
+// 上传文件 / 下载文件
+cli.post_file("/upload", "/path/to/file.txt");
+cli.download("/report", "/path/to/report.pdf");
 
 // 表单提交
 auto r = cli.post_form("/login", {
@@ -1689,11 +1782,12 @@ cli.retry(3, std::chrono::milliseconds(100));   // 3 次，100ms 起指数退避
 |---|---|
 | `GET` / `HEAD` / `OPTIONS` / `PUT` / `DELETE` / `TRACE` + `429` / `502` / `503` / `504` | ✅ |
 | `POST` / `PATCH` 的 HTTP 状态重试 | ❌ |
-| 连接失败 / 超时（传输层错误） | ✅，但请求可能已到达服务端，`POST` 也可能重复 |
+| 连接失败 / 超时（传输层错误） | 幂等方法 ✅；`POST` / `PATCH` ❌（可能已送达，重试会重复写入） |
 
 退避是 `base * 2^(n-1)`，并带 **±25% jitter**。若 `Retry-After` 是正数秒数，
 直接采用该值（当前实现上限 60 秒），而不是再与退避取最大值；HTTP-date 格式目前不解析，无有效提示时才使用退避。
-自定义 `retry_policy` 可改变上述默认限制，但仍需自行承担非幂等请求重复执行的风险。
+如果确认目标接口具备业务幂等性，可显式打开 `cli.retry_non_idempotent_on_transport_error(true)`
+让 `POST` / `PATCH` 也参与传输错误重试；仍可用 `retry_policy` 完全自定义。
 
 精细控制用 `retry_policy`：
 
@@ -1889,7 +1983,8 @@ while (ws.connected()) {
 ws.close();
 ```
 
-支持 text / binary / ping / pong / close 帧，自动回应 ping。
+支持 text / binary / ping / pong / close 帧，自动回应 ping。收包队列有上限；
+写缓冲满时会挂起剩余帧并在 socket 可写时继续发送；析构会释放 loop / context。
 
 **子协议协商**（RFC 6455 §4.1）：
 
@@ -2390,11 +2485,17 @@ if (!dom) {
     return;
 }
 // 使用 *dom；不需要错误详情时可只传 body
+
+// 文件入口（BOM 自动处理，失败返回 nullopt / false）
+auto file_dom = mws::json::parse_file("config.json", &error);
+auto cfg_obj = mws::json::from_file<AppConfig>("config.json", &error);
+mws::json::to_file("config.json", cfg_obj, 2, &error);
 ```
 
 > `parse()` / `from_json<T>()` 的解析或类型错误仍抛 `std::runtime_error`，
 > 服务端调用时应捕获异常，避免逃出请求回调；`try_parse()` 只解析 DOM，
-> 不会替后续 `from_json<T>(*dom)` 捕获类型转换异常。
+> `Req::json<T>()` / `ClientResponse::json<T>()` / `json::from_file<T>()`
+> 才会同时捕获后续类型转换异常。
 > 客户端的 `ClientResponse::json<T>()` 则在失败时返回 `std::nullopt`。
 
 ---
@@ -2650,10 +2751,26 @@ if (!cfg.ok()) { /* ... */ }
 cfg.clear_errors();                        // 清空重来
 ```
 
+### 配置文件统一入口
+
+```cpp
+#include "mws_config.hpp"
+
+auto cfg = config::from_file("config.toml");   // .toml / .ini / .env / .json
+std::vector<ConfigError> errors;
+auto cfg_checked = config::from_file("config.json", &errors);
+if (!cfg_checked) {
+    for (const auto& e : errors) std::fprintf(stderr, "%s\n", e.message.c_str());
+}
+```
+
+`from_file()` 按扩展名分派，返回 `std::optional<Config>`；
+`from_json_file()` 单独解析 JSON 配置。JSON 文件支持 UTF-8 BOM。
+
 ### `.env` 文件
 
 ```cpp
-auto cfg = config::from_dotenv(".env");
+auto cfg = config::from_file(".env");
 ```
 
 支持的格式：
@@ -2671,7 +2788,7 @@ KEY=value # 行尾注释    # 引号外的 # 是注释
 ### INI 风格（带段落）
 
 ```cpp
-auto cfg = config::from_ini("config.ini");
+auto cfg = config::from_file("config.ini");
 ```
 
 ```ini
@@ -2737,6 +2854,24 @@ bool dbg = mws::env::get_bool("DEBUG", false);
 
 ---
 
+## 八·六·一、配置热更新（`watch_file`）
+
+```cpp
+#include "mws_config.hpp"
+
+auto watcher = mws::config::watch_file("app.toml", [](const mws::config::Config& cfg) {
+    // 更新运行期状态（回调在调用 poll() 的线程执行）
+});
+watcher->start();                      // 后台线程自动轮询
+// 或主线程定期调用 watcher->poll();   // 不需要额外线程
+
+auto cfg = watcher->current();         // 线程安全读取最新配置
+auto gen = watcher->generation();      // 每次成功 reload +1
+```
+
+文件变化后经过 100ms debounce 才读取，避免读到写入中的半截文件；
+解析失败时保留旧配置并触发 `on_error` 回调。`interval` / `debounce` 可自定义。
+
 ## 九、构建
 
 ```bash
@@ -2764,11 +2899,13 @@ cmake --build build
 |------|------|
 | `vendor/include/uWebSockets/` | uWebSockets 头文件（HTTP / WebSocket） |
 | `vendor/include/uSockets/` | uSockets 头文件（事件循环） |
-| `vendor/include/zlib/` | zlib 头文件 |
+| `vendor/include/zlib/` / `zlib-ng/` | zlib / zlib-ng 头文件 |
+| `vendor/include/curl/` | libcurl 头文件（HTTP 客户端） |
+| `vendor/include/toml++/` | toml++ 单头文件（TOML 配置） |
 | `vendor/include/libuv/` | libuv 头文件（Windows poll 后端） |
 | `vendor/include/brotli/` | brotli 头文件（`Content-Encoding: br`） |
 | `vendor/include/zstd/` | zstd 头文件（`Content-Encoding: zstd`） |
-| `vendor/lib/*.a` | 上面这些库的预编译静态库 |
+| `vendor/lib/*.a` | 上面这些库的预编译静态库（已加入版本控制） |
 
 依赖版本：
 
@@ -2776,6 +2913,9 @@ cmake --build build
 |------|------|
 | uSockets | v0.8.8 |
 | uWebSockets | v20.81.0 |
+| zlib-ng | 2.3.3 |
+| curl | 8.24.0 |
+| toml++ | 3.5.1 |
 | zlib | v1.3.1 |
 | libuv | v1.51.0 |
 | brotli | v1.1.0 |
@@ -2843,7 +2983,7 @@ target_compile_features(myapp PRIVATE cxx_std_26)
 target_include_directories(myapp PRIVATE mws_release/include)
 target_link_directories(myapp PRIVATE mws_release/lib)
 target_link_libraries(myapp PRIVATE mws
-    ws2_32 iphlpapi advapi32 userenv psapi dbghelp shell32 ole32 user32)
+    ws2_32 iphlpapi advapi32 userenv psapi dbghelp shell32 ole32 user32 crypt32 bcrypt)
 ```
 
 ```cpp
@@ -3023,8 +3163,9 @@ cd build
 一键全功能演示 + 自检：
 
 ```bash
-./mws_demo --selftest     # 28 项自检，覆盖服务端/客户端/WS/SSE/校验/约束/AOP
-./mws_demo                # 交互式启动（Ctrl+C 退出）
+./build/mws_demo.exe --selftest    # Windows（31 项自检，覆盖服务端/客户端/WS/SSE/校验/约束/AOP）
+./build/mws_demo --selftest        # Linux / macOS
+./build/mws_demo                   # 交互式启动（Ctrl+C 退出）
 ```
 
 ---
@@ -3036,10 +3177,10 @@ cd build
 | 限制 | 说明 |
 |---|---|
 | 无 HTTPS / HTTP/2 | 按需求明确不做，请用反代 |
-| 无 Cookie 签名 / Session | 应用层自行实现（cookie jar 只做存取，不做签名） |
+| Cookie 签名 / Session | 已内建 `auth::sign_cookie` / `verify_cookie` + JWT HS256 工具；完整 Session 存储仍需应用层实现 |
 | 无数据库层 | 按需求明确不做 |
 | 无模板引擎 | 应用层自行选择 |
-| 无内建 Prometheus 指标 | 需要的话可以自己在 `srv.after` 里埋点 |
+| Prometheus 指标 | 已内建 `mw::prometheus(srv)`，支持 counter/gauge/histogram 与 P50/P90/P99 分位数 |
 | `Res::sse()` 的 session 不能活得比 socket 久 | 客户端断开后会自动置位，务必检查 `closed()` |
 | C++26 反射**不是必需的** | 编译器不支持反射（或没加 `-freflection`）时，用 ADL 自由函数 `serialize()` / `from_json()` 即可 —— 功能完全等价，见 [八、C++26 反射 JSON](#八c26-反射-json)。JSON 的其他能力（DOM、解析、压缩）**不受影响** |
 | `std::println` 在 MinGW 上要额外链接 `libstdc++exp` | CMake 已自动检测并链接。但如果你的项目**不用** CMake，需要手动加 `-lstdc++exp`。GCC/Linux 不需要。框架**内部**不使用 `std::println`（logger 用零分配的 `std::format` / 手写实现），只有示例程序用 |

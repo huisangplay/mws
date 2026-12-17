@@ -229,12 +229,9 @@ int main() {
         auto res = cli.get("/json");
         check(res.has_value(), "GET /json 有响应");
         if (res) {
-            try {
-                User u = res->parse_json<User>();
-                check(u.name == "bob" && u.age == 42, "JSON 反射反序列化");
-            } catch (const std::exception& e) {
-                check(false, "JSON 反射反序列化", e.what());
-            }
+            auto u = res->json<User>();
+            check(u.has_value() && u->name == "bob" && u->age == 42,
+                  "JSON 反射反序列化");
         }
     }
 

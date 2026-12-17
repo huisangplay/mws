@@ -727,6 +727,8 @@ public:
     // 所以 req.header("X-Request-Id") 和 req.header("x-request-id")
     // 都能取到，省得每次都自己记得写小写。
     //
+    // 读取请求头（大小写不敏感，找不到返回空）
+    //
     // 实现：uWS 的 getHeader 只认小写，这里先归一化再查。
     // 归一化用栈缓冲 —— 头名都很短，不值得为此堆分配。
     [[nodiscard]] std::string_view header(std::string_view name) const {
@@ -735,13 +737,6 @@ public:
             return r_->getHeader(detail::to_lower_into(name, buf));
         }
         return r_->getHeader(detail::to_lower(name));
-    }
-
-    // 读取请求头（header(name) 的转发）
-    //
-    // 和 Res::get_header() 命名对称 —— 读头统一用 get_header()。
-    [[nodiscard]] std::string_view get_header(std::string_view name) const {
-        return header(name);
     }
 
     [[nodiscard]] bool has_header(std::string_view name) const {
@@ -918,8 +913,32 @@ public:
     // 内部：设置完整 body（流式路由退化成 buffered 模式时用）
     void set_body(std::string b) const { body_ = std::move(b); }
 
-    // 内部：读取完整 body
     const std::string& body() const { return body_; }
+
+    // 把请求体直接反序列化成 T；失败返回 nullopt，不抛异常。
+template <typename T>
+[[nodiscard]] inline std::optional<T> json(std::string* error = nullptr) const {
+    auto dom = json_value(error);
+    if (!dom) return std::nullopt;
+    try {
+        if constexpr (std::is_same_v<T, mws::json::JsonValue>) {
+            return std::move(*dom);
+        } else {
+            return mws::json::from_json<T>(std::as_const(*dom));
+        }
+    } catch (const std::exception& e) {
+            if (error) *error = e.what();
+            return std::nullopt;
+        } catch (...) {
+            if (error) *error = "请求体反序列化失败";
+            return std::nullopt;
+        }
+    }
+
+    [[nodiscard]] std::optional<mws::json::JsonValue>
+    json_value(std::string* error = nullptr) const {
+        return mws::json::try_parse(body_, error);
+    }
 
     // =========================================================================
     // 服务端 multipart/form-data 解析
@@ -2030,6 +2049,7 @@ class Res {
           deferred_sent_(other.deferred_sent_.load(std::memory_order_acquire)),
           async_finished_(other.async_finished_.load(std::memory_order_acquire)),
           deferred_body_(std::move(other.deferred_body_)),
+          written_bytes_(other.written_bytes_.load(std::memory_order_relaxed)),
           headers_(std::move(other.headers_)),
           owned_headers_(std::move(other.owned_headers_)),
           header_index_(std::move(other.header_index_)) {
@@ -2087,6 +2107,8 @@ class Res {
             deferred_sent_.store(other.deferred_sent_.load(std::memory_order_acquire), std::memory_order_release);
             async_finished_.store(other.async_finished_.load(std::memory_order_acquire), std::memory_order_release);
             deferred_body_ = std::move(other.deferred_body_);
+            written_bytes_.store(other.written_bytes_.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
             headers_ = std::move(other.headers_);
             owned_headers_ = std::move(other.owned_headers_);
             header_index_ = std::move(other.header_index_);
@@ -2772,6 +2794,13 @@ class Res {
     //
     // 注意：如果响应已经发到 socket 了（sent() == true），
     // 这里返回的是空 —— 内容已经出去了，改不了。
+        // 当前响应已写入的 body 字节数（供指标等中间件使用）。
+        [[nodiscard]] size_t bytes_written() const noexcept {
+            return deferred_.load(std::memory_order_acquire)
+                       ? deferred_body_.size()
+                       : written_bytes_.load(std::memory_order_relaxed);
+        }
+
         [[nodiscard]] std::string_view body_view() const {
         if (!deferred_.load(std::memory_order_acquire) || !deferred_sent_.load(std::memory_order_acquire)) return {};
         // 跨线程保护（见 set_header 的说明）：
@@ -2800,7 +2829,7 @@ class Res {
     //
     // 注意：Content-Type 是特殊处理的 —— 它存在 mime_ 里（由 type() 设置），
     // 但对外表现上就是普通的响应头，所以这里也查得到。
-    [[nodiscard]] std::string_view get_header(std::string_view name) const {
+    [[nodiscard]] std::string_view header(std::string_view name) const {
         // 跨线程保护（见 set_header 的说明）：
         //    读路径同样要加锁 —— 否则和另一个线程的 set_header()
         //    并发时会读到扩容到一半的容器。
@@ -2828,18 +2857,9 @@ class Res {
         return {};
     }
 
-    // 读取响应头（get_header() 的转发）
-    //
-    // header() 是**推荐用法** —— Express / Gin / FastAPI 都是这个名字，
-    //    迁移过来不用改。
-    //    get_header() 是显式版本（读起来更强调「读」），完全等价。
-    [[nodiscard]] std::string_view header(std::string_view name) const {
-        return get_header(name);
-    }
-
     // 响应头是否存在
     [[nodiscard]] bool has_header(std::string_view name) const {
-        return !get_header(name).empty();
+        return !header(name).empty();
     }
 
     // Content-Type 快捷访问
@@ -2872,6 +2892,23 @@ class Res {
         type(mime::JSON);
         send_raw(raw);
         return *this;
+    }
+
+    // 文件响应（自动设置 Content-Disposition: attachment）。
+    Res& download(const std::filesystem::path& path,
+                  std::string_view filename = {}) {
+        if (filename.empty()) filename = path.filename().string();
+        std::string value = "attachment; filename=\"";
+        value += filename;
+        value += '"';
+        header("Content-Disposition", value);
+        (void)file(path);
+        return *this;
+    }
+
+    // 直接把 JSON 文件作为 application/json 响应发送（支持 Range）。
+    bool json_file(const std::filesystem::path& path) {
+        return file(path, std::nullopt, std::nullopt, {}, "application/json");
     }
 
     // 任意对象 -> JSON（C++26 反射 / ADL）
@@ -3911,6 +3948,7 @@ private:
             // 延迟模式：先缓存，等整条中间件链退栈后由 Server 统一发出。
             // 这样 Around 切面在 next() 之后还能修改 header（比如 x-elapsed-us）。
             deferred_body_.assign(data);
+            written_bytes_.fetch_add(data.size(), std::memory_order_relaxed);
             deferred_sent_.store(true, std::memory_order_release);
             return;
         }
@@ -4047,6 +4085,7 @@ private:
     //    同步完成的，detach 出去的 Res 不会走延迟模式
     //    （detach 之前 Server 就已经 flush_deferred 了）。
     std::string deferred_body_;
+    std::atomic<size_t> written_bytes_{0};
     // headers_ 里存的是 view，实际数据由 owned_headers_ 持有。
     // 用 deque 而不是 vector：deque 扩容不会移动已有元素，
     // 所以 view 不会因为新增 header 而失效。
@@ -7053,6 +7092,12 @@ private:
         ctx->req.snapshot();
         if (!route_params.empty()) {
             ctx->req.set_params(std::move(route_params));
+        }
+        // 稳定路由模板名（供指标 label 使用；避免把动态 path 当 label）。
+        if (entry) {
+            ctx->req.set<std::string>(std::string_view("mws.route_pattern"),
+                                      entry->raw_pattern.empty() ? entry->pattern
+                                                                 : entry->raw_pattern);
         }
         if (!entry->constraints.empty() && !check_constraints(*entry, ctx->req)) {
             ctx->res.fail(status::BAD_REQUEST, "invalid path parameter");

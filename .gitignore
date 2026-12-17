@@ -28,14 +28,23 @@ Makefile
 
 # ---- 依赖 / 子模块 ----
 # vendor/ 是**有意**提交的（离线构建需要），所以不忽略
+# 但预编译静态库按平台/编译器区分，用 `tools/build_vendor.ps1` 重建：
+# 这里只放行仓库自带的 Windows/MinGW 版本，避免新克隆缺库。
+!vendor/lib/*.a
 
 # ---- 日志 / 运行时产物 ----
 logs/
 *.log
 
+# examples/main.cpp 运行时自动生成的静态文件演示目录
+# （prepare_demo_files() 会写入 public/，不是源码，不该进版本库）
+public/
+
 # ---- 发布产物 ----
 release/
 *.zip
+# tests/release/smoke_test.cpp 是发布冒烟测试源码，不是发布产物
+!tests/release/
 
 # ---- IDE ----
 .vs/

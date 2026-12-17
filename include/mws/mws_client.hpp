@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -51,6 +52,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -65,10 +67,6 @@
 #endif
 
 #include "libusockets.h"
-
-// uSockets 的 Windows(libuv) 后端里有 us_loop_pump（= uv_run(UV_RUN_NOWAIT)），
-// 但它没在公开头文件里声明，这里补一个声明。
-extern "C" void us_loop_pump(struct us_loop_t* loop);
 
 namespace mws {
 
@@ -139,25 +137,20 @@ struct ClientResponse {
         return headers.find(detail::lower_key(key)) != headers.end();
     }
 
-        [[nodiscard]] std::string_view header(std::string_view key) const {
-        // 栈上小写化，短头名走 SSO 零堆分配
+    [[nodiscard]] std::string_view header(std::string_view key) const {
+        // 短头名走栈缓冲；map 的 key 已是小写。
         char buf[64];
         std::string owned;
         std::string_view probe;
         if (key.size() < sizeof(buf)) {
             probe = detail::to_lower_into(key, buf);
-            owned.assign(probe.data(), probe.size());  // SSO，不堆分配
         } else {
             owned = detail::lower_key(key);
+            probe = owned;
         }
-        auto it = headers.find(owned);
-        return it == headers.end() ? std::string_view{} : std::string_view(it->second);
-    }
-
-    // 取响应头（找不到返回空字符串）—— 语义比 header() 更直白
-    [[nodiscard]] std::string header_or(std::string_view key, std::string_view fallback = "") const {
-        auto v = header(key);
-        return v.empty() ? std::string(fallback) : std::string(v);
+        auto it = headers.lower_bound(std::string(probe));
+        if (it == headers.end() || it->first != probe) return {};
+        return it->second;
     }
 
     // ---- 常见响应头快捷方式 ----
@@ -226,19 +219,27 @@ struct ClientResponse {
     // ---- body 便捷取值 ----
     std::string_view text() const { return body; }
 
-    // 反序列化 JSON（失败抛异常）
-    template <typename T>
-    [[nodiscard]] T parse_json() const { return detail::from_json<T>(body); }
-
-    // 反序列化 JSON（失败返回 nullopt，不抛异常）
-    //
-    //   auto user = resp.json<User>();      // 失败 -> nullopt
-    //
+    // 反序列化 JSON；失败返回 nullopt，不抛异常。
     template <typename T>
     [[nodiscard]] std::optional<T> json() const {
+        return json<T>(nullptr);
+    }
+
+    template <typename T>
+    [[nodiscard]] std::optional<T> json(std::string* error) const {
+        auto dom = json::try_parse(body, error);
+        if (!dom) return std::nullopt;
         try {
-            return detail::from_json<T>(body);
+            if constexpr (std::is_same_v<T, json::JsonValue>) {
+                return std::move(*dom);
+            } else {
+                return detail::from_json<T>(std::as_const(*dom));
+            }
+        } catch (const std::exception& e) {
+            if (error) *error = e.what();
+            return std::nullopt;
         } catch (...) {
+            if (error) *error = "JSON 反序列化失败";
             return std::nullopt;
         }
     }
@@ -548,6 +549,31 @@ inline std::string resolve_location(std::string_view current_path,
 }  // namespace http
 
 // ===========================================================================
+// Client 拦截器链（客户端 AOP）
+//
+//   cli.use([](mws::ClientRequest& r) { r.headers["x-token"] = "..."; });
+//   cli.use([](const mws::ClientRequest& r, mws::ClientResponse& res) {
+//       std::printf("%s %s -> %d\n", r.method.c_str(), r.url.c_str(), res.status);
+//   });
+//
+// on_request 可改 method / path / body / headers；返回 false 表示终止请求，
+// 此时调用方收到 status==0 的 ClientResponse。on_response 在每次真实往返后执行。
+// 拦截器按注册顺序执行；异步 clone 会继承拦截器。
+// ===========================================================================
+struct ClientRequest {
+    std::string method;
+    std::string path;
+    std::string url;              // do_request 组装后的完整 URL（on_request 阶段为空）
+    std::string body;
+    std::map<std::string, std::string> headers;
+};
+
+struct ClientInterceptor {
+    std::function<bool(ClientRequest&)> on_request;
+    std::function<void(const ClientRequest&, ClientResponse&)> on_response;
+};
+
+// ===========================================================================
 // 客户端
 // ===========================================================================
 class Client {
@@ -564,6 +590,35 @@ public:
     // ---- 配置 ----
     Client& follow_redirects(int max) { max_redirects_ = max; return *this; }
     Client& timeout(std::chrono::milliseconds ms) { timeout_ = ms; return *this; }
+    // 显式关闭全局超时（connect / total 都交给底层系统默认值）。
+    // 注意：SSE / 长轮询建议保留读超时，避免连接永久挂死；
+    // 仅当确实需要无限等待时才调用 no_timeout()。
+    Client& no_timeout() {
+        timeout_ = std::chrono::milliseconds{0};
+        connect_timeout_ = std::chrono::milliseconds{0};
+        return *this;
+    }
+    [[nodiscard]] bool has_timeout() const noexcept { return timeout_.count() > 0; }
+
+    // 注册拦截器。可以给一个只设置 on_request 或只设置 on_response 的 lambda。
+    Client& use(ClientInterceptor interceptor) {
+        interceptors_.push_back(std::move(interceptor));
+        return *this;
+    }
+
+    template <typename F>
+    Client& use(F&& fn) {
+        ClientInterceptor interceptor;
+        using T = std::remove_cvref_t<F>;
+        if constexpr (std::is_invocable_r_v<bool, T&, ClientRequest&>) {
+            interceptor.on_request = std::forward<F>(fn);
+        } else if constexpr (std::is_invocable_v<T&, const ClientRequest&, ClientResponse&>) {
+            interceptor.on_response = std::forward<F>(fn);
+        } else {
+            static_assert(sizeof(T) == 0, "Client::use needs on_request/on_response signature");
+        }
+        return use(std::move(interceptor));
+    }
     Client& connect_timeout(std::chrono::milliseconds ms) {
         connect_timeout_ = ms; return *this;
     }
@@ -676,6 +731,15 @@ public:
     Client& retry_policy(std::function<int(const std::string&, int, bool)> policy) {
         retry_policy_ = std::move(policy);
         return *this;
+    }
+    // 传输失败时是否允许重试非幂等方法（POST/PATCH）。默认 false：
+    // 超时可能是「请求已送达但响应超时」，重试会造成重复写入。
+    Client& retry_non_idempotent_on_transport_error(bool on) {
+        retry_non_idempotent_on_transport_error_ = on;
+        return *this;
+    }
+    [[nodiscard]] bool retry_non_idempotent_on_transport_error() const noexcept {
+        return retry_non_idempotent_on_transport_error_;
     }
 
     // =========================================================================
@@ -1115,11 +1179,69 @@ public:
                                std::map<std::string, std::string> headers = {}) {
         auto res = get(std::move(path), std::move(headers));
         if (!res) return std::nullopt;
-        try {
-            return res->parse_json<T>();
-        } catch (...) {
-            return std::nullopt;
+        return res->json<T>();
+    }
+
+    // POST JSON（自动设置 Content-Type）并把响应反序列化成 ResT。
+    template <typename ReqT, typename ResT>
+    [[nodiscard]] std::optional<ResT> post_json_as(
+        std::string path, const ReqT& value,
+        std::map<std::string, std::string> headers = {},
+        AuthInfo auth = AuthInfo{}) {
+        auto res = post(std::move(path), mws::json::to_json(value),
+                        "application/json", std::move(headers), std::move(auth));
+        if (!res) return std::nullopt;
+        return res->template json<ResT>();
+    }
+
+    // POST 一个本地文件作为请求体。
+    [[nodiscard]] std::optional<ClientResponse> post_file(
+        std::string path, const std::filesystem::path& file,
+        std::string content_type = "application/octet-stream",
+        std::map<std::string, std::string> headers = {},
+        AuthInfo auth = AuthInfo{}) {
+        std::string content;
+        if (!read_file(file.string(), content)) return std::nullopt;
+        return post(std::move(path), std::move(content), std::move(content_type),
+                    std::move(headers), std::move(auth));
+    }
+
+    // GET 并把响应体写入本地文件；失败时写 error（可选），不留半截文件。
+    [[nodiscard]] bool download(std::string path, const std::filesystem::path& dest,
+                                std::string* error = nullptr) {
+        auto res = get(std::move(path));
+        if (!res) {
+            if (error) *error = "请求失败";
+            return false;
         }
+        if (!res->ok()) {
+            if (error) *error = "HTTP " + std::to_string(res->status);
+            return false;
+        }
+        std::string tmp = dest.string() + ".tmp";
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (!f) {
+                if (error) *error = "无法写入临时文件";
+                return false;
+            }
+            f.write(res->body.data(), static_cast<std::streamsize>(res->body.size()));
+            if (!f) {
+                f.close();
+                std::error_code ec;
+                std::filesystem::remove(tmp, ec);
+                if (error) *error = "写入失败";
+                return false;
+            }
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, dest, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            if (error) *error = "重命名失败";
+            return false;
+        }
+        return true;
     }
 
     // ---- 异步 API（item 8）----
@@ -1204,41 +1326,8 @@ public:
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
-    // 从空闲池摘除一个已被服务端关闭的连接（由 on_close 调用）
-    //
-    // on_close 可能在 us_socket_close() 内部同步触发，而调用方
-    // （复用失败 / 池满 / 析构）可能正持有 pool_mtx_，直接加锁会死锁。
-    // 用 try_lock：拿不到说明池正在被操作，跳过即可。
-    void reap_pooled(struct us_socket_t* s) {
-        std::unique_lock<std::mutex> lk(pool_mtx_, std::try_to_lock);
-        if (!lk.owns_lock()) return;
-        auto it = std::find(free_socks_.begin(), free_socks_.end(), s);
-        if (it != free_socks_.end()) free_socks_.erase(it);
-    }
-
     ~Client() {
-        // 关掉所有闲置的 keep-alive 连接
-        if (pool_mode_) {
-            std::vector<struct us_socket_t*> to_close;
-            {
-                std::lock_guard<std::mutex> lk(pool_mtx_);
-                to_close.swap(free_socks_);
-                // 先清掉池标记 —— 下面 us_socket_close 会触发 on_close，
-                // 若还标着 in_pool 会重入 reap_pooled 拿已持有的 pool_mtx_（死锁）。
-                for (auto* s : to_close) {
-                    if (!s) continue;
-                    if (auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s))) {
-                        slot->in_pool = false;
-                        slot->owner = nullptr;
-                    }
-                }
-            }
-            for (auto* s : to_close) {
-                if (s) us_socket_close(0, s, 0, nullptr);
-            }
-        }
-        if (loop_ctx_) us_socket_context_free(0, loop_ctx_);
-        if (loop_) us_loop_free(loop_);
+        if (http_session_) mws_http_session_destroy(http_session_);
     }
 
     // ================= Keep-Alive 连接池模式 =================
@@ -1276,8 +1365,12 @@ public:
         int closed = 0;      // 累计关闭连接数
     };
     [[nodiscard]] PoolStats pool_stats() const {
-        std::lock_guard<std::mutex> lk(pool_mtx_);
-        return {static_cast<int>(free_socks_.size()), created_, reused_, closed_};
+        PoolStats stats{};
+        std::lock_guard<std::mutex> lk(http_session_mtx_);
+        if (!http_session_) return stats;
+        mws_http_stats(http_session_, &stats.idle, &stats.created, &stats.reused,
+                       &stats.closed);
+        return stats;
     }
 
 private:
@@ -1350,151 +1443,9 @@ private:
 
     // ================= 响应解析状态 =================
     struct ConnState {
-        std::string request;         // 待发送的请求（连接建立后写）
-        std::string body_to_send;    // Expect: 100-continue 时暂存的 body
-        std::string raw;             // 未解析的原始数据
-        int status = -1;
-        // 响应头（key 全小写）。必须保持默认比较器：OpenCallback 签名与
-        // ClientResponse::headers 同类型，改透明比较器会破坏用户 lambda 的类型兼容。
-        std::map<std::string, std::string> headers;
-        std::string body;
-        bool headers_done = false;
-        bool done = false;
-        bool error = false;
-        bool closed = false;          // socket 是否已被关闭（防止二次 close）
-        bool finished = false;         // 响应已完整解析
-        bool connection_close = false;
-        bool chunked = false;
-        size_t chunk_remaining = 0;
-        bool in_chunk_data = false;
-        bool chunk_trailer_pending = false;
-        size_t body_limit = 64ull * 1024 * 1024;
-                 std::string error_msg;
-                 // 是否已经连上了（on_open 触发过）。
-                 // 用于区分「还在连接阶段」和「已连接但在等响应」，
-                 // 以便分别应用 connect_timeout_ 和 timeout_。
-                 bool connected = false;
-        // 是否在等服务器的 100 Continue
-        bool expect_continue_seen = false;
-
-        // ---- 响应体的结束条件 ----
-        //
-        // 这三个判断在「流式」和「缓冲」两条路径上都要用，
-        // 之前是抄了两份 —— 改一处漏一处很容易出 bug。
-        //
-        // has_content_length: 响应头里有 Content-Length
-        // content_length:     Content-Length 的值
-        // no_body:            这个响应本来就没有 body
-        //                     （204 / 304 / 1xx）
-        bool has_content_length = false;
-        size_t content_length = 0;
-
-        // 从响应头里解析 Content-Length。
-        //
-        // 只在头解析完之后调一次。
-        void parse_content_length() {
-            has_content_length = false;
-            content_length = 0;
-            auto it = headers.find("content-length");
-            if (it == headers.end()) return;
-            has_content_length = true;
-            // 用 from_chars 而不是 strtoull：
-            //   * 不需要 NUL 结尾的字符串（strtoull 要求）
-            //   * 溢出时可显式检测（strtoull 溢出返回 ULLONG_MAX，
-            //     会被静默当成一个巨大的 Content-Length）
-            //
-            // Content-Length 来自**服务器响应**（不可信输入），
-            // 溢出时不应该被当成合法值。
-            unsigned long long v = 0;
-            auto [ptr, ec] = std::from_chars(
-                it->second.data(), it->second.data() + it->second.size(), v);
-            if (ec != std::errc{} || ptr != it->second.data() + it->second.size()) {
-                // 解析失败 -> 当作「没有 Content-Length」
-                has_content_length = false;
-                content_length = 0;
-                return;
-            }
-            // 仅在 size_t 比 unsigned long long 窄（32 位）时才需要收窄检查；
-            // 64 位上 from_chars 的 ec 检查已覆盖越界。
-            // 用 constexpr 变量而不是显式 cast：GCC 会分析 if constexpr 的
-            // 未选中分支，恒等转换会报 -Wuseless-cast。
-            if constexpr (sizeof(size_t) < sizeof(unsigned long long)) {
-                constexpr unsigned long long kSizeMaxUll = SIZE_MAX;
-                if (v > kSizeMaxUll) {
-                    has_content_length = false;
-                    content_length = 0;
-                    return;
-                }
-            }            content_length = static_cast<size_t>(v);
-        }
-
-        // 这个响应本来就不应该有 body（RFC 9110 §15.4）
-        [[nodiscard]] bool response_has_no_body() const {
-            return status == 204 || status == 304 || (status / 100 == 1);
-        }
-
-        // ---- 流式模式 ----
-        //
-        // body 不进内存缓冲，直接交给回调 (chunk, is_last)。
-        // 回调返回 false = 提前中止（框架会关闭连接并标记错误）。
+        // 流式回调 (chunk, is_last)；返回 false 表示调用方要中止。
         using ChunkCallback = std::function<bool(std::string_view, bool)>;
-        ChunkCallback on_chunk;
-        bool streaming = false;
-
-        // ---- 响应头到达回调（流式模式专用）----
-        //
-        // SSE / 长轮询需要在「连接已建立」时立刻知道，而不是等第一个事件
-        // （后者在「服务端先发心跳」等场景下会有竞态）。
-        //
-        // 只在流式模式下触发一次；参数 (status, headers) 的键名为小写；
-        // 回调在解析线程里同步执行，不要阻塞。
-        using OpenCallback = Client::OpenCallback;
-        OpenCallback on_open;
-        bool open_notified = false;
-        // 收到的总字节数（流式模式下不限制大小，除非 body_limit > 0）
-        size_t received = 0;
-        // 内容编码（流式模式下需要边收边解压）
-        std::string content_encoding;
-        // 流式解码器：Decoder 不可拷贝，用 unique_ptr 让 ConnState 保持可移动
-        std::unique_ptr<detail::Decoder> decoder;
-
-        // ---- 代理 CONNECT 隧道 ----
-        //
-        // 连代理 -> 发 CONNECT host:port -> 等 200 响应 -> 在同一条 socket
-        // 上跑原来的 HTTP/1.1。CONNECT 的响应必须先吃掉，不能当业务响应解析。
-        bool proxy_connecting = false;
-        bool proxy_established = false;
-        // CONNECT 之后要发的真实请求（隧道建好后立刻写出去）
-        std::string pending_request;
-        // CONNECT 请求本身
-        std::string connect_request;
     };
-
-    struct SocketSlot { ConnState* st = nullptr; Client* owner = nullptr; bool in_pool = false; };
-
-    // ---- 安全写 socket ----
-    //
-    // us_socket_write 的 length 是 int：直接 cast 在 > 2GB 时会溢出成负数。
-    // 这里夹到 INT_MAX，写不完的部分由 on_writable 续写。
-    static int write_all(struct us_socket_t* s, const char* data,
-                         size_t len, bool* out_overflow = nullptr) {
-        if (out_overflow) *out_overflow = false;
-        if (!s || len == 0) return 0;
-        constexpr size_t kMaxChunk = 0x7FFFFFFFu;  // INT_MAX
-        if (len > kMaxChunk) {
-            if (out_overflow) *out_overflow = true;
-            len = kMaxChunk;
-        }
-        return us_socket_write(0, s, data, static_cast<int>(len), 0);
-    }
-
-    // 安全关闭：避免重复 us_socket_close 导致 double free
-    static void safe_close(struct us_socket_t* s, ConnState* st) {
-        if (!s) return;
-        if (st && st->closed) return;
-        if (st) st->closed = true;
-        us_socket_close(0, s, 0, nullptr);
-    }
 
     // 只看状态行里的状态码（不解析头）
     static int peek_status_code(std::string_view head) {
@@ -1504,8 +1455,8 @@ private:
         if (sp == std::string::npos) return -1;
         size_t sp2 = head.find(' ', sp + 1);
         std::string_view code = (sp2 == std::string::npos)
-                                    ? std::string_view(head).substr(sp + 1)
-                                    : std::string_view(head).substr(sp + 1, sp2 - sp - 1);
+                                    ? head.substr(sp + 1)
+                                    : head.substr(sp + 1, sp2 - sp - 1);
         // 状态码来自不可信的服务器响应：用 from_chars 而不是会 UB 的 atoi
         int v = 0;
         auto [ptr, ec] = std::from_chars(code.data(), code.data() + code.size(), v);
@@ -1513,526 +1464,158 @@ private:
         return v;
     }
 
-    // 收到 100 Continue 后，把暂存的 body 发出去
-    static void send_pending_body(struct us_socket_t* s, ConnState* st) {
-        if (st->body_to_send.empty()) return;
-        std::string body;
-        body.swap(st->body_to_send);
-        int written = write_all(s, body.data(), body.size());
-        // written > 0 的判断是必要的：负数表示出错，
-        // 直接 substr(written) 会回绕成巨大的 size_t 而抛异常。
-        if (written > 0 && static_cast<size_t>(written) < body.size()) {
-            st->body_to_send = body.substr(static_cast<size_t>(written));
-        }
-    }
-
-    // ---- 处理代理 CONNECT 的响应 ----
-    //
-    // 代理会回：
-    //   HTTP/1.1 200 Connection established\r\n\r\n     -> 成功
-    //   HTTP/1.1 407 Proxy Authentication Required\r\n    -> 需要认证
-    //   HTTP/1.1 502 Bad Gateway\r\n                     -> 代理连不上目标
-    //
-    // 成功时：把真实请求写出去，状态切到「正常解析响应」。
-    static struct us_socket_t* handle_proxy_connect(struct us_socket_t* s,
-                                                    ConnState* st) {
-        // 等 CONNECT 响应头结束
-        size_t hdr_end = st->raw.find("\r\n\r\n");
-        if (hdr_end == std::string::npos) {
-            if (st->raw.size() > 64 * 1024) {
-                st->error = true;
-                st->error_msg = "代理响应头过大";
-                st->done = true;
-                safe_close(s, st);
-            }
-            return s;
-        }
-
-        std::string_view head(st->raw.data(), hdr_end);
-        int code = peek_status_code(head);
-        st->raw.erase(0, hdr_end + 4);
-        if (code != 200) {
-            st->error = true;
-            st->error_msg = "代理拒绝连接 (HTTP ";
-            detail::append_int(st->error_msg, code);
-            st->error_msg += ')';
-            st->done = true;
-            safe_close(s, st);
-            return s;
-        }
-
-        // 隧道建立 —— 发真实请求
-        st->proxy_connecting = false;
-        st->proxy_established = true;
-
-        if (!st->request.empty()) {
-            int written = write_all(s, st->request.data(), st->request.size());
-            if (written < 0 || written == 0) {
-                st->error = true;
-                st->error_msg = "代理隧道写入失败";
-                st->done = true;
-                safe_close(s, st);
-                return s;
-            }
-            if (static_cast<size_t>(written) < st->request.size()) {
-                st->request.erase(0, static_cast<size_t>(written));
-            } else {
-                st->request.clear();
-            }
-        }
-        return s;
-    }
-
-    // ================= uSockets 回调 =================
-    static struct us_socket_t* on_open(struct us_socket_t* s, int is_client,
-                                       char* ip, int ip_length) {
-        (void)is_client; (void)ip; (void)ip_length;
-        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
-        if (!slot || !slot->st) return s;
-        ConnState* st = slot->st;
-
-        // 连接已建立（on_open = socket 可写）。
-        // 标记一下，好让外层的轮询循环知道
-        // 「已经过了连接阶段，该用总超时 timeout_ 了」。
-        st->connected = true;
-
-        // ---- 代理模式：先发 CONNECT 请求 ----
-        //
-        // 隧道建好之前不能发业务请求 ——
-        // 那会把业务请求当成 CONNECT 的响应来解析。
-        if (st->proxy_connecting) {
-            int written = write_all(s, st->connect_request.data(),
-                                    st->connect_request.size());
-            if (written < 0 || written == 0) {
-                st->error = true;
-                st->error_msg = "代理连接失败";
-                st->done = true;
-                safe_close(s, st);
-                  } else if (static_cast<size_t>(written) < st->connect_request.size()) {
-                      st->connect_request.erase(0, static_cast<size_t>(written));
-                  } else {
-                st->connect_request.clear();
-            }
-            return s;
-        }
-
-        // 连接已建立 —— 此时才能写
-        if (!st->request.empty()) {
-            int written = write_all(s, st->request.data(), st->request.size());
-            if (written < 0 || written == 0) {
-                // Windows 上连接失败也走 on_open（可写），send 会失败
-                st->error = true;
-                st->error_msg = "连接失败（目标端口不可达）";
-                st->done = true;
-                safe_close(s, st);
-                return s;
-            }
-            if (static_cast<size_t>(written) < st->request.size()) {
-                st->request.erase(0, static_cast<size_t>(written));
-            } else {
-                st->request.clear();
-            }
-        }
-        return s;
-    }
-
-    static struct us_socket_t* on_data(struct us_socket_t* s, char* data, int length) {
-        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
-        if (!slot || !slot->st) return s;
-        ConnState* st = slot->st;
-        if (st->done) return s;
-
-        // length 是 signed int：负数会回绕成巨大的 size_t 导致越界读
-        if (length <= 0) return s;
-
-        st->raw.append(data, static_cast<size_t>(length));
-
-        // ---- 代理 CONNECT 的响应 ----
-        //
-        // 隧道还没建好时，收到的数据是代理对 CONNECT 的回应，
-        // 要单独处理 —— 不能当成业务响应。
-        if (st->proxy_connecting) {
-            return handle_proxy_connect(s, st);
-        }
-
-        // ---- 响应头（可能要先跳过 1xx 中间响应，如 100 Continue）----
-        while (!st->headers_done) {
-            size_t hdr_end = st->raw.find("\r\n\r\n");
-            if (hdr_end == std::string::npos) {
-                if (st->raw.size() > 256 * 1024) {
-                    st->error = true;
-                    st->error_msg = "响应头过大";
-                    st->done = true;
-                    safe_close(s, st);
-                }
-                return s;
-            }
-
-            std::string_view head(st->raw.data(), hdr_end);
-
-            // 先看看状态码
-            int code = peek_status_code(head);
-            if (code >= 100 && code < 200 && code != 101) {
-                st->raw.erase(0, hdr_end + 4);
-                // 中间响应（100 Continue / 103 ...）丢弃，继续找最终响应
-                // （101 是 WebSocket 升级，不走这里）
-                if (st->expect_continue_seen) {
-                    // 收到 100 Continue，现在可以发 body
-                    st->expect_continue_seen = false;
-                    send_pending_body(s, st);
-                }
-                continue;
-            }
-
-            // parse 前视图指向 raw，解析只把结果拷进 st，必须先 parse 再 erase
-            parse_status_and_headers(head, st);
-            st->raw.erase(0, hdr_end + 4);
-            st->headers_done = true;
-            // 解析一次 Content-Length，流式 / 缓冲两条路径共用
-            st->parse_content_length();
-
-            // 通知「响应头已到达」（流式模式，只触发一次）
-            if (st->streaming && st->on_open && !st->open_notified) {
-                st->open_notified = true;
-                st->on_open(st->status, st->headers);
-            }
-        }
-
-        if (st->chunked) {
-            process_chunked(st);
-        } else {
-            if (st->streaming) {
-                // 流式模式：直接交给回调，不缓冲
-                if (!st->raw.empty()) {
-                    if (!emit_chunk(st, std::string_view(st->raw), false)) {
-                        return s;
-                    }
-                    st->raw.clear();
-                }
-
-                if (st->response_has_no_body()) {
-                    // 没有 body —— 通知回调结束
-                    emit_chunk(st, std::string_view(), true);
-                    st->done = true;
-                } else if (st->has_content_length &&
-                           st->received >= st->content_length) {
-                    emit_chunk(st, std::string_view(), true);
-                    st->done = true;
-                } else if (!st->has_content_length) {
-                    st->connection_close = true;   // 靠连接关闭结束
-                }
-            } else {
-                if (st->body.size() + st->raw.size() > st->body_limit) {
-                    st->error = true;
-                    st->error_msg = "响应体超出大小限制";
-                    st->done = true;
-                    safe_close(s, st);
-                    return s;
-                }
-                // 累加（数据可能分多次到达）
-                st->body.append(st->raw);
-                st->raw.clear();
-
-                if (st->response_has_no_body()) {
-                    st->done = true;
-                } else if (st->has_content_length &&
-                           st->body.size() >= st->content_length) {
-                    st->body.resize(st->content_length);
-                    st->done = true;
-                } else if (!st->has_content_length) {
-                    st->connection_close = true;   // 靠连接关闭结束
-                }
-            }
-        }
-
-        if (st->done && !st->error) {
-            // 不在这里关闭 socket：交给外层统一关闭，
-            // 避免在 poll 回调里关闭导致 uSockets 状态机异常。
-            st->finished = true;
-        }
-        return s;
-    }
-
-    static struct us_socket_t* on_writable(struct us_socket_t* s) {
-        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
-        if (!slot || !slot->st) return s;
-        ConnState* st = slot->st;
-        if (st->done) return s;
-
-        // 先把请求头写出去
-            if (!st->request.empty()) {
-                int written = write_all(s, st->request.data(), st->request.size());
-                // written > 0 是必要的：负数表示出错，
-                // erase(0, 负数) 会回绕成巨大的 size_t 而越界。
-                if (written > 0) {
-                    st->request.erase(0, static_cast<size_t>(written));
-                }
-            }
-
-        // Expect: 100-continue：body 等 100 到了再发
-        if (!st->body_to_send.empty() && !st->expect_continue_seen) {
-            send_pending_body(s, st);
-        }
-        return s;
-    }
-
-    static struct us_socket_t* on_close(struct us_socket_t* s, int code, void* reason) {
-        (void)reason;
-        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
-        // 归还到空闲池的连接可能被服务端主动关闭（keep-alive 超时）：
-        // 不从池里摘掉的话，复用时会解引用已释放的 socket（UAF）。
-        if (slot && slot->in_pool && slot->owner) {
-            slot->in_pool = false;
-            slot->owner->reap_pooled(s);
-        }
-        if (slot && slot->st) {
-            ConnState* st = slot->st;
-            if (!st->done) {
-                if (st->headers_done && st->connection_close) {
-                    st->done = true;   // 正常：靠关闭结束响应体
-                } else {
-                    st->error = true;
-                    if (st->error_msg.empty()) {
-                        st->error_msg = "连接被关闭 (code=";
-                        detail::append_int(st->error_msg, code);
-                        st->error_msg += ')';
-                    }
-                }
-            }
-        }
-        return s;
-    }
-
-    static struct us_socket_t* on_connect_error(struct us_socket_t* s, int code) {
-        (void)code;
-        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
-        if (slot && slot->st) {
-            ConnState* st = slot->st;
-            st->error = true;
-            st->error_msg = "连接失败";
-            st->done = true;
-        }
-        return us_socket_close_connecting(0, s);
-    }
-
-    // 对端发来 FIN（半关闭）。
-    //
-    // 必须注册：uSockets 收到 FIN 时直接调用 context->on_end(s)，
-    // 没注册就是空指针，进程直接崩。
-    static struct us_socket_t* on_end(struct us_socket_t* s) {
-        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
-        if (slot && slot->st) {
-            ConnState* st = slot->st;
-            // 对端关闭了写方向：如果响应还没读完，就到这里结束了。
-            if (!st->done) {
-                if (st->headers_done) {
-                    st->connection_close = true;
-                    st->done = true;
-                } else {
-                    st->error = true;
-                    st->error_msg = "连接在收到响应前被关闭";
-                    st->done = true;
-                }
-            }
-        }
-        return s;
-    }
-
-    // socket 超时（uSockets 的 timeout 机制）
-    static struct us_socket_t* on_socket_timeout(struct us_socket_t* s) {
-        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, s));
-        if (slot && slot->st) {
-            ConnState* st = slot->st;
-            st->error = true;
-            st->error_msg = "连接超时";
-            st->done = true;
-        }
-        return us_socket_close(0, s, 0, nullptr);
-    }
-
-    static void parse_status_and_headers(std::string_view head, ConnState* st) {
-        size_t line_end = head.find("\r\n");
-        std::string_view status_line = head.substr(0, line_end);
-
-        size_t sp1 = status_line.find(' ');
-        if (sp1 != std::string::npos) {
-            size_t sp2 = status_line.find(' ', sp1 + 1);
-            std::string_view code = (sp2 == std::string::npos)
-                                        ? status_line.substr(sp1 + 1)
-                                        : status_line.substr(sp1 + 1, sp2 - sp1 - 1);
-            // 状态码来自不可信的服务器响应：用 from_chars 而不是会 UB 的 atoi
-            int v = 0;
-            auto [ptr, ec] = std::from_chars(code.data(), code.data() + code.size(), v);
-            if (ec == std::errc{} && ptr == code.data() + code.size()) {
-                st->status = v;
-            }
-        }
-
-        // 共享的 HeaderBlock 迭代器只产出合法头（名字非空、含冒号）
-        for (const auto& hf : detail::HeaderBlock(head)) {
-            // 键必须小写规范化，否则同一个头的两次出现无法合并
-            std::string key(hf.name);
-            detail::lower_inplace(key);
-            std::string val(hf.value);
-
-            // 用 has_token 而不是 find("chunked")：要大小写不敏感、
-            // 支持 "gzip, chunked" 列表，且不误判 "xchunked"
-            if (key == "transfer-encoding" &&
-                detail::has_token(val, "chunked")) {
-                st->chunked = true;
-            }
-            if (key == "content-encoding") {
-                st->content_encoding = val;
-            }
-            // Connection: close（同样 token 精确匹配）
-            if (key == "connection" && detail::has_token(val, "close")) {
-                st->connection_close = true;
-            }
-            // 重复的头（RFC 9110 §5.3）用 '\n' 合并而不是 ','：
-            // Set-Cookie 的值里本来就有逗号（Expires=...），
-            // 且这样重复写入的 bug 能被看出来而不是被静默覆盖。
-            auto it = st->headers.find(key);
-            if (it != st->headers.end()) {
-                it->second += "\n" + val;
-            } else {
-                st->headers[key] = std::move(val);
-            }
-        }
-    }
-
-    static void process_chunked(ConnState* st) {
-        while (true) {
-            if (st->chunk_trailer_pending) {
-                size_t e = st->raw.find("\r\n");
-                if (e == std::string::npos) return;
-                st->raw.erase(0, e + 2);
-                st->chunk_trailer_pending = false;
-                continue;
-            }
-            if (st->in_chunk_data) {
-                if (st->raw.empty()) return;
-                size_t take = std::min(st->chunk_remaining, st->raw.size());
-
-                // 流式模式：直接交给回调，不进 body 缓冲
-                if (st->streaming) {
-                    if (!emit_chunk(st, std::string_view(st->raw.data(), take),
-                                    false)) {
-                        return;
-                    }
-                } else {
-                    st->body.append(st->raw, 0, take);
-                }
-
-                st->raw.erase(0, take);
-                st->chunk_remaining -= take;
-                if (st->chunk_remaining == 0) {
-                    st->in_chunk_data = false;
-                    st->chunk_trailer_pending = true;
-                }
-                if (!st->streaming && st->body.size() > st->body_limit) {
-                    st->error = true;
-                    st->error_msg = "响应体超出大小限制";
-                    st->done = true;
-                    return;
-                }
-                continue;
-            }
-            size_t e = st->raw.find("\r\n");
-            if (e == std::string::npos) return;
-            // size_line 以视图直接解析（from_chars 只读），成功后才 erase —— 不复制整行。
-            std::string_view size_line(st->raw.data(), e);
-            size_t semi = size_line.find(';');
-            if (semi != std::string_view::npos) size_line = size_line.substr(0, semi);
-            // chunk 大小是十六进制（RFC 9112 §7.1）。
-            //
-            // 必须严格解析（from_chars），不能用 strtoull：后者遇到非法字符
-            // 返回 0，而 0 意味着「最后一个 chunk」，会提前结束响应。
-            unsigned long long chunk_size = 0;
-            auto [cptr, cec] = std::from_chars(
-                size_line.data(), size_line.data() + size_line.size(), chunk_size, 16);
-            if (cec != std::errc{} || cptr != size_line.data() + size_line.size()) {
-                // 畸形的 chunk 大小 -> 协议错误，断开
-                st->error = true;
-                st->error_msg = "chunk 大小非法";
-                st->done = true;
-                return;
-            }
-            st->raw.erase(0, e + 2);
-            // 仅在 size_t 更窄（32 位）时才需要收窄检查；
-            // 64 位上 from_chars 的 result_out_of_range 已覆盖。
-            if constexpr (sizeof(size_t) < sizeof(unsigned long long)) {
-                constexpr unsigned long long kSizeMaxUll = SIZE_MAX;
-                if (chunk_size > kSizeMaxUll) {
-                    st->error = true;
-                    st->error_msg = "chunk 大小溢出";
-                    st->done = true;
-                    return;
-                }
-            }
-            if (chunk_size == 0) {
-                // 最后一个 chunk —— 通知回调「结束了」
-                if (st->streaming) {
-                    if (!emit_chunk(st, std::string_view(), true)) return;
-                }
-                st->done = true;
-                return;
-            }
-            st->chunk_remaining = static_cast<size_t>(chunk_size);
-            st->in_chunk_data = true;
-        }
-    }
-
-    // ---- 把一块数据交给流式回调 ----
-    //
-    // 返回 false 表示「调用方要中止」（回调返回了 false）。
-    static bool emit_chunk(ConnState* st, std::string_view data, bool is_last) {
-        if (!st->on_chunk) return true;
-
-        st->received += data.size();
-
-        // 内容编码：流式模式下边收边解压。
-        // 用 parse_content_encoding 而不是比较字符串（可能是列表、大小写不同）。
-        detail::ContentEncodings enc =
-            detail::parse_content_encoding(st->content_encoding);
-        if (!enc.is_identity() && !enc.empty()) {
-            std::string decoded;
-            if (!decompress_chunk(st->content_encoding, data, decoded, st,
-                                  st->body_limit)) {
-                return true;   // 解压器内部已经处理了错误
-            }
-            if (!decoded.empty()) {
-                if (!st->on_chunk(decoded, is_last)) {
-                    st->error = true;
-                    st->error_msg = "流式回调请求中止";
-                    st->done = true;
-                    return false;
-                }
-            } else if (is_last) {
-                // 最后一块且解压后为空 —— 也要通知结束
-                if (!st->on_chunk(std::string_view(), true)) {
-                    st->error = true;
-                    st->error_msg = "流式回调请求中止";
-                    st->done = true;
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        if (!st->on_chunk(data, is_last)) {
-            st->error = true;
-            st->error_msg = "流式回调请求中止";
-            st->done = true;
-            return false;
-        }
-        return true;
-    }
-
     // ================= 请求主流程 =================
     //
     // 三层：request_impl()（重试循环）-> request_with_redirects()（跟随重定向）
     // -> do_request()（一次真实往返）。
     // 分层是因为重试与重定向互相影响（重定向后应重试新地址），
+    std::optional<ClientResponse> request_with_redirects(
+        std::string method, std::string path, std::string body,
+        std::map<std::string, std::string> headers, AuthInfo auth,
+        std::string content_type) {
+
+        std::string cur_path = base_path_ + path;
+        if (cur_path.empty()) cur_path = "/";
+
+        // 当前请求实际指向的目标（跨域重定向时会变）
+        // 空 = 用默认的 host_ / port_
+        std::string cur_host;
+        int cur_port = 0;
+
+        int redirects = 0;
+        bool skip_jar_cookies = false;
+        while (true) {
+            auto res = do_request(method, cur_path, body, headers, auth,
+                                  content_type, nullptr, cur_host, cur_port,
+                                  nullptr, skip_jar_cookies);
+            if (!res) return std::nullopt;
+
+            if (detail::is_redirect_status(res->status) && max_redirects_ > 0 &&
+                redirects < max_redirects_) {
+                auto loc = res->headers.find("location");
+                if (loc != res->headers.end()) {
+                    redirects++;
+
+                    // ---- 解析 Location ----
+                    //
+                    // 三种情况：
+                    //   * 绝对 URL（http://host:port/path）   -> 可能换 origin
+                    //   * 协议相对 URL（//host/path）         -> 换 origin（继承 scheme）
+                    //   * 相对路径（/path 或 path）           -> 同 origin
+                    std::string new_path;
+                    std::string new_host;
+                    int new_port = 0;
+
+                    // 协议相对 URL：先补上 scheme 再按绝对 URL 解析
+                    std::string loc_str = loc->second;
+                    bool protocol_relative =
+                        loc_str.size() >= 2 && loc_str[0] == '/' &&
+                        loc_str[1] == '/';
+                    if (protocol_relative) {
+                        loc_str = "http:" + loc_str;   // 我们只支持 http
+                    }
+
+                    std::string scheme, rhost, rpath;
+                    if (http::split_absolute_url(loc_str, rhost, rpath, new_port, scheme)) {
+                        // 绝对 URL
+                        if (scheme == "https") {
+                            std::fprintf(stderr,
+                                "[mws::Client] 重定向到了 HTTPS 地址，"
+                                "但本客户端未启用 TLS。Location: %s\n",
+                                loc->second.c_str());
+                            return res;
+                        }
+                        // URL 里没写端口 -> 用 http 的默认端口 80
+                        if (new_port == 0) new_port = 80;
+                        new_path = rpath.empty() ? "/" : rpath;
+                        new_host = rhost;
+                    } else {
+                        // 相对路径 -> 保持当前 origin
+                        new_path = http::resolve_location(cur_path, loc->second);
+                        new_host = cur_host;
+                        new_port = cur_port;
+                    }
+
+                    // ---- 跨 origin 要脱敏（安全）----
+                    //
+                    // RFC 7231 §7.1.2 / curl 的做法：
+                    // 重定向到**不同 origin** 时，必须丢掉 Authorization 头，
+                    // 否则你的 token 会泄漏给第三方。
+                    //
+                    // 注意是 origin（host + port），不只是 host ——
+                    // 从 :8080 跳到 :9090 也是不同的服务。
+                    auto make_origin = [](const std::string& h, int p, const std::string& fallback) {
+                        if (h.empty()) return fallback;
+                        std::string o = h;
+                        o += ':';
+                        detail::append_int(o, p);
+                        return o;
+                    };
+                    std::string from_origin = make_origin(cur_host, cur_port, origin());
+                    std::string to_origin = make_origin(new_host, new_port, origin());
+                    bool cross_origin = (from_origin != to_origin);
+
+                    if (cross_origin) {
+                        // 只在本次请求的头副本里脱敏 —— 绝不能改 default_headers_，
+                        // 否则这个 Client 之后所有请求都会永久丢失认证头。
+                        headers.erase("authorization");
+                        headers.erase("proxy-authorization");
+                        auth = AuthInfo{};
+                        // 用户手写的 Cookie 头也不能跨 origin 发送。
+                        headers.erase("cookie");
+                        skip_jar_cookies = true;
+                    }
+
+                    cur_path = new_path;
+                    cur_host = new_host;
+                    cur_port = new_port;
+
+                    // ---- 303 See Other：一律转 GET（并丢掉 body）----
+                    //
+                    // RFC 7231 §6.4.3：
+                    //   303 -> 用 GET 重新请求
+                    //   301 / 302 -> 历史上浏览器也转 GET，
+                    //                但 POST 保持原方法更符合
+                    //                「幂等重定向」的直觉
+                    //   307 / 308 -> 保持方法和 body 不变
+                    if (res->status == 303) {
+                        method = "GET"; body.clear(); content_type.clear();
+                    } else if (res->status == 301 || res->status == 302) {
+                        // 浏览器行为：POST -> GET
+                        if (method == "POST") {
+                            method = "GET"; body.clear(); content_type.clear();
+                        }
+                    }
+                    // 307 / 308：方法和 body 原样保留
+
+                    continue;
+                }
+            }
+            return res;
+        }
+    }
+
+    std::optional<ClientResponse> request_internal(
+        std::string method, std::string path, std::string body,
+        std::map<std::string, std::string> headers, AuthInfo auth,
+        std::string content_type, ConnState::ChunkCallback cb,
+        OpenCallback on_open = nullptr) {
+
+        if (scheme_ == "https") {
+            std::fprintf(stderr,
+                "[mws::Client] 不支持 HTTPS（TLS 未启用）。URL: %s\n",
+                base_url_.c_str());
+            return std::nullopt;
+        }
+
+        std::string cur_path = base_path_ + path;
+        if (cur_path.empty()) cur_path = "/";
+
+        return do_request(method, cur_path, body, std::move(headers), auth,
+                          std::move(content_type), std::move(cb), "", 0,
+                          std::move(on_open), false);
+    }
+
     // 且重试只应针对幂等 + 明确可重试的失败。
     std::optional<ClientResponse> request_impl(
         std::string method, std::string path, std::string body,
@@ -2094,12 +1677,12 @@ private:
         if (retry_max_ <= 0) return false;
         if (attempt >= retry_max_) return false;
 
-        // 传输层失败（连不上、超时）总是可以重试
-        if (transport_error) return true;
-
         bool idempotent = (method == "GET" || method == "HEAD" ||
                            method == "OPTIONS" || method == "PUT" ||
                            method == "DELETE" || method == "TRACE");
+        if (transport_error) {
+            return idempotent || retry_non_idempotent_on_transport_error_;
+        }
         if (!idempotent) return false;
 
         // 明确可重试的状态码
@@ -2333,8 +1916,12 @@ private:
     }
 
     // ---- 生成 Cookie 请求头 ----
-    [[nodiscard]] std::string build_cookie_header(std::string_view path) const {
+    [[nodiscard]] std::string build_cookie_header(
+        std::string_view path, std::string_view host = {},
+        bool secure = false) const {
         if (!cookie_jar_) return {};
+        if (host.empty()) host = host_;
+        const bool use_secure = secure || scheme_ == "https";
         std::lock_guard<std::mutex> lk(jar_mtx_);
         if (jar_.empty()) return {};
 
@@ -2342,9 +1929,9 @@ private:
         for (auto& [name, entry] : jar_) {
             // Secure cookie 只能走 HTTPS（RFC 6265 §5.2.2 / §5.4）
             // 我们只支持 http://，所以 Secure 的 cookie 不发。
-            if (entry.secure && scheme_ != "https") continue;
+            if (entry.secure && !use_secure) continue;
             // 域名匹配（RFC 6265 §5.1.3）
-            if (!entry.domain.empty() && !http::cookie_domain_match(host_, entry.domain)) continue;
+            if (!entry.domain.empty() && !http::cookie_domain_match(host, entry.domain)) continue;
             // 路径匹配（RFC 6265 §5.1.4）
             if (!http::cookie_path_match(path, entry.path)) continue;
             if (!out.empty()) out += "; ";
@@ -2358,158 +1945,6 @@ private:
         return out;
     }
 
-    // ---- 重定向跟随 ----
-    std::optional<ClientResponse> request_with_redirects(
-        std::string method, std::string path, std::string body,
-        std::map<std::string, std::string> headers, AuthInfo auth,
-        std::string content_type) {
-
-        std::string cur_path = base_path_ + path;
-        if (cur_path.empty()) cur_path = "/";
-
-        // 当前请求实际指向的目标（跨域重定向时会变）
-        // 空 = 用默认的 host_ / port_
-        std::string cur_host;
-        int cur_port = 0;
-
-        int redirects = 0;
-        while (true) {
-            auto res = do_request(method, cur_path, body, headers, auth,
-                                  content_type, nullptr, cur_host, cur_port);
-            if (!res) return std::nullopt;
-
-            if (detail::is_redirect_status(res->status) && max_redirects_ > 0 &&
-                redirects < max_redirects_) {
-                auto loc = res->headers.find("location");
-                if (loc != res->headers.end()) {
-                    redirects++;
-
-                    // ---- 解析 Location ----
-                    //
-                    // 三种情况：
-                    //   * 绝对 URL（http://host:port/path）   -> 可能换 origin
-                    //   * 协议相对 URL（//host/path）         -> 换 origin（继承 scheme）
-                    //   * 相对路径（/path 或 path）           -> 同 origin
-                    std::string new_path;
-                    std::string new_host;
-                    int new_port = 0;
-
-                    // 协议相对 URL：先补上 scheme 再按绝对 URL 解析
-                    std::string loc_str = loc->second;
-                    bool protocol_relative =
-                        loc_str.size() >= 2 && loc_str[0] == '/' &&
-                        loc_str[1] == '/';
-                    if (protocol_relative) {
-                        loc_str = "http:" + loc_str;   // 我们只支持 http
-                    }
-
-                    std::string scheme, rhost, rpath;
-                    if (http::split_absolute_url(loc_str, rhost, rpath, new_port, scheme)) {
-                        // 绝对 URL
-                        if (scheme == "https") {
-                            std::fprintf(stderr,
-                                "[mws::Client] 重定向到了 HTTPS 地址，"
-                                "但本客户端未启用 TLS。Location: %s\n",
-                                loc->second.c_str());
-                            return res;
-                        }
-                        // URL 里没写端口 -> 用 http 的默认端口 80
-                        if (new_port == 0) new_port = 80;
-                        new_path = rpath.empty() ? "/" : rpath;
-                        new_host = rhost;
-                    } else {
-                        // 相对路径 -> 保持当前 origin
-                        new_path = http::resolve_location(cur_path, loc->second);
-                        new_host = cur_host;
-                        new_port = cur_port;
-                    }
-
-                    // ---- 跨 origin 要脱敏（安全）----
-                    //
-                    // RFC 7231 §7.1.2 / curl 的做法：
-                    // 重定向到**不同 origin** 时，必须丢掉 Authorization 头，
-                    // 否则你的 token 会泄漏给第三方。
-                    //
-                    // 注意是 origin（host + port），不只是 host ——
-                    // 从 :8080 跳到 :9090 也是不同的服务。
-                    auto make_origin = [](const std::string& h, int p, const std::string& fallback) {
-                        if (h.empty()) return fallback;
-                        std::string o = h;
-                        o += ':';
-                        detail::append_int(o, p);
-                        return o;
-                    };
-                    std::string from_origin = make_origin(cur_host, cur_port, origin());
-                    std::string to_origin = make_origin(new_host, new_port, origin());
-                    bool cross_origin = (from_origin != to_origin);
-
-                    if (cross_origin) {
-                        // 丢掉凭据
-                        headers.erase("authorization");
-                        headers.erase("proxy-authorization");
-                        auth = AuthInfo{};
-                        // 默认头里的 authorization 也要去掉
-                        default_headers_.erase("authorization");
-                        // Cookie 也不能带过去（jar 会按域名重新匹配，
-                        // 但默认头是用户手写的，得手动清）
-                        headers.erase("cookie");
-                    }
-
-                    cur_path = new_path;
-                    cur_host = new_host;
-                    cur_port = new_port;
-
-                    // ---- 303 See Other：一律转 GET（并丢掉 body）----
-                    //
-                    // RFC 7231 §6.4.3：
-                    //   303 -> 用 GET 重新请求
-                    //   301 / 302 -> 历史上浏览器也转 GET，
-                    //                但 POST 保持原方法更符合
-                    //                「幂等重定向」的直觉
-                    //   307 / 308 -> 保持方法和 body 不变
-                    if (res->status == 303) {
-                        method = "GET"; body.clear(); content_type.clear();
-                    } else if (res->status == 301 || res->status == 302) {
-                        // 浏览器行为：POST -> GET
-                        if (method == "POST") {
-                            method = "GET"; body.clear(); content_type.clear();
-                        }
-                    }
-                    // 307 / 308：方法和 body 原样保留
-
-                    continue;
-                }
-            }
-            return res;
-        }
-    }
-
-    // ---- 流式请求主流程 ----
-    //
-    // 与 request() 类似，但响应体通过回调逐块交付。
-    // 流式请求**不跟随重定向**（重定向会产生新的响应体，
-    // 语义上很别扭），也不使用 keep-alive 连接池。
-    std::optional<ClientResponse> request_internal(
-        std::string method, std::string path, std::string body,
-        std::map<std::string, std::string> headers, AuthInfo auth,
-        std::string content_type, ConnState::ChunkCallback cb,
-        OpenCallback on_open = nullptr) {
-
-        if (scheme_ == "https") {
-            std::fprintf(stderr,
-                "[mws::Client] 不支持 HTTPS（TLS 未启用）。URL: %s\n",
-                base_url_.c_str());
-            return std::nullopt;
-        }
-
-        std::string cur_path = base_path_ + path;
-        if (cur_path.empty()) cur_path = "/";
-
-        return do_request(method, cur_path, body, std::move(headers), auth,
-                          std::move(content_type), std::move(cb), "", 0,
-                          std::move(on_open));
-    }
-
     std::optional<ClientResponse> do_request(
         const std::string& method, const std::string& path,
         const std::string& body, std::map<std::string, std::string> headers,
@@ -2518,61 +1953,163 @@ private:
                           content_type, nullptr);
     }
 
+    // libcurl 后端的一次真实往返。公开 API 的事件循环 / socket 细节全部
+    // 收进静态库，这里只负责组装请求和把回调结果翻译回 ClientResponse。
+    struct BridgeCtx {
+        Client* owner = nullptr;
+        int status = -1;
+        std::string body;
+        std::map<std::string, std::string> headers;
+        std::string header_raw;
+        ConnState::ChunkCallback on_chunk;
+        OpenCallback on_open;
+        bool open_notified = false;
+        bool streaming = false;
+        bool aborted = false;
+        std::string error_msg;
+        size_t received = 0;
+        std::string content_encoding;
+        std::unique_ptr<detail::Decoder> decoder;
+    };
+
+    static int bridge_header_cb(void* userdata, const char* data, size_t len) {
+        auto* ctx = static_cast<BridgeCtx*>(userdata);
+        if (!ctx) return 0;
+        ctx->header_raw.append(data, len);
+
+        size_t pos = 0;
+        while ((pos = ctx->header_raw.find('\n')) != std::string::npos) {
+            std::string line = ctx->header_raw.substr(0, pos);
+            ctx->header_raw.erase(0, pos + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+
+            if (line.empty()) {
+                if (!ctx->open_notified && ctx->on_open) {
+                    ctx->open_notified = true;
+                    ctx->on_open(ctx->status, ctx->headers);
+                }
+                continue;
+            }
+
+            const int code = peek_status_code(line);
+            if (code > 0) {
+                ctx->status = code;
+                continue;
+            }
+
+            size_t colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            std::string key(detail::trim(std::string_view(line).substr(0, colon)));
+            detail::lower_inplace(key);
+            std::string value(detail::trim(std::string_view(line).substr(colon + 1)));
+            if (key.empty()) continue;
+
+            auto it = ctx->headers.find(key);
+            if (key == "set-cookie" && it != ctx->headers.end() && !it->second.empty()) {
+                it->second += '\n';
+                it->second += value;
+            } else {
+                ctx->headers[key] = std::move(value);
+                if (key == "content-encoding") {
+                    ctx->content_encoding = ctx->headers[key];
+                }
+            }
+        }
+        return static_cast<int>(len);
+    }
+
+    static size_t bridge_write_cb(void* userdata, const char* data, size_t len) {
+        auto* ctx = static_cast<BridgeCtx*>(userdata);
+        if (!ctx || !ctx->owner) return 0;
+        if (len == 0) return 0;
+        if (ctx->aborted) return 0;
+
+        // body_limit_ 限制的是内存缓冲，流式回调模式不缓存完整响应，不能套它。
+        const size_t limit = ctx->streaming ? 0 : ctx->owner->body_limit_;
+        if (limit > 0 && ctx->received > limit - std::min(limit, len)) {
+            ctx->error_msg = "响应体超过上限";
+            ctx->aborted = true;
+            return 0;
+        }
+        ctx->received += len;
+
+        if (!ctx->streaming) {
+            ctx->body.append(data, len);
+            return len;
+        }
+
+        std::string out;
+        if (ctx->owner->accept_compressed_ && !ctx->content_encoding.empty()) {
+            if (!ctx->decoder) {
+                ctx->decoder = std::make_unique<detail::Decoder>(
+                    ctx->content_encoding, limit);
+            }
+            if (!ctx->decoder->supported() ||
+                !ctx->decoder->feed(data, len, out)) {
+                ctx->error_msg = "解压失败: " + ctx->content_encoding;
+                ctx->aborted = true;
+                return 0;
+            }
+        } else {
+            out.assign(data, len);
+        }
+
+        if (ctx->on_chunk && !ctx->on_chunk(out, false)) {
+            ctx->error_msg = "流式回调请求中止";
+            ctx->aborted = true;
+            return 0;
+        }
+        return len;
+    }
+
+    static void bridge_socket_cb(void* userdata, uintptr_t fd) {
+        auto* ctx = static_cast<BridgeCtx*>(userdata);
+        if (!ctx || !ctx->owner) return;
+        detail::apply_socket_tuning(
+            static_cast<LIBUS_SOCKET_DESCRIPTOR>(fd),
+            ctx->owner->tcp_nodelay_, ctx->owner->socket_buffer_size_,
+            ctx->owner->socket_option_);
+    }
+
     // 带流式回调的请求
     //
-    // on_chunk 非空时进入流式模式：响应体不进内存缓冲，
-    // 边收边交给回调。
-    //
+    // on_chunk 非空时进入流式模式：响应体不进内存缓冲，边收边交给回调。
     // on_open 非空时：响应头到达时触发一次 (status, headers)。
-    // 主要给 SSE 用 —— 让调用方知道「连接已建立」，
-    // 而不是只能等第一个事件。
-    //
-    // target_host 非空时：**连接到 target_host:target_port** 而不是
-    // 原始的 host_:port_（跨域重定向用）。
+    // target_host 非空时：连接到 target_host:target_port（跨域重定向用）。
     std::optional<ClientResponse> do_request(
-        const std::string& method, const std::string& path,
-        const std::string& body, std::map<std::string, std::string> headers,
+        std::string method, std::string path,
+        std::string body, std::map<std::string, std::string> headers,
         AuthInfo auth, const std::string& content_type,
         ConnState::ChunkCallback on_chunk,
         const std::string& target_host = "", int target_port = 0,
-        OpenCallback on_open = nullptr) {
-
-        // ---- 组装请求 ----
-        //
-        // 注意：所有请求头的 key 都归一化成小写。
-        //
-        // 为什么？HTTP 头本身不区分大小写，但内部用 map 存，
-        // 如果用户传了 "Content-Type" 而框架查 "content-type"，
-        // 就会变成两个头同时发出去（或者后者覆盖不掉前者）。
-        // 归一化之后，「查得到」和「发出去」永远一致。
-        std::map<std::string, std::string> hdrs;
+        OpenCallback on_open = nullptr, bool skip_jar_cookies = false) {
+        ClientRequest creq;
+        creq.method = method;
+        creq.path = path;
+        creq.body = body;
         for (auto& [k, v] : headers) {
             std::string lk(k);
             detail::lower_inplace(lk);
-            hdrs.emplace(std::move(lk), v);
+            creq.headers.emplace(std::move(lk), v);
         }
-        for (auto& [k, v] : default_headers_) hdrs.emplace(k, v);
+        for (auto& [k, v] : default_headers_) creq.headers.emplace(k, v);
+        for (const auto& fn : interceptors_) {
+            if (fn.on_request && !fn.on_request(creq)) {
+                ClientResponse aborted;
+                aborted.status = 0;
+                return aborted;
+            }
+        }
+        std::string req_method = creq.method;
+        std::string req_path = creq.path;
+        std::string req_body = creq.body;
+        std::map<std::string, std::string> hdrs = std::move(creq.headers);
         if (auth.type == AuthType::basic) {
             hdrs["authorization"] = basic_credential(auth.user, auth.pass);
         } else if (auth.type == AuthType::bearer) {
             hdrs["authorization"] = "Bearer " + auth.token;
         }
         if (accept_compressed_ && !hdrs.count("accept-encoding")) {
-            // 只声明「本客户端真的能解码」的编码。
-            //
-            // 注意：不能写成
-            //     std::string ae = "gzip, deflate";
-            // #ifdef MWS_WITH_BROTLI
-            //     ae = "br, gzip, deflate";
-            // #endif
-            // #ifdef MWS_WITH_ZSTD
-            //     ae = "zstd, br, gzip, deflate";
-            // #endif
-            // 那样在「有 zstd 但没 brotli」的构建里会声明 br，
-            // 而客户端根本解不了 br —— 服务器就会回一份 br 压缩体，
-            // 结果 decompress_body() 返回 false，body 保持压缩状态。
-            //
-            // 所以这里**按可用性累加**，顺序即偏好顺序（q 值隐含从高到低）。
             std::string ae;
             auto add_enc = [&ae](const char* name) {
                 if (!ae.empty()) ae += ", ";
@@ -2591,479 +2128,152 @@ private:
         if (!content_type.empty() && !hdrs.count("content-type")) {
             hdrs["content-type"] = content_type;
         }
-        // Cookie jar：自动带上匹配的 cookie
-        if (cookie_jar_ && !hdrs.count("cookie")) {
-            auto ck = build_cookie_header(path);
+        // 当前请求实际指向的目标（跨域重定向时会变）。
+        std::string req_host = target_host.empty() ? host_ : target_host;
+        int req_port = target_host.empty() ? port_ : target_port;
+        if (req_port <= 0) req_port = port_;
+        if (cookie_jar_ && !skip_jar_cookies && !hdrs.count("cookie")) {
+            auto ck = build_cookie_header(path, req_host, scheme_ == "https");
             if (!ck.empty()) hdrs["cookie"] = ck;
         }
-        bool has_len = hdrs.count("content-length") > 0;
-        bool has_body = !body.empty() || method == "POST" || method == "PUT" ||
-                        method == "PATCH";
-        if (!has_len && has_body) {
-            std::string v; v.reserve(24); detail::append_int(v, body.size());
+        const bool has_body = !req_body.empty() || req_method == "POST" ||
+                              req_method == "PUT" || req_method == "PATCH";
+        if (!hdrs.count("content-length") && has_body) {
+            std::string v;
+            detail::append_int(v, req_body.size());
             hdrs["content-length"] = std::move(v);
         }
 
-        std::string req;
-        req.reserve(256 + body.size());
-        req += method + " " + path + " HTTP/1.1\r\n";
-
-        bool has_host = false;
-        for (auto& [k, v] : hdrs) if (k == "host") has_host = true;
-        if (!has_host) {
-            // Host 头必须是**实际连接的目标**（跨域重定向时会变）
-            std::string hostport = target_host.empty() ? host_ : target_host;
-            int hp = target_host.empty() ? port_ : target_port;
-            bool default_port = (hp == 80 && scheme_ == "http") ||
-                                (hp == 443 && scheme_ == "https");
-            if (!default_port) { hostport += ':'; detail::append_int(hostport, hp); }
-            req += "Host: " + hostport + "\r\n";
+        std::string url_host = req_host;
+        if (url_host.find(':') != std::string::npos && url_host.front() != '[') {
+            url_host = '[' + url_host + ']';
         }
-        for (auto& [k, v] : hdrs) req += k + ": " + v + "\r\n";
-        // 池模式用 keep-alive，普通模式仍然每次关连接（行为不变）
-        req += pool_mode_ ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
-        req += "\r\n";
+        std::string url = scheme_ + "://" + url_host;
+        const bool default_port = (req_port == 80 && scheme_ == "http") ||
+                                  (req_port == 443 && scheme_ == "https");
+        if (!default_port) {
+            url += ':';
+            detail::append_int(url, req_port);
+        }
+        std::string full_path = req_path.empty() ? "/" : req_path;
+        if (full_path.front() != '/') full_path.insert(full_path.begin(), '/');
+        url += full_path;
+        creq.url = url;
 
-        // ---- Expect: 100-continue ----
-        //
-        // 客户端声明了 Expect: 100-continue 时，
-        // **先只发请求头**，等服务器回了 100 Continue 再发 body。
-        // （这是 HTTP/1.1 的标准流程，能省掉「服务器拒绝但 body 已经发了」的带宽浪费。）
-        bool expect_continue = false;
-        for (auto& [k, v] : hdrs) {
-            // starts_with（C++20）而不是
-            //    `v.size() >= 15 && v.compare(0, 15, "100-continue") == 0`
-            //    —— 手写的 `15` 和字面量长度重复，是典型的 bug 温床。
-            if (k == "expect" && detail::expect_continue_value(v)) {
-                expect_continue = true;
-                break;
+        std::string proxy_url;
+        if (proxy_enabled_ && !proxy_host_.empty()) {
+            proxy_url = proxy_scheme_.empty() ? "http" : proxy_scheme_;
+            proxy_url += "://";
+            proxy_url += proxy_host_;
+            proxy_url += ':';
+            detail::append_int(proxy_url, proxy_port_);
+            if (!proxy_path_.empty()) proxy_url += proxy_path_;
+        }
+
+        std::vector<std::pair<std::string, std::string>> storage;
+        storage.reserve(hdrs.size() + 2);
+        for (const auto& [k, v] : hdrs) storage.emplace_back(k, v);
+        if (!hdrs.count("host")) {
+            std::string hostport = url_host;
+            if (!default_port) {
+                hostport += ':';
+                detail::append_int(hostport, req_port);
             }
+            storage.emplace_back("host", std::move(hostport));
+        }
+        // 连接池按 keep_alive 设置决定；流式请求不复用连接。
+        const bool keep_alive = pool_mode_ && !on_chunk;
+        storage.emplace_back("connection", keep_alive ? "keep-alive" : "close");
+
+        std::vector<mws_http_header> ref_headers;
+        ref_headers.reserve(storage.size());
+        for (const auto& [k, v] : storage) {
+            ref_headers.push_back({k.c_str(), v.c_str()});
         }
 
-        std::string pending_body;
-        if (expect_continue && !body.empty()) {
-            // body 暂存，等 100 Continue 到了再发
-            pending_body = std::move(body);
-            // Content-Length 已经在 hdrs 里了（上面算过），这里不用重复写
-        } else {
-            req += body;
-        }
+        BridgeCtx ctx;
+        ctx.owner = this;
+        ctx.on_chunk = std::move(on_chunk);
+        ctx.on_open = std::move(on_open);
+        ctx.streaming = static_cast<bool>(ctx.on_chunk);
 
-        // ---- 建立连接 ----
-        //
-        // 池模式：先从空闲队列取一条能复用的连接；
-        // 没有才新建。
-        //
-        // 注意：连接池只在**同 origin** 内复用。
-        // 重定向到别的 origin 时必须新建连接（不能复用原目标的 socket），
-        // 否则会把请求发到错误的主机上。
-        if (!ensure_loop()) return std::nullopt;
+        mws_http_request req{};
+        req.method = req_method.c_str();
+        req.url = url.c_str();
+        req.body = req_body.empty() ? nullptr : req_body.data();
+        req.body_len = req_body.size();
+        req.headers = ref_headers.empty() ? nullptr : ref_headers.data();
+        req.header_count = ref_headers.size();
+        // 流式请求用「读空闲」判定，不限制总下载时长；
+        // 低速率超时由底层以秒粒度执行（最短 1 秒）。
+        req.timeout_ms = ctx.streaming ? 0 : static_cast<long>(timeout_.count());
+        req.connect_timeout_ms = static_cast<long>(connect_timeout_.count());
+        req.idle_timeout_ms = ctx.streaming ? static_cast<long>(timeout_.count()) : 0;
+        req.proxy = proxy_url.empty() ? nullptr : proxy_url.c_str();
+        req.unix_socket = unix_socket_path_.empty() ? nullptr : unix_socket_path_.c_str();
+        req.keep_alive = keep_alive ? 1 : 0;
+        req.userdata = &ctx;
+        req.on_header = &Client::bridge_header_cb;
+        req.on_write = &Client::bridge_write_cb;
+        req.on_socket = &Client::bridge_socket_cb;
 
-        struct us_socket_t* sock = nullptr;
-        bool reused = false;
+        {
+            std::lock_guard<std::mutex> lk(http_session_mtx_);
+            if (!http_session_) http_session_ = mws_http_session_create();
+            if (!http_session_) return std::nullopt;
 
-        // 本次请求实际连接的目标（重定向到别的 origin 时会变）
-        //
-        // IPv6 要**去掉方括号**再连 socket：
-        //   Host 头里是 "[::1]:8080"（RFC 3986 要求带括号）
-        //   但 connect() 要的是 "::1"
-        const std::string& conn_host_raw =
-            target_host.empty() ? host_ : target_host;
-        std::string conn_host_storage;
-        if (!conn_host_raw.empty() && conn_host_raw.front() == '[') {
-            conn_host_storage = http::strip_ipv6_brackets(conn_host_raw);
-        }
-        const std::string& conn_host = conn_host_storage.empty()
-                                           ? conn_host_raw
-                                           : conn_host_storage;
-        int conn_port = target_host.empty() ? port_ : target_port;
-
-        if (pool_mode_ && target_host.empty()) {
-            std::lock_guard<std::mutex> lk(pool_mtx_);
-            while (!free_socks_.empty()) {
-                struct us_socket_t* cand = free_socks_.back();
-                free_socks_.pop_back();
-                if (!cand) continue;
-                // 服务器可能已经悄悄关了这条连接 —— 检查一下
-                // us_socket_is_closed：返回非 0 表示这条 socket 已经不能用了
-                if (us_socket_is_closed(0, cand)) {
-                    ++closed_;
-                    continue;
-                }
-                sock = cand;
-                reused = true;
-                ++reused_;
-                // 从池中取出：清掉池标记，避免 on_close 再去找池子
-                if (auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, cand))) {
-                    slot->in_pool = false;
-                }
-                break;
-            }
-        }
-
-        if (!sock) {
-            // ---- 连接目标 ----
-            //
-            // 三种情况：
-            //   1. Unix domain socket  -> 连本机路径
-            //   2. 代理                -> 连代理服务器（之后发 CONNECT）
-            //   3. 普通                -> 连 host:port
-            if (!unix_socket_path_.empty() && target_host.empty()) {
-                // Unix socket 的 resolve 回调是 0（不是 nullptr）
-                sock = us_socket_context_connect_unix(0, loop_ctx_,
-                                                      unix_socket_path_.c_str(),
-                                                      0, sizeof(SocketSlot));
-            } else if (proxy_enabled_) {
-                sock = us_socket_context_connect(0, loop_ctx_, proxy_host_.c_str(),
-                                                 proxy_port_, nullptr, 0,
-                                                 sizeof(SocketSlot));
-            } else {
-                sock = us_socket_context_connect(0, loop_ctx_, conn_host.c_str(),
-                                                 conn_port, nullptr, 0,
-                                                 sizeof(SocketSlot));
-            }
-            if (!sock) {
-                std::fprintf(stderr, "[mws::Client] 无法创建连接套接字\n");
+            mws_http_result result{};
+            mws_http_perform(http_session_, &req, &result);
+            if (ctx.aborted || !result.ok || ctx.status <= 0) {
                 return std::nullopt;
             }
-            if (pool_mode_ && target_host.empty()) {
-                std::lock_guard<std::mutex> lk(pool_mtx_);
-                ++created_;
-            }
         }
 
-        // 用 unique_ptr 持有，直到 socket 接管为止。
-        //
-        // 原因：从这里到下面的 `delete st` 之间有 200+ 行代码，
-        // 包含 std::string 拼接、std::map 查找、std::function 赋值等
-        // **可能抛 std::bad_alloc** 的操作。
-        // 裸指针的话，任何一处抛出都会泄漏 ConnState（和 socket）。
-        //
-        // unique_ptr 在栈展开时自动释放 —— 异常安全。
-        // socket 那边由 uSockets 的 close 回调负责回收。
-        auto st_holder = std::make_unique<ConnState>();
-        ConnState* st = st_holder.get();
-        st->body_limit = body_limit_;
-        st->request = std::move(req);
-        // 流式模式：响应体不缓冲，边收边回调
-        if (on_chunk) {
-            st->streaming = true;
-            st->on_chunk = std::move(on_chunk);
-        }
-        // 响应头到达回调（流式模式）
-        if (on_open) st->on_open = std::move(on_open);
-        // 代理模式：先把 CONNECT 请求准备好，隧道建好后才发业务请求
-        if (proxy_enabled_) {
-            st->proxy_connecting = true;
-            std::string target = host_;
-            if (port_ != 80) { target += ':'; detail::append_int(target, port_); }
-            st->connect_request = "CONNECT " + target + " HTTP/1.1\r\n";
-            st->connect_request += "Host: " + target + "\r\n";
-            // 代理认证（如果有）
-            auto pa = default_headers_.find("proxy-authorization");
-            if (pa != default_headers_.end()) {
-                st->connect_request += "Proxy-Authorization: " + pa->second + "\r\n";
-            }
-            st->connect_request += "\r\n";
-        }
-        // Expect: 100-continue：body 先不发，等服务器的 100
-        if (!pending_body.empty()) {
-            st->body_to_send = std::move(pending_body);
-            st->expect_continue_seen = true;
-        }
-
-        auto* slot = static_cast<SocketSlot*>(us_socket_ext(0, sock));
-        // 所有权**暂时**留在 st_holder（unique_ptr）手里。
-        //
-        // 关键点：这里**不要** st_holder.release()。
-        //
-        // 原因：收尾时会把 slot->st 置空（避免 close 回调二次访问），
-        // 然后由本函数自己 delete st。如果在这里就 release()，
-        // 那么「分配 st」到「delete st」之间任何一处抛出，
-        // st 就会泄漏 —— unique_ptr 的保护正好被绕过了。
-        //
-        // 所以：slot->st = st 只是让 socket 的回调能找到 st，
-        // 真正的所有权始终在 st_holder 手里，直到函数结束。
-        slot->st = st;
-        // us_socket_ext 返回的是**未构造的原始内存**：
-        //   SocketSlot 的默认成员初始值不会生效，owner/in_pool 是垃圾值。
-        //   on_close 会读 in_pool/owner 决定是否从连接池摘除 ——
-        //   不初始化的话会拿垃圾指针去调 reap_pooled（SegFault）。
-        slot->owner = this;
-        slot->in_pool = false;
-
-        // ---- socket 的异常安全 ----
-        //
-        // 如果上面到函数结尾之间抛出（比如 std::string 的 erase/append
-        // 抛 bad_alloc），socket 会泄漏 —— uSockets 不知道我们要放弃它。
-        //
-        // 用一个 RAII guard 兜住：异常时关闭 socket。
-        //
-        // 注意 guard 只管 socket，不管 st（st 由 st_holder 管）。
-        // 关闭顺序：先让 socket 不再回调（slot->st = nullptr），
-        // 再关 socket —— 和正常收尾路径的顺序一致。
-        struct SocketGuard {
-            struct us_socket_t* s;
-            SocketSlot* sl;
-            bool active = true;
-            ~SocketGuard() {
-                if (!active) return;
-                // 断开关联，避免 close 回调访问已释放的 st
-                if (sl) sl->st = nullptr;
-                if (s) us_socket_close(0, s, 0, nullptr);
-            }
-            void dismiss() { active = false; }
-        } socket_guard{sock, slot};
-
-        // socket 超时（秒）
-        //
-        // 这里必须用 timeout_（**总**超时预算），不能用 connect_timeout_。
-        //
-        // 原因：us_socket_timeout 设的是 uSockets 的**连接级不活动超时**，
-        // 它覆盖 connect + write + read 的整个生命周期。
-        // 如果这里用 connect_timeout_（默认 10s），那么：
-        //   * 用户设 timeout(60s) 也没用 —— 10s 后 socket 就被 uSockets 掐了
-        //   * 一个正常但慢的响应（比如大文件下载 15s）会被误杀
-        //
-        // connect_timeout_ 单独在下面的连接阶段用墙钟判断（见 do_request）。
-        {
-            const int st_sec = static_cast<int>(
-                std::max<int64_t>(1, timeout_.count() / 1000));
-            us_socket_timeout(0, sock, static_cast<unsigned int>(st_sec));
-        }
-        apply_socket_options(sock);
-
-        // ---- 复用连接：立即发请求 ----
-        //
-        // 新建连接时，请求是在 on_open 回调里发的（那时才连上）。
-        // 但复用的连接**已经是可写状态**，on_open 不会再触发，
-        // 所以必须在这里立刻写出去，否则会一直等到超时。
-        //
-        // 代理模式例外：复用的连接隧道已经建好了，直接发业务请求。
-        if (reused) {
-            if (st->proxy_connecting) {
-                // 理论上不会发生（池里存的是已建好隧道的连接），
-                // 但保险起见：重新发 CONNECT
-                int written = write_all(sock, st->connect_request.data(),
-                                        st->connect_request.size());
-                if (written < 0 || written == 0) {
-                    st->error = true;
-                    st->error_msg = "复用连接已失效";
-                    st->done = true;
-                  } else if (static_cast<size_t>(written) < st->connect_request.size()) {
-                      st->connect_request.erase(0, static_cast<size_t>(written));
-                  } else {
-                    st->connect_request.clear();
+        if (ctx.streaming) {
+            if (ctx.decoder) {
+                std::string tail;
+                if (!ctx.decoder->feed("", 0, tail)) return std::nullopt;
+                if (!tail.empty() && ctx.on_chunk && !ctx.on_chunk(tail, false)) {
+                    return std::nullopt;
                 }
-            } else {
-                int written = write_all(sock, st->request.data(),
-                                        st->request.size());
-                if (written < 0 || written == 0) {
-                    // 连接其实已经断了（服务器悄悄关了）—— 当作失败
-                    st->error = true;
-                    st->error_msg = "复用连接已失效";
-                    st->done = true;
-                  } else if (static_cast<size_t>(written) < st->request.size()) {
-                      st->request.erase(0, static_cast<size_t>(written));
-                  } else {
-                    st->request.clear();
+            }
+            if (ctx.on_chunk && !ctx.on_chunk({}, true)) return std::nullopt;
+        } else if (accept_compressed_) {
+            auto ce = ctx.headers.find("content-encoding");
+            if (ce != ctx.headers.end() && !ce->second.empty()) {
+                std::string decoded;
+                if (decompress_body(ctx.body, ce->second, decoded, body_limit_)) {
+                    ctx.body = std::move(decoded);
+                    ctx.headers.erase("content-encoding");
+                    ctx.headers.erase("content-length");
                 }
             }
         }
 
-        // ---- 事件循环：等响应完成 ----
-        //
-        // 两阶段超时：连接阶段用 connect_timeout_，连上之后等响应用 timeout_。
-        auto connect_deadline =
-            std::chrono::steady_clock::now() + connect_timeout_;
-        auto deadline = std::chrono::steady_clock::now() + timeout_;
-
-        // ---- 等待策略：先快后慢 ----
-        //
-        // 问题是这是个**忙等**循环：
-        //     while (!st->done) { us_loop_pump(loop_); sleep_for(1ms); }
-        //
-        // 固定 1ms 的 sleep 有两个毛病：
-        //   1) **延迟高**：响应在 1ms 之后到达，也要等这一轮 sleep 结束
-        //      才被发现 —— 平均多等 0.5ms
-        //   2) **CPU 浪费**：每次 sleep 醒来都要重新进一次系统调用
-        //      （Windows 上是 WaitForSingleObject）
-        //
-        // 解法：自适应退避（见 detail::AdaptiveBackoff）
-        //   * 前几轮用纯自旋 —— 响应通常在微秒级到达，自旋能立刻发现，
-        //     零延迟
-        //   * 之后逐步加大到 1ms —— 避免长时间等待时白烧 CPU
-        //
-        // 典型场景：
-        //   * 本机 / 内网响应（< 100µs）-> 几乎全程自旋，延迟最低
-        //   * 跨网响应（10-50ms）-> 前几轮自旋，之后退避到 1ms
-        detail::AdaptiveBackoff backoff;
-
-        while (!st->done) {
-            us_loop_pump(loop_);
-            if (st->done) break;
-            auto now = std::chrono::steady_clock::now();
-            if (now > deadline) {
-                st->error = true;
-                st->error_msg = "请求超时";
-                st->done = true;
-                break;
-            }
-            // 还在连接阶段的话，另外用 connect_timeout_ 卡一道：
-            // 目标不可达 / 防火墙丢包时，不会干等到总超时。
-            if (!st->connected && now > connect_deadline) {
-                st->error = true;
-                st->error_msg = "连接超时";
-                st->done = true;
-                break;
-            }
-            // ---- 让出 CPU（自适应）----
-            if (backoff.should_sleep()) {
-                std::this_thread::sleep_for(backoff.delay());
-            }
+        ClientResponse res;
+        res.status = ctx.status;
+        res.body = std::move(ctx.body);
+        res.headers = std::move(ctx.headers);
+        for (const auto& fn : interceptors_) {
+            if (fn.on_response) fn.on_response(creq, res);
         }
-
-        // 收尾
-        std::optional<ClientResponse> out;
-        if (!st->error && st->status > 0) {
-            ClientResponse res;
-            res.status = st->status;
-            res.headers = std::move(st->headers);
-            res.body = std::move(st->body);
-
-            // 自动解压
-            //
-            // 只有当客户端「愿意接收压缩」时才解压。
-            // accept_compressed(false) 意味着用户想自己看原始字节，
-            // 这时保留 content-encoding 头和压缩体不动。
-            //
-            // Content-Encoding 可能是列表（"gzip, br"），
-            // 所以用 parse_content_encoding 判断，不要直接比字符串。
-            auto ce = res.headers.find("content-encoding");
-            if (accept_compressed_ && ce != res.headers.end()) {
-                detail::ContentEncodings enc =
-                    detail::parse_content_encoding(ce->second);
-                if (!enc.is_identity() && !enc.empty()) {
-                    if (st->streaming) {
-                        // 流式：数据在 emit_chunk 里已经解压过了
-                        res.headers.erase("content-encoding");
-                        res.headers.erase("content-length");
-                    } else {
-                        std::string decoded;
-                        // 用 body_limit_ 作为解压后的大小上限 ——
-                        // 防「解压炸弹」（压缩比可以到 1000:1）
-                        if (decompress_body(res.body, ce->second, decoded,
-                                            body_limit_)) {
-                            res.body = std::move(decoded);
-                            res.headers.erase("content-encoding");
-                            res.headers.erase("content-length");
-                        } else {
-                            // 解压失败：body 保持压缩状态，
-                            // content-encoding 头也保留 ——
-                            // 让调用方知道拿到的还是压缩字节。
-                            std::fprintf(stderr,
-                                "[mws::Client] 解压失败（Content-Encoding: %s）\n",
-                                ce->second.c_str());
-                        }
-                    }
-                }
-            }
-            out = std::move(res);
-        } else {
-            std::string err = st->error_msg.empty() ? "请求失败" : st->error_msg;
-            std::fprintf(stderr, "[mws::Client] %s\n", err.c_str());
-        }
-
-        // 收尾：先断开 socket 与 state 的关联，再决定是关闭还是归还池子。
-        // 顺序很重要：us_socket_close 会触发 on_close 回调，
-        // 那时回调里还会访问 slot->st。
-        slot->st = nullptr;
-
-        // 能不能归还给池子？
-        //
-        // 条件：
-        //   1. 池模式开着
-        //   2. 这次请求成功（没超时、没报错）
-        //   3. 服务器没说「Connection: close」
-        //   4. 响应体已经完整读完（否则残留字节会污染下一个请求）
-        //   5. 空闲队列没满
-        bool reusable = false;
-        if (pool_mode_ && !st->error && st->status > 0 && !st->connection_close) {
-            // 服务器主动关的连接头
-            //
-            // 用 has_token 而不是 find("close")：
-            //   * "Connection: Close" / "CLOSE" 大小写都算
-            //   * "Connection: keep-alive, close" 要能认出 close
-            //   * "Connection: xclose" 不能误判
-            auto cc = st->headers.find("connection");
-            if (cc == st->headers.end() ||
-                !detail::has_token(cc->second, "close")) {
-                reusable = true;
-            }
-        }
-
-        if (reusable) {
-            bool full = false;
-            {
-                std::lock_guard<std::mutex> lk(pool_mtx_);
-                if (static_cast<int>(free_socks_.size()) >= max_idle_) {
-                    full = true;
-                } else {
-                    // 标记为「在池中」—— on_close 靠它把被服务端关闭的连接摘除
-                    if (auto* pslot = static_cast<SocketSlot*>(us_socket_ext(0, sock))) {
-                        pslot->owner = this;
-                        pslot->in_pool = true;
-                    }
-                    free_socks_.push_back(sock);
-                }
-            }
-            if (full) {
-                // 池满了，关掉这条
-                if (!st->closed) {
-                    st->closed = true;
-                    us_socket_close(0, sock, 0, nullptr);
-                }
-                std::lock_guard<std::mutex> lk(pool_mtx_);
-                ++closed_;
-                socket_guard.dismiss();   // socket 已显式关闭
-            } else {
-                // 归还给池子 —— socket 归池子管，guard 不该再关它
-                socket_guard.dismiss();
-            }
-        } else {
-            if (!st->closed) {
-                st->closed = true;
-                us_socket_close(0, sock, 0, nullptr);
-            }
-            if (pool_mode_) {
-                std::lock_guard<std::mutex> lk(pool_mtx_);
-                ++closed_;
-            }
-            socket_guard.dismiss();   // socket 已显式关闭
-        }
-        // st 由 st_holder（unique_ptr）自动释放 —— 不要 delete st。
-        //
-        // 注意：上面已经把 slot->st 置空了，所以 socket 的 close 回调
-        // 不会再去访问 st —— 不存在双重释放。
-        st_holder.reset();
-
-        return out;
+        return res;
     }
 
-    void apply_socket_options(struct us_socket_t* sock) {
-        detail::apply_socket_tuning_to(sock, tcp_nodelay_, socket_buffer_size_, socket_option_);
-    }
     std::unique_ptr<Client> clone_for_async() const {
         auto c = std::make_unique<Client>(base_url_);
         c->max_redirects_ = max_redirects_; c->timeout_ = timeout_; c->connect_timeout_ = connect_timeout_;
         c->accept_compressed_ = accept_compressed_; c->body_limit_ = body_limit_; c->tcp_nodelay_ = tcp_nodelay_;
         c->socket_buffer_size_ = socket_buffer_size_; c->socket_option_ = socket_option_;
         c->retry_max_ = retry_max_; c->retry_base_delay_ = retry_base_delay_; c->retry_max_delay_ = retry_max_delay_;
-        c->retry_policy_ = retry_policy_; c->proxy_enabled_ = proxy_enabled_; c->proxy_scheme_ = proxy_scheme_;
+        c->retry_policy_ = retry_policy_;
+        c->retry_non_idempotent_on_transport_error_ = retry_non_idempotent_on_transport_error_;
+        c->proxy_enabled_ = proxy_enabled_; c->proxy_scheme_ = proxy_scheme_;
         c->proxy_host_ = proxy_host_; c->proxy_port_ = proxy_port_; c->proxy_path_ = proxy_path_;
         c->unix_socket_path_ = unix_socket_path_; c->cookie_jar_ = cookie_jar_;
         { std::lock_guard<std::mutex> lk(jar_mtx_); c->jar_ = jar_; }
         c->default_headers_ = default_headers_; c->pool_mode_ = pool_mode_; c->max_idle_ = max_idle_;
+        c->interceptors_ = interceptors_;
         return c;
     }
     template <typename Fn>
@@ -3082,61 +2292,9 @@ private:
         }).detach();
     }
 
-    // uSockets 要求 pre_cb / post_cb / wakeup_cb 非空，否则 libuv 后端会崩溃
-    static void loop_noop(struct us_loop_t*) {}
-
-    bool ensure_loop() {
-        if (loop_) return true;
-        loop_ = us_create_loop(nullptr, loop_noop, loop_noop, loop_noop, 0);
-        if (!loop_) return false;
-        loop_ctx_ = us_create_socket_context(0, loop_, 0, {});
-        if (!loop_ctx_) return false;
-        us_socket_context_on_open(0, loop_ctx_, on_open);
-        us_socket_context_on_data(0, loop_ctx_, on_data);
-        us_socket_context_on_writable(0, loop_ctx_, on_writable);
-        us_socket_context_on_close(0, loop_ctx_, on_close);
-        us_socket_context_on_timeout(0, loop_ctx_, on_socket_timeout);
-        us_socket_context_on_connect_error(0, loop_ctx_, on_connect_error);
-        // on_end 必须注册：收到 FIN 时 uSockets 会直接调用它，
-        // 没注册就是空指针调用 -> 崩溃。
-        us_socket_context_on_end(0, loop_ctx_, on_end);
-        return true;
-    }
-
     // ---- 内容解码 ----
     //
     // 真正的实现放在 mws_decompress.hpp 里（客户端和服务端共用）。
-    // 这里只是薄薄一层封装，把失败翻译成框架的错误状态。
-    //
-    // 流式解压：边收边解，需要保持解压器状态（zlib / brotli / zstd 都是流式的）。
-    //
-    // 返回 false 表示出错（框架会终止这次请求）。
-    //
-    // max_output 是**解压后**的大小上限 —— 防「解压炸弹」：
-    // gzip 的压缩比可以到 1000:1，
-    // 1MB 的响应能膨胀成 1GB，不限制就是内存炸弹。
-    static bool decompress_chunk(std::string_view encoding,
-                                 std::string_view data, std::string& out,
-                                 ConnState* st, size_t max_output = 0) {
-        if (!st->decoder) {
-            st->decoder = std::make_unique<detail::Decoder>(encoding, max_output);
-        }
-        if (!st->decoder->supported()) {
-            st->error = true;
-            st->error_msg = "不支持的 Content-Encoding: " + std::string(encoding);
-            st->done = true;
-            return false;
-        }
-        if (!st->decoder->feed(data, out)) {
-            st->error = true;
-            st->error_msg = "解压失败: " + std::string(encoding);
-            st->done = true;
-            return false;
-        }
-        return true;
-    }
-
-    // 一次性解压整个 body。
     //
     // encoding 可以是编码列表（"gzip, br"），按 RFC 9110 逆序解压。
     static bool decompress_body(std::string_view data,
@@ -3156,6 +2314,7 @@ private:
 
     // 默认请求头（key 全小写）；less<> 透明比较使 erase/find 可用小写 string_view 免分配
     std::map<std::string, std::string, std::less<>> default_headers_;
+    std::vector<ClientInterceptor> interceptors_;
     int max_redirects_ = 3;
     std::chrono::milliseconds timeout_{30000};
     std::chrono::milliseconds connect_timeout_{10000};
@@ -3170,6 +2329,7 @@ private:
     std::chrono::milliseconds retry_base_delay_{100};
     std::chrono::milliseconds retry_max_delay_{5000};
     std::function<int(const std::string&, int, bool)> retry_policy_;
+    bool retry_non_idempotent_on_transport_error_ = false;
 
     // ---- 代理 ----
     bool proxy_enabled_ = false;
@@ -3189,14 +2349,10 @@ private:
     // ---- Keep-Alive 连接池 ----
     bool pool_mode_ = false;
     int max_idle_ = 4;
-    mutable std::mutex pool_mtx_;
-    std::vector<struct us_socket_t*> free_socks_;
-    int created_ = 0;
-    int reused_ = 0;
-    int closed_ = 0;
 
-    struct us_loop_t* loop_ = nullptr;
-    struct us_socket_context_t* loop_ctx_ = nullptr;
+    // ---- libcurl 会话（连接复用由 libcurl 内部管理）----
+    mutable std::mutex http_session_mtx_;
+    mws_http_session* http_session_ = nullptr;
 };
 
 // ===========================================================================
@@ -3232,18 +2388,10 @@ public:
 
     Stats stats() const {
         Stats s;
-        // 拷贝一份 shared_ptr 列表再统计，免得统计过程中另一个线程
-        // 刚好把 Client 从 clients_ 里移除。
-        // copy-construct 而不是 copy-assign：GCC 在 -O2 下会对
-        // shared_ptr::operator= 的内部路径误报 -Wnull-dereference
-        // （shared_ptr 本身对 null 是安全的），copy-construct 没有这个误报。
-        std::vector<std::shared_ptr<Client>> snapshot;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            snapshot = std::vector<std::shared_ptr<Client>>(clients_);
-        }
-        for (auto& c : snapshot) {
-            if (!c) continue;   // 理论上不会为 null（clients_ 里都是活着的）
+        std::lock_guard<std::mutex> lk(mtx_);
+        // clients_ 在池存活期间只增不删，直接持锁统计；
+        // copy-construct 快照会触发 GCC -O2 的 shared_ptr 误报。
+        for (const auto& c : clients_) {
             auto ps = c->pool_stats();
             s.created += ps.created;
             s.reused += ps.reused;
@@ -3260,6 +2408,7 @@ public:
     // 池销毁后，登记的 Client 会全部析构（池是唯一所有者）。
     [[nodiscard]] size_t client_count() const {
         std::lock_guard<std::mutex> lk(mtx_);
+        prune_clients_locked();
         return clients_.size();
     }
 
@@ -3446,6 +2595,10 @@ public:
     }
     void user_agent(std::string ua) { forward<&Client::user_agent>(std::move(ua)); }
     void timeout(std::chrono::milliseconds ms) { forward<&Client::timeout>(ms); }
+    void no_timeout() { forward<&Client::no_timeout>(); }
+    void use(ClientInterceptor interceptor) {
+        client().use(std::move(interceptor));
+    }
     // 连接超时（和读超时分开）
     //
     // 之前漏了 —— 池化客户端只能设读超时，
@@ -3515,6 +2668,14 @@ public:
     void retry_policy(std::function<int(const std::string&, int, bool)> policy) {
         forward<&Client::retry_policy>(std::move(policy));
     }
+    void retry_non_idempotent_on_transport_error(bool on) {
+        client().retry_non_idempotent_on_transport_error(on);
+    }
+    // 对当前线程持有的 Client 批量应用配置（新设置对后续请求立即生效）。
+    template <auto Method, typename... Args>
+    void configure(Args&&... args) {
+        (client().*Method)(std::forward<Args>(args)...);
+    }
 private:
     // 每个线程一个 Client（uSockets 的 loop 不是线程安全的）
     //
@@ -3574,20 +2735,48 @@ private:
             tls_cache.erase(it);   // 池已销毁 -> 缓存作废
         }
 
+        if (!mws::tls::ctx<std::unordered_map<uint64_t, std::weak_ptr<Client>>>()
+                  .count(instance_id_)) {
+            // 该线程首次使用此池：登记一个新 Client，保证每线程一个。
+            auto c = std::make_shared<Client>(base_url_);
+            c->keep_alive(max_idle_);
+            std::lock_guard<std::mutex> lk(mtx_);
+            clients_.push_back(c);
+            tls_cache[instance_id_] = c;
+            return *c;
+        }
+        if (auto c = acquire_from_registry(false)) return *c;
         auto c = std::make_shared<Client>(base_url_);
         c->keep_alive(max_idle_);
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            clients_.push_back(c);
+            clients_.push_back(c);  // 隐式转 weak_ptr：池是唯一强所有者
         }
         tls_cache[instance_id_] = c;   // 弱引用
         return *c;
     }
 
+    // 从池登记里找一个仍存活的 Client，绑到当前线程。
+    // bind_current=true：把找到的 Client 绑到当前线程 TLS（由 client() 调用时用 false）
+    std::shared_ptr<Client> acquire_from_registry(bool bind_current) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& c : clients_) {
+            if (!c) continue;
+            if (bind_current) {
+                mws::tls::ctx<std::unordered_map<uint64_t, std::weak_ptr<Client>>>()
+                    [instance_id_] = c;
+            }
+            return c;
+        }
+        return {};
+    }
+
     std::string base_url_;
     int max_idle_ = 8;
     mutable std::mutex mtx_;
-    std::vector<std::shared_ptr<Client>> clients_;
+    mutable std::vector<std::shared_ptr<Client>> clients_;
+
+    void prune_clients_locked() const {}
 
     // 池实例唯一 id（用于 thread_local 缓存分组）
     uint64_t instance_id_ = next_instance_id();

@@ -20,6 +20,7 @@
 
 #include "mws.hpp"
 #include "mws_multipart.hpp"
+#include "mws_crypto.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -252,7 +253,11 @@ public:
         {
             std::lock_guard<std::mutex> lk(tb.mtx);
             // prune_dead_threads_locked 用 last_used 判断线程是否已死。
-            tb.last_used = std::chrono::steady_clock::now();
+            // 写在 tb.mtx 下，prune 在 reg_mtx_ 下读，因此必须是原子值。
+            tb.last_used.store(std::chrono::steady_clock::now()
+                                   .time_since_epoch()
+                                   .count(),
+                               std::memory_order_relaxed);
             tb.buf.append(method);
             tb.buf.push_back(' ');
             tb.buf.append(path);
@@ -325,8 +330,9 @@ private:
         std::mutex mtx;
         std::string buf;
         std::chrono::steady_clock::time_point last_flush{};
-        // 最后一次被使用的时间（prune_dead_threads_locked 用来兜底判断死活）。
-        std::chrono::steady_clock::time_point last_used{};
+        // 最后一次被使用的时间（steady_clock 纳秒；prune_dead_threads_locked
+        // 用来兜底判断死活）。原子是为了跨 tb.mtx / reg_mtx_ 两个锁安全读取。
+        std::atomic<long long> last_used{0};
     };
 
     // 缓冲「多久没动过」就当成死线程的缓冲（毫秒）。
@@ -493,7 +499,8 @@ private:
                           auto sp = w.lock();
                           if (!sp) return true;
                           // 「最后使用时间」太老 -> 当成死线程（兜底）
-                          return sp->last_used < cutoff;
+                          return sp->last_used.load(std::memory_order_relaxed) <
+                                 cutoff.time_since_epoch().count();
                       });
     }
 
@@ -510,7 +517,10 @@ private:
 
         auto tb = std::make_shared<ThreadBuf>();
         // last_used 必须初始化，否则是 epoch，prune 会立刻把它当死缓冲删掉。
-        tb->last_used = std::chrono::steady_clock::now();
+        tb->last_used.store(std::chrono::steady_clock::now()
+                                .time_since_epoch()
+                                .count(),
+                            std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(reg_mtx_);
             registered_.push_back(tb);
@@ -1267,6 +1277,458 @@ void health_check(S& srv, std::shared_ptr<HealthState> state = nullptr,
     });
 }
 
+
+// ===========================================================================
+// 指标 / Request ID / 认证工具包
+//
+//   auto reg = mws::mw::prometheus(srv);          // /metrics + 全请求采集
+//   srv.use(mws::mw::request_id());              // X-Request-ID 透传/生成
+//   mws::mw::auth::jwt_sign(claims, secret);     // HS256 JWT
+// ===========================================================================
+
+// ---------------- Prometheus / OpenMetrics ----------------
+// 由 Server 在分派前写入，供指标中间件使用稳定的路由模板 label。
+inline constexpr std::string_view kRoutePatternKey = "mws.route_pattern";
+
+struct MetricsOptions {
+    std::string metrics_path = "/metrics";
+    std::vector<double> buckets = {0.005, 0.01, 0.025, 0.05, 0.1,
+                                   0.25, 0.5, 1.0, 2.5, 5.0};
+    bool use_path_label = false;  // 默认不用原始 path，避免高基数时间序列
+};
+
+class MetricsRegistry {
+public:
+    explicit MetricsRegistry(std::vector<double> buckets = {0.005, 0.01, 0.025, 0.05, 0.1,
+                                                             0.25, 0.5, 1.0, 2.5, 5.0}) {
+        set_buckets(std::move(buckets));
+    }
+
+    void set_buckets(std::vector<double> buckets) {
+        std::lock_guard<std::mutex> lk(mu_);
+        buckets_ = std::move(buckets);
+        std::sort(buckets_.begin(), buckets_.end());
+        buckets_.erase(std::unique(buckets_.begin(), buckets_.end()), buckets_.end());
+        if (buckets_.empty()) buckets_.push_back(1.0);
+        hist_.clear();
+    }
+
+    void inc_in_flight() { in_flight_.fetch_add(1, std::memory_order_relaxed); }
+    void dec_in_flight() { in_flight_.fetch_sub(1, std::memory_order_relaxed); }
+
+    void observe(std::string_view route, std::string_view method, int status,
+                 double seconds, size_t req_bytes, size_t res_bytes = 0) {
+        std::string key = make_key(route, method);
+        std::lock_guard<std::mutex> lk(mu_);
+        requests_[key + "|" + std::to_string(status)]++;
+        request_bytes_[key] += req_bytes;
+        response_bytes_[key] += res_bytes;
+        auto& h = hist_[key];
+        if (h.size() != buckets_.size()) h.assign(buckets_.size(), 0);
+        for (size_t i = 0; i < buckets_.size(); ++i) {
+            if (seconds <= buckets_[i]) h[i]++;
+        }
+        count_[key]++;
+        sum_[key] += seconds;
+    }
+
+    // 分位数（测试 / 管理接口用，q 为 0~1 的比例，非法值返回 0）
+    double quantile(std::string_view route, std::string_view method, double q) const {
+        if (q <= 0 || q >= 1) return 0;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto ck = count_.find(make_key(route, method));
+        if (ck == count_.end() || ck->second == 0) return 0;
+        size_t rank = static_cast<size_t>(std::ceil(q * static_cast<double>(ck->second)));
+        auto h = hist_.find(make_key(route, method));
+        if (h != hist_.end()) {
+            size_t seen = 0;
+            for (size_t i = 0; i < buckets_.size() && i < h->second.size(); ++i) {
+                seen += h->second[i];
+                if (seen >= rank) return buckets_[i];
+            }
+        }
+        return buckets_.back();
+    }
+
+    std::string exposition() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string out;
+        out += "# HELP mws_http_requests_total Total HTTP requests.\n"
+               "# TYPE mws_http_requests_total counter\n";
+        for (const auto& [k, v] : requests_) {
+            auto [route, method, status] = split_request_key(k);
+            out += "mws_http_requests_total{route=\"" + esc(route) + "\",method=\"" +
+                   esc(method) + "\",status=\"" + esc(status) + "\"} " +
+                   std::to_string(v) + "\n";
+        }
+
+        out += "# HELP mws_http_request_duration_seconds Request duration in seconds.\n"
+               "# TYPE mws_http_request_duration_seconds histogram\n";
+        for (const auto& [key, buckets] : hist_) {
+            auto [route, method] = split_key(key);
+            auto count = value_of(count_, key);
+            for (size_t i = 0; i < buckets_.size() && i < buckets.size(); ++i) {
+                out += "mws_http_request_duration_seconds_bucket{route=\"" + esc(route) +
+                       "\",method=\"" + esc(method) + "\",le=\"" + fmt_bucket(buckets_[i]) +
+                       "\"} " + std::to_string(buckets[i]) + "\n";
+            }
+            out += "mws_http_request_duration_seconds_bucket{route=\"" + esc(route) +
+                   "\",method=\"" + esc(method) + "\",le=\"+Inf\"} " +
+                   std::to_string(count) + "\n";
+            out += "mws_http_request_duration_seconds_sum{route=\"" + esc(route) +
+                   "\",method=\"" + esc(method) + "\"} " +
+                   std::to_string(value_of(sum_, key)) + "\n";
+            out += "mws_http_request_duration_seconds_count{route=\"" + esc(route) +
+                   "\",method=\"" + esc(method) + "\"} " +
+                   std::to_string(count) + "\n";
+        }
+
+        out += "# HELP mws_http_requests_in_flight Current in-flight requests.\n"
+               "# TYPE mws_http_requests_in_flight gauge\n"
+               "mws_http_requests_in_flight " +
+               std::to_string(in_flight_.load(std::memory_order_relaxed)) + "\n";
+
+        emit_bytes(out, "mws_http_request_bytes_total", request_bytes_);
+        emit_bytes(out, "mws_http_response_bytes_total", response_bytes_);
+        return out;
+    }
+
+private:
+    using Counter = std::map<std::string, uint64_t>;
+    using Sums = std::map<std::string, double>;
+    using Hist = std::map<std::string, std::vector<uint64_t>>;
+
+    static std::string make_key(std::string_view route, std::string_view method) {
+        std::string key;
+        key.reserve(route.size() + method.size() + 1);
+        key.append(route); key.push_back('|'); key.append(method);
+        return key;
+    }
+    static std::pair<std::string_view, std::string_view> split_key(std::string_view key) {
+        auto p = key.find('|');
+        if (p == std::string_view::npos) return {key, {}};
+        return {key.substr(0, p), key.substr(p + 1)};
+    }
+    static std::tuple<std::string, std::string, std::string>
+    split_request_key(std::string_view key) {
+        auto p = key.rfind('|');
+        if (p == std::string_view::npos) return {std::string(key), "", ""};
+        auto [route, method] = split_key(key.substr(0, p));
+        return {std::string(route), std::string(method), std::string(key.substr(p + 1))};
+    }
+    static std::string fmt_bucket(double v) {
+        std::string s = std::to_string(v);
+        while (s.size() > 1 && s.back() == '0') s.pop_back();
+        if (s.back() == '.') s.pop_back();
+        return s;
+    }
+    static std::string esc(std::string_view v) {
+        std::string out;
+        for (char c : v) {
+            if (c == '\\' || c == '"') out.push_back('\\');
+            if (c == '\n') out += "\\n";
+            else out.push_back(c);
+        }
+        return out;
+    }
+    template <typename M>
+    static auto value_of(const M& m, const std::string& key) ->
+        typename M::mapped_type {
+        auto it = m.find(key);
+        return it == m.end() ? typename M::mapped_type{} : it->second;
+    }
+    static void emit_bytes(std::string& out, std::string_view name, const Counter& values) {
+        for (const auto& [key, value] : values) {
+            auto [route, method] = split_key(key);
+            out += std::string(name) + "{route=\"" + esc(route) + "\",method=\"" +
+                   esc(method) + "\"} " + std::to_string(value) + "\n";
+        }
+    }
+
+    mutable std::mutex mu_;
+    std::vector<double> buckets_;
+    Counter requests_, request_bytes_, response_bytes_;
+    Hist hist_;
+    Counter count_;
+    Sums sum_;
+    std::atomic<uint64_t> in_flight_{0};
+};
+
+// 注册 /metrics 并采集所有请求。返回的 registry 与传入的是同一个对象。
+struct InFlightGuard {
+    std::shared_ptr<MetricsRegistry> registry;
+    explicit InFlightGuard(std::shared_ptr<MetricsRegistry> r)
+        : registry(std::move(r)) {
+        registry->inc_in_flight();
+    }
+    InFlightGuard(const InFlightGuard&) = delete;
+    InFlightGuard& operator=(const InFlightGuard&) = delete;
+    ~InFlightGuard() { registry->dec_in_flight(); }
+};
+
+template <typename S>
+std::shared_ptr<MetricsRegistry> prometheus(S& srv,
+                                            std::shared_ptr<MetricsRegistry> reg = nullptr,
+                                            MetricsOptions opts = {}) {
+    if (!reg) reg = std::make_shared<MetricsRegistry>(opts.buckets);
+    auto registry = reg;
+    auto path_label = opts.use_path_label;
+    srv.use([registry, path_label](const Req& req, Res& res, const Next& next) {
+        InFlightGuard guard(registry);
+        auto start = std::chrono::steady_clock::now();
+        next();
+        auto sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::string route;
+        if (path_label) {
+            route.assign(req.path());
+        } else {
+            auto pattern = req.get_or<std::string>(kRoutePatternKey, std::string{});
+            route = pattern.empty() ? std::string(req.path()) : std::move(pattern);
+        }
+        registry->observe(route, req.method(), res.status_code(), sec,
+                          req.body().size(), res.bytes_written());
+    }, order::HIGH);
+    srv.get(opts.metrics_path, [registry](const Req&, Res& res) {
+        res.type("text/plain; version=0.0.4; charset=utf-8");
+        res.text(registry->exposition());
+    });
+    return registry;
+}
+
+// ---------------- Request ID ----------------
+inline constexpr std::string_view kRequestIdKey = "mws.request_id";
+
+inline std::string make_request_id() {
+    static std::atomic<uint64_t> seq{0};
+    uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
+    uint64_t t = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    uint64_t x = n ^ (t * 0x9E3779B97F4A7C15ULL);
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (size_t i = 0; i < 16; ++i) out[i] = hex[(x >> ((15 - i) * 4)) & 0xF];
+    return out;
+}
+
+inline std::string request_id_of(const Req& req) {
+    return req.get_or<std::string>(kRequestIdKey, std::string{});
+}
+
+struct RequestIdOptions {
+    std::string header = "X-Request-ID";
+    bool trust_incoming = true;
+    bool echo_response = true;
+    size_t max_length = 128;
+};
+
+inline Middleware request_id(RequestIdOptions opts = {}) {
+    return [opts](const Req& req, Res& res, const Next& next) {
+        std::string id;
+        if (opts.trust_incoming) {
+            id = std::string(req.header(opts.header));
+            if (id.empty()) id = std::string(req.header("X-Trace-ID"));
+        }
+        bool valid = !id.empty() && id.size() <= opts.max_length;
+        for (char c : id) {
+            auto u = static_cast<unsigned char>(c);
+            if (u < 0x20 || u == 0x7F) { valid = false; break; }
+        }
+        if (!valid) id = make_request_id();
+        req.set<std::string>(kRequestIdKey, id);
+        if (opts.echo_response) res.header(opts.header, id);
+        next();
+    };
+}
+
+// ---------------- 认证工具包 ----------------
+namespace auth {
+
+namespace detail {
+inline std::span<const unsigned char> bytes(std::string_view s) {
+    return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
+}
+inline std::string b64url(std::span<const unsigned char> data) {
+    std::string s = mws::detail::base64_encode(data);
+    for (char& c : s) {
+        if (c == '+') c = '-';
+        else if (c == '/') c = '_';
+    }
+    while (!s.empty() && s.back() == '=') s.pop_back();
+    return s;
+}
+inline std::optional<std::vector<unsigned char>> unb64url(std::string_view s) {
+    std::string tmp(s);
+    for (char& c : tmp) {
+        if (c == '-') c = '+';
+        else if (c == '_') c = '/';
+    }
+    while (tmp.size() % 4) tmp.push_back('=');
+    return mws::crypto::base64_decode(tmp);
+}
+inline bool ct_equal(std::span<const unsigned char> a, std::span<const unsigned char> b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return diff == 0;
+}
+inline std::optional<std::string> verify_signed(std::string_view value,
+                                                 std::string_view secret) {
+    auto dot = value.rfind('.');
+    if (dot == std::string_view::npos || dot == 0) return std::nullopt;
+    auto payload = value.substr(0, dot);
+    auto sig = unb64url(value.substr(dot + 1));
+    auto expected = mws::crypto::hmac_sha256(bytes(secret), bytes(payload));
+    if (!sig || !expected || !ct_equal(*sig, *expected)) return std::nullopt;
+    return std::string(payload);
+}
+}  // namespace detail
+
+// 签名 Cookie：<payload>.<base64url(HMAC-SHA256)>
+inline std::string sign_cookie(std::string_view value, std::string_view secret) {
+    auto mac = mws::crypto::hmac_sha256(detail::bytes(secret), detail::bytes(value));
+    std::string out(value);
+    out.push_back('.');
+    if (mac) out += detail::b64url(*mac);
+    return out;
+}
+inline std::optional<std::string> verify_cookie(std::string_view signed_value,
+                                                 std::string_view secret) {
+    return detail::verify_signed(signed_value, secret);
+}
+
+// JWT HS256
+inline std::string jwt_sign(const mws::json::JsonValue& claims, std::string_view secret,
+                             std::chrono::seconds ttl = std::chrono::seconds{3600}) {
+    mws::json::JsonValue header = mws::json::JsonValue::make_object();
+    header["alg"] = std::string_view("HS256");
+    header["typ"] = std::string_view("JWT");
+    std::string hjson = header.dump(-1);
+    std::string h = detail::b64url(detail::bytes(hjson));
+
+    mws::json::JsonValue body = claims;
+    // 调用方显式提供 exp 时尊重它；只有未提供时才按 ttl 生成。
+    // ttl <= 0 表示「不自动加过期时间」（可用于长期 token）。
+    auto existing_exp = body["exp"].as_number();
+    if (!existing_exp && ttl.count() > 0) {
+        body["exp"] = static_cast<double>(
+            std::chrono::system_clock::to_time_t(std::chrono::system_clock::now() + ttl));
+    }
+    std::string pjson = body.dump(-1);
+    std::string p = detail::b64url(detail::bytes(pjson));
+    std::string input = h + "." + p;
+    auto mac = mws::crypto::hmac_sha256(detail::bytes(secret), detail::bytes(input));
+    if (!mac) return {};
+    return input + "." + detail::b64url(*mac);
+}
+
+inline std::optional<mws::json::JsonValue> jwt_verify(std::string_view token,
+                                                       std::string_view secret) {
+    if (!detail::verify_signed(token, secret)) return std::nullopt;
+    auto d1 = token.find('.');
+    if (d1 == std::string_view::npos) return std::nullopt;
+    auto d2 = token.find('.', d1 + 1);
+    if (d2 == std::string_view::npos) return std::nullopt;
+    auto hb = detail::unb64url(token.substr(0, d1));
+    auto pb = detail::unb64url(token.substr(d1 + 1, d2 - d1 - 1));
+    if (!hb || !pb) return std::nullopt;
+    std::string herr;
+    auto header = mws::json::try_parse(
+        {reinterpret_cast<const char*>(hb->data()), hb->size()}, &herr);
+    if (!header || (*header)["alg"].as_string("") != "HS256") return std::nullopt;
+    auto typ = (*header)["typ"].as_string("");
+    if (!typ.empty() && typ != "JWT") return std::nullopt;
+    auto claims = mws::json::try_parse(
+        {reinterpret_cast<const char*>(pb->data()), pb->size()}, &herr);
+    if (!claims) return std::nullopt;
+    if (auto exp = (*claims)["exp"].as_number()) {
+        auto now = static_cast<double>(std::chrono::system_clock::to_time_t(
+            std::chrono::system_clock::now()));
+        if (*exp <= now) return std::nullopt;
+    }
+    return *claims;
+}
+
+inline std::optional<std::pair<std::string, std::string>>
+parse_basic(std::string_view authorization) {
+    if (!mws::detail::istarts_with(authorization, "Basic ")) return std::nullopt;
+    auto decoded = mws::crypto::base64_decode(authorization.substr(6));
+    if (!decoded) return std::nullopt;
+    std::string text(reinterpret_cast<const char*>(decoded->data()), decoded->size());
+    auto colon = text.find(':');
+    if (colon == std::string::npos) return std::nullopt;
+    return std::make_pair(text.substr(0, colon), text.substr(colon + 1));
+}
+
+struct BasicAuthOptions {
+    std::vector<std::pair<std::string, std::string>> credentials;
+    std::string realm = "mws";
+};
+
+inline Middleware basic_auth(BasicAuthOptions opts) {
+    return [opts](const Req& req, Res& res, const Next& next) {
+        auto parsed = parse_basic(req.header("authorization"));
+        bool ok = false;
+        if (parsed) {
+            for (const auto& [u, p] : opts.credentials) {
+                bool user_ok = parsed->first.size() == u.size() &&
+                    detail::ct_equal(detail::bytes(parsed->first), detail::bytes(u));
+                bool pass_ok = parsed->second.size() == p.size() &&
+                    detail::ct_equal(detail::bytes(parsed->second), detail::bytes(p));
+                if (user_ok && pass_ok) { ok = true; break; }
+            }
+        }
+        if (!ok) {
+            res.status(status::UNAUTHORIZED);
+            res.header("WWW-Authenticate", "Basic realm=\"" + opts.realm + "\"");
+            res.text("unauthorized");
+            return;
+        }
+        next();
+    };
+}
+
+// Bearer JWT + 角色校验。role 可以是字符串或字符串数组。
+inline Middleware require_roles(std::vector<std::string> allowed, std::string_view secret,
+                                bool any_of = true) {
+    auto key = std::string(secret);
+    return [allowed, key, any_of](const Req& req, Res& res, const Next& next) {
+        auto auth = req.header("authorization");
+        if (!mws::detail::istarts_with(auth, "Bearer ")) {
+            res.status(status::UNAUTHORIZED).text("unauthorized");
+            return;
+        }
+        auto claims = jwt_verify(auth.substr(7), key);
+        if (!claims) {
+            res.status(status::UNAUTHORIZED).text("invalid token");
+            return;
+        }
+        auto role = (*claims)["role"];
+        std::vector<std::string> roles;
+        if (auto s = role.as_string()) roles.emplace_back(*s);
+        else if (auto arr = role.try_array()) {
+            for (const auto& r : **arr) {
+                if (auto item = r.as_string()) roles.emplace_back(*item);
+            }
+        }
+        bool ok = any_of ? false : true;
+        for (const auto& need : allowed) {
+            bool found = std::find(roles.begin(), roles.end(), need) != roles.end();
+            if (any_of && found) { ok = true; break; }
+            if (!any_of && !found) { ok = false; break; }
+        }
+        if (!ok) {
+            res.status(status::FORBIDDEN).text("forbidden");
+            return;
+        }
+        req.set<std::string>("mws.jwt_sub", std::string((*claims)["sub"].as_string("")));
+        next();
+    };
+}
+
+}  // namespace auth
 }  // namespace mw
 }  // namespace mws
 

@@ -11,6 +11,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <print>
@@ -28,6 +30,9 @@
 using namespace mws;
 
 static const char* kBase = "http://127.0.0.1:18099";
+
+struct EchoRequest { std::string message; };
+struct EchoResponse { bool ok; std::string message; };
 
 // ---------------------------------------------------------------------------
 // 全局状态
@@ -48,6 +53,19 @@ struct DemoWsState {
     std::string room = "lobby";
 };
 static std::unique_ptr<ws::WsServer<DemoWsState>> g_ws;
+
+static void prepare_demo_files() {
+    std::error_code ec;
+    std::filesystem::create_directories("public/data", ec);
+    {
+        std::ofstream f("public/data/file.bin", std::ios::binary | std::ios::trunc);
+        f << "mws demo download";
+    }
+    {
+        std::ofstream f("public/data/data.json", std::ios::binary | std::ios::trunc);
+        f << R"({"ok":true,"service":"mws"})";
+    }
+}
 
 // ===========================================================================
 // 服务端
@@ -155,7 +173,27 @@ static void setup_server(Server& srv) {
     });
 
     // -----------------------------------------------------------------------
-    // 7. SSE Hub（多订阅者广播 + 断线重连）
+    // 8. Req::json<T>（非抛异常）
+    // -----------------------------------------------------------------------
+    srv.post("/json-file-echo", [](const Req& req, Res& res) {
+        std::string error;
+        auto request = req.json<EchoRequest>(&error);
+        mws::json::JsonValue out = mws::json::JsonValue::make_object();
+        out["ok"] = request.has_value();
+        out["message"] = request ? request->message : "";
+        res.json(out);
+    });
+
+    // 9. Server response download / json_file helpers
+    srv.get("/download-helper", [&](const Req&, Res& res) {
+        (void)res.download("public/data/file.bin", "demo.bin");
+    });
+    srv.get("/api/json-file", [](const Req&, Res& res) {
+        (void)res.json_file("public/data/data.json");
+    });
+
+    // -----------------------------------------------------------------------
+    // 10. SSE Hub（多订阅者广播 + 断线重连）
     // -----------------------------------------------------------------------
     srv.get("/sse/:room", [](const Req& req, Res& res) {
         auto room = req.param("room");
@@ -174,7 +212,7 @@ static void setup_server(Server& srv) {
     });
 
     // -----------------------------------------------------------------------
-    // 8. WebSocket（服务端）
+    // 11. WebSocket（服务端）
     //
     // 注意：WsServer 内部捕获了 this（裸指针），
     // 所以它必须活得和 Server 一样久 —— 见文件作用域的 g_ws。
@@ -252,18 +290,18 @@ static int run_selftest() {
         if (r) check(r->body.find("\"page\":1") != std::string::npos, "默认值生效");
 
         auto r2 = cli.get("/search");
-        check(r2.has_value() && r2->status == 400, "缺 q -> 400");
+        check(r2.has_value() && r2->status == 422, "缺 q -> 422");
         if (r2) check(r2->body.find("query.q") != std::string::npos, "错误 JSON 正确");
 
         auto r3 = cli.get("/search?q=test&page=999");
-        check(r3.has_value() && r3->status == 400, "page 超范围 -> 400");
+        check(r3.has_value() && r3->status == 422, "page 超范围 -> 422");
 
         auto r4 = cli.post("/users", R"({"name":"bob","email":"b@c.com"})",
                            "application/json");
         check(r4.has_value() && r4->status == 201, "合法 body -> 201");
 
         auto r5 = cli.post("/users", R"({"name":"bob"})", "application/json");
-        check(r5.has_value() && r5->status == 400, "缺 email -> 400");
+        check(r5.has_value() && r5->status == 422, "缺 email -> 422");
     }
 
     std::println("\n=== 4. 流式响应（客户端） ===");
@@ -281,7 +319,24 @@ static int run_selftest() {
         check(chunks >= 1, "至少一块");
     }
 
-    std::println("\n=== 5. SSE Hub ===");
+    std::println("\n=== 5. JSON helper / 文件响应 ===");
+    {
+        auto r = cli.post_json_as<EchoRequest, EchoResponse>(
+            "/json-file-echo", EchoRequest{"hello"});
+        check(r.has_value() && r->ok && r->message.find("hello") != std::string::npos,
+              "post_json_as + Req::json");
+
+        auto d = cli.get("/download-helper");
+        check(d.has_value() && d->status == 200 &&
+                  d->header("content-disposition").find("attachment") != std::string_view::npos,
+              "Res::download 设置下载头");
+
+        auto j = cli.get("/api/json-file");
+        check(j.has_value() && j->status == 200 && j->is_json(),
+              "Res::json_file 返回 JSON");
+    }
+
+    std::println("\n=== 6. SSE Hub ===");
     {
         // 注意：got 被**两个线程**访问 ——
         //   客户端线程 push_back，主线程读。
@@ -342,7 +397,7 @@ static int run_selftest() {
         if (th.joinable()) th.join();
     }
 
-    std::println("\n=== 6. 连接池 ===");
+    std::println("\n=== 7. 连接池 ===");
     {
         ConnectionPool pool(kBase, 4);
         auto r1 = pool.get("/");
@@ -357,7 +412,7 @@ static int run_selftest() {
             std::println("     created={} reused={}", st.created, st.reused);
     }
 
-    std::println("\n=== 7. WebSocket 客户端 ===");
+    std::println("\n=== 8. WebSocket 客户端 ===");
     {
         ws::WsClient wsc("ws://127.0.0.1:18099/ws");
         std::vector<std::string> msgs;
@@ -381,7 +436,7 @@ static int run_selftest() {
         }
     }
 
-    std::println("\n=== 8. 404 走 fallback + after ===");
+    std::println("\n=== 9. 404 走 fallback + after ===");
     {
         auto r = cli.get("/__not_exist__");
         check(r.has_value() && r->status == 404, "404 状态码");
@@ -396,6 +451,8 @@ static int run_selftest() {
 // main
 // ===========================================================================
 int main(int argc, char** argv) {
+    prepare_demo_files();
+
     bool selftest = false;
     int port = 18099;
     for (int i = 1; i < argc; ++i) {

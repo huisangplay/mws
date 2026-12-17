@@ -82,6 +82,7 @@
     #include <cmath>
     #include <cstdlib>
     #include <functional>
+    #include <memory>
     #include <mutex>
     #include <optional>
     #include <regex>
@@ -107,6 +108,7 @@ class Req;
     #include <cmath>
     #include <cstdlib>
     #include <functional>
+    #include <memory>
     #include <mutex>
     #include <optional>
     #include <regex>
@@ -463,32 +465,31 @@ private:
 
     static bool regex_match(std::string_view pattern, std::string_view value) {
         static std::mutex mtx;
-        static std::unordered_map<std::string, std::regex, PatternHash,
-                                  std::equal_to<>> cache;
+        static std::unordered_map<std::string, std::shared_ptr<const std::regex>,
+                                  PatternHash, std::equal_to<>> cache;
+        std::shared_ptr<const std::regex> re;
         {
             std::lock_guard<std::mutex> lk(mtx);
             // string_view 直接查找（transparent hash），不必构造 key。
             auto it = cache.find(pattern);
-            if (it != cache.end()) {
-                return std::regex_search(value.begin(), value.end(), it->second);
+            if (it != cache.end()) re = it->second;
+        }
+        if (!re) {
+            try {
+                re = std::make_shared<const std::regex>(
+                    std::string(pattern), std::regex::ECMAScript);
+            } catch (const std::regex_error&) {
+                // 规则本身写错了 —— 当成不匹配
+                return false;
             }
-        }
-        std::regex re;
-        try {
-            re = std::regex(std::string(pattern), std::regex::ECMAScript);
-        } catch (const std::regex_error&) {
-            // 规则本身写错了 —— 当成不匹配
-            return false;
-        }
-        bool ok = std::regex_search(value.begin(), value.end(), re);
-        {
             std::lock_guard<std::mutex> lk(mtx);
             if (cache.size() >= kRegexCacheMax) {
                 cache.clear();
             }
-            cache.emplace(std::string(pattern), std::move(re));
+            cache.emplace(std::string(pattern), re);
         }
-        return ok;
+        // 匹配在锁外执行，避免正则回溯把所有校验请求串行化。
+        return std::regex_search(value.begin(), value.end(), *re);
     }
 
     static bool is_email(std::string_view s) {

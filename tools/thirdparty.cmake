@@ -129,8 +129,8 @@ function(_mws_tp_read out_var file)
       PerMessageDeflate.h ProxyParser.h QueryParser.h TopicTree.h Utilities.h
       WebSocket.h WebSocketContext.h WebSocketContextData.h WebSocketData.h
       WebSocketExtensions.h WebSocketHandshake.h WebSocketProtocol.h
-      libusockets.h zlib.h zconf.h encode.h decode.h port.h shared_dictionary.h
-      types.h zstd.h zstd_errors.h)
+      libusockets.h zlib.h zconf.h zlib_name_mangling.h encode.h decode.h
+      port.h shared_dictionary.h types.h zstd.h zstd_errors.h)
   foreach(_n IN LISTS _tp_names)
     set(_re_n
         "[ \t]*#[ \t]*include[ \t]*[<${_q}]([A-Za-z0-9_]+/)?${_n}[>${_q}][^\r\n]*\n")
@@ -248,12 +248,28 @@ function(_mws_tp_inline_clibs out_var vinc)
                 "uSockets/libusockets.h")
   string(APPEND _body "${_blk}")
 
-  # ---- zlib（zconf.h 必须**先**于 zlib.h）----
-  _mws_tp_block(_blk "ZLIB" "${vinc}/zlib/zconf.h" "zlib/zconf.h")
-  string(APPEND _body "${_blk}")
+  # ---- zlib 兼容层（只能选一个：zlib-ng 或原生 zlib）----
+  #
+  # 两套头都提供同名的 zlibVersion / deflateInit_ / inflate 声明；
+  # 同时内联虽然通常能编过，但会让发布头声明与实际链接的库版本脱节。
+  if(MWS_HAS_ZLIB_NG AND EXISTS "${vinc}/zlib-ng/zconf.h"
+                     AND EXISTS "${vinc}/zlib-ng/zlib.h"
+                     AND EXISTS "${vinc}/zlib-ng/zlib_name_mangling.h")
+    _mws_tp_block(_blk "ZLIB" "${vinc}/zlib-ng/zconf.h" "zlib-ng/zconf.h")
+    string(APPEND _body "${_blk}")
 
-  _mws_tp_block(_blk "ZLIB" "${vinc}/zlib/zlib.h" "zlib/zlib.h")
-  string(APPEND _body "${_blk}")
+    _mws_tp_block(_blk "ZLIB" "${vinc}/zlib-ng/zlib_name_mangling.h" "zlib-ng/zlib_name_mangling.h")
+    string(APPEND _body "${_blk}")
+
+    _mws_tp_block(_blk "ZLIB" "${vinc}/zlib-ng/zlib.h" "zlib-ng/zlib.h")
+    string(APPEND _body "${_blk}")
+  else()
+    _mws_tp_block(_blk "ZLIB" "${vinc}/zlib/zconf.h" "zlib/zconf.h")
+    string(APPEND _body "${_blk}")
+
+    _mws_tp_block(_blk "ZLIB" "${vinc}/zlib/zlib.h" "zlib/zlib.h")
+    string(APPEND _body "${_blk}")
+  endif()
 
   # ---- brotli ----
   foreach(_n port.h types.h shared_dictionary.h decode.h encode.h)

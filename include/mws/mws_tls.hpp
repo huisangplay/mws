@@ -65,13 +65,6 @@ T& get() {
     return *inst;
 }
 
-// 带构造参数的版本
-template <typename T, typename... Args>
-T& get_with(Args&&... args) {
-    static thread_local T* inst = new T(std::forward<Args>(args)...);
-    return *inst;
-}
-
 // ===========================================================================
 // 解法二：线程退出回调
 // ===========================================================================

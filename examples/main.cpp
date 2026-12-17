@@ -49,6 +49,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <print>
 #include <string>
@@ -166,6 +167,12 @@ static void prepare_demo_files() {
             fwrite(buf.data(), 1, buf.size(), f);
             fclose(f);
         }
+    }
+
+    // JSON 文件：演示 Res::json_file + config::from_file
+    {
+        std::ofstream f("public/data/data.json", std::ios::binary | std::ios::trunc);
+        f << R"({"ok":true,"service":"mws"})";
     }
 
     // 子目录里的文件（演示目录列表的嵌套）
@@ -540,6 +547,12 @@ int main() {
         res.type("application/octet-stream");
         res.header("Content-Disposition", "attachment; filename=\"file.bin\"");
         (void)res.file(p);
+    });
+
+    // 6. JSON 文件响应 + 配置统一入口
+    // ------------------------------------------------------------------
+    srv.get("/api/json-file", [](const mws::Req&, mws::Res& res) {
+        (void)res.json_file("./public/data/data.json");
     });
 
     // ------------------------------------------------------------------

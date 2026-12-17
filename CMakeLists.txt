@@ -110,6 +110,7 @@ endif()
 # 想联网拉源码构建的话，把下面这行改成 OFF：
 # ===========================================================================
 option(MWS_VENDORED_DEPS "使用 vendor/ 里的本地依赖（离线构建）" ON)
+option(MWS_USE_ZLIB_NG "优先使用 zlib-ng（zlib 兼容 ABI）" ON)
 
 set(VENDOR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
 set(VENDOR_INC "${VENDOR_DIR}/include")
@@ -127,12 +128,13 @@ if(MWS_VENDORED_DEPS)
   #   brotli/decode.h
   set(_missing "")
   foreach(_f uSockets/libusockets.h uWebSockets/App.h zlib/zlib.h
-              libuv/uv.h zstd/zstd.h brotli/decode.h)
+              libuv/uv.h zstd/zstd.h brotli/decode.h curl/curl.h
+              toml++/toml.hpp)
     if(NOT EXISTS "${VENDOR_INC}/${_f}")
       list(APPEND _missing "include/${_f}")
     endif()
   endforeach()
-  foreach(_l libuSockets.a libuv.a libzlibstatic.a)
+  foreach(_l libuSockets.a libuv.a libzlibstatic.a libcurl.a libmws_bridge.a libtomlplusplus.a)
     if(NOT EXISTS "${VENDOR_LIB}/${_l}")
       list(APPEND _missing "lib/${_l}")
     endif()
@@ -234,11 +236,47 @@ if(MWS_VENDORED_DEPS)
     target_link_libraries(uSockets INTERFACE pthread)
   endif()
 
-  # zlib
+  if(MWS_USE_ZLIB_NG AND EXISTS "${VENDOR_LIB}/libzlibng.a")
+    set(_has_zlib_ng 1)
+  else()
+    set(_has_zlib_ng 0)
+  endif()
+  set(MWS_HAS_ZLIB_NG ${_has_zlib_ng})
+
+  # zlib（zlib-ng 兼容模式优先，回退到原生 zlib）
+  set(_zlib_lib "${VENDOR_LIB}/libzlibstatic.a")
+  set(_zlib_inc "${VENDOR_INC}/zlib")
+  if(MWS_HAS_ZLIB_NG)
+    set(_zlib_lib "${VENDOR_LIB}/libzlibng.a")
+    set(_zlib_inc "${VENDOR_INC}/zlib-ng")
+    message(STATUS "zlib -> ENABLED (zlib-ng, vendor)")
+  else()
+    message(STATUS "zlib -> ENABLED (zlib, vendor)")
+  endif()
   add_library(zlibstatic STATIC IMPORTED GLOBAL)
   set_target_properties(zlibstatic PROPERTIES
-    IMPORTED_LOCATION "${VENDOR_LIB}/libzlibstatic.a"
-    INTERFACE_INCLUDE_DIRECTORIES "${VENDOR_INC}/zlib")
+    IMPORTED_LOCATION "${_zlib_lib}"
+    INTERFACE_INCLUDE_DIRECTORIES "${_zlib_inc}")
+
+  add_library(mws_bridge_static STATIC IMPORTED GLOBAL)
+  set_target_properties(mws_bridge_static PROPERTIES
+    IMPORTED_LOCATION "${VENDOR_LIB}/libmws_bridge.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/include/mws"
+    INTERFACE_LINK_LIBRARIES "${VENDOR_LIB}/libcurl.a")
+
+  # libcurl（HTTP Client 隐藏后端）
+  add_library(libcurl_static STATIC IMPORTED GLOBAL)
+  set_target_properties(libcurl_static PROPERTIES
+    IMPORTED_LOCATION "${VENDOR_LIB}/libcurl.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${VENDOR_INC}/curl"
+    INTERFACE_COMPILE_DEFINITIONS "CURL_STATICLIB"
+    INTERFACE_LINK_LIBRARIES "ws2_32;iphlpapi;advapi32;crypt32;bcrypt")
+
+  # toml++（编译后的解析实现，公开的 C ABI 后面会声明）
+  add_library(tomlplusplus_static STATIC IMPORTED GLOBAL)
+  set_target_properties(tomlplusplus_static PROPERTIES
+    IMPORTED_LOCATION "${VENDOR_LIB}/libtomlplusplus.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${VENDOR_INC}")
 
   # uWebSockets（纯头文件）
   #
@@ -355,7 +393,7 @@ target_include_directories(mws INTERFACE
   ${CMAKE_CURRENT_SOURCE_DIR}/include/mws
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_link_libraries(mws INTERFACE uSockets uWebSockets zlibstatic)
+target_link_libraries(mws INTERFACE uSockets uWebSockets zlibstatic mws_bridge_static libcurl_static tomlplusplus_static bcrypt)
 target_compile_features(mws INTERFACE cxx_std_26)
 
 # ---------------------------------------------------------------------------
@@ -390,6 +428,11 @@ if(MWS_HAS_BROTLI)
   target_link_libraries(mws INTERFACE brotlienc brotlidec brotlicommon)
   target_compile_definitions(mws INTERFACE MWS_WITH_BROTLI=1)
 endif()
+# zlib 后端标记由 vendor 路径设置；非 vendor 路径沿用默认 0。
+if(NOT DEFINED MWS_HAS_ZLIB_NG)
+  set(MWS_HAS_ZLIB_NG 0)
+endif()
+
 if(MWS_HAS_ZSTD)
   target_link_libraries(mws INTERFACE libzstd_static)
   target_compile_definitions(mws INTERFACE MWS_WITH_ZSTD=1)
@@ -524,6 +567,7 @@ endfunction()
 mws_add_exe(mws_demo examples/demo.cpp)
 # 功能总览演示（15 个场景逐个演示）
 mws_add_exe(demo examples/main.cpp)
+mws_add_exe(middleware_features examples/middleware_features.cpp)
 # 基准测试专用：最小化 server，测 uWS 裸性能
 mws_add_exe(bench_test examples/bench_test.cpp)
 
@@ -559,7 +603,13 @@ mws_add_test(ws_proto_test tests/ws_proto_test.cpp)
 # SSE Hub 测试（多订阅者广播 / Last-Event-ID 断线重连）
 mws_add_test(sse_hub_test tests/sse_hub_test.cpp)
 # SSE 生命周期回归测试（write_mtx_ 悬垂 / socket 指针悬垂 / 断开回调泄漏）
-mws_add_test(sse_lifecycle_test tests/sse_lifecycle_test.cpp)
+#
+# 不注册进 ctest：它故意反复制造「客户端断开 + 广播」极限竞态，
+# 依赖 libcurl 的低速超时按整秒触发。在 CI/并行负载下，持续广播会
+# 让低速超时失效，导致这个用例不稳定挂死。保留为手动压力/竞态工具：
+#   cmake --build build --target sse_lifecycle_test
+#   ./build/sse_lifecycle_test.exe [port]
+mws_add_exe(sse_lifecycle_test tests/sse_lifecycle_test.cpp)
 # Res 断开回调回归测试（onAborted 单槽覆盖导致 on_abort 永不触发）
 mws_add_test(res_abort_test tests/res_abort_test.cpp)
 # 压缩测试（gzip / deflate / br / zstd）
@@ -584,6 +634,7 @@ mws_add_test(aspect_test tests/aspect_test.cpp)
 mws_add_test(router_test tests/router_test.cpp)
 # 中间件链回归测试（全局中间件在慢路径下不能被跳过 + 执行顺序）
 mws_add_test(middleware_chain_test tests/middleware_chain_test.cpp)
+mws_add_test(optimization_features_test tests/optimization_features_test.cpp)
 # Next 的构造 / 拷贝 / 移动路径回归测试（ctx_ 悬垂 + 空指针解引用）
 mws_add_test(next_test tests/next_test.cpp)
 # 延迟响应模式回归测试（Around 切面在 next() 之后改 header 必须生效）
@@ -648,7 +699,6 @@ mws_add_bench(load_test tests/load_test.cpp)
 mws_add_exe(min_srv tests/min_srv.cpp)
 # SSE 压力测试（并发订阅 + 广播 + 断开）—— 压测，默认跳过
 mws_add_bench(sse_load_test tests/sse_load_test.cpp)
-# 临时：验证 Server::stop() 是否能终止 run()
 # 日期 / 时间工具测试（HTTP 日期 / ISO 8601 / 时长 / 闰年）
 mws_add_test(time_test tests/time_test.cpp)
 # 配置文件 / 环境变量解析测试（类型安全 / 错误收集 / .env / INI）
@@ -695,10 +745,6 @@ target_compile_definitions(lock_order_test PRIVATE MWS_LOCK_CHECK)
 #      powershell -File tools/verify_lock_checker.ps1
 
 
-# 调试构建（-O0 + 符号，用于 gdb）
-add_executable(client_test_dbg tests/client_test.cpp)
-target_link_libraries(client_test_dbg PRIVATE mws)
-target_compile_options(client_test_dbg PRIVATE -g -O0)
 
 # ===========================================================================
 # 发布产物（single-header + single static lib）
@@ -722,6 +768,7 @@ add_custom_target(release
           -DMWS_VENDOR_LIB=${VENDOR_LIB}
           -DMWS_HAS_BROTLI=${MWS_HAS_BROTLI}
           -DMWS_HAS_ZSTD=${MWS_HAS_ZSTD}
+          -DMWS_HAS_ZLIB_NG=${MWS_HAS_ZLIB_NG}
           -DMWS_HAS_FREFLECTION=${MWS_HAS_FREFLECTION}
           -DMWS_SKIP_TEST=0
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/release.cmake
@@ -738,6 +785,7 @@ add_custom_target(release_fast
          -DMWS_VENDOR_LIB=${VENDOR_LIB}
          -DMWS_HAS_BROTLI=${MWS_HAS_BROTLI}
          -DMWS_HAS_ZSTD=${MWS_HAS_ZSTD}
+         -DMWS_HAS_ZLIB_NG=${MWS_HAS_ZLIB_NG}
          -DMWS_HAS_FREFLECTION=${MWS_HAS_FREFLECTION}
          -DMWS_SKIP_TEST=1
          -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/release.cmake

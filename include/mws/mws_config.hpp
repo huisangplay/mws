@@ -26,15 +26,24 @@
 // 来源优先级（高到低）：真实环境变量 > .env > INI > 默认值。
 // ===========================================================================
 
-#include <cstdint>
-#include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <functional>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <utility>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "mws_json.hpp"
+#include "mws_static_bridge.hpp"
 #include "mws_str.hpp"
 
 namespace mws {
@@ -1045,6 +1054,40 @@ inline bool parse_config_kv(std::string_view line, int line_no,
     return parse_ini(text, errors_out);
 }
 
+// 解析 TOML 文本，嵌套表展开为点号路径，标量数组展开为逗号分隔值。
+[[nodiscard]] inline Source parse_toml(
+        std::string_view text,
+        std::vector<ConfigError>* errors_out = nullptr) {
+    Source src;
+    mws_toml_pair* pairs = nullptr;
+    int count = 0;
+    char* error = nullptr;
+    if (!mws_toml_flatten(text.data(), text.size(), &pairs, &count, &error)) {
+        if (errors_out) {
+            errors_out->push_back(
+                ConfigError{"", error ? error : "TOML 解析失败"});
+        }
+        mws_toml_error_free(error);
+        return src;
+    }
+    for (int i = 0; i < count; ++i) {
+        src.emplace(pairs[i].key, pairs[i].value ? pairs[i].value : "");
+    }
+    mws_toml_pairs_free(pairs, count);
+    mws_toml_error_free(error);
+    return src;
+}
+
+// 从 TOML 文件读取；文件不存在不算错误（返回空 Source）。
+[[nodiscard]] inline Source toml_source(
+        std::string_view path,
+        std::vector<ConfigError>* errors_out = nullptr) {
+    std::ifstream f(std::string(path), std::ios::binary);
+    if (!f) return {};
+    std::string text = mws::detail::read_file_text(f);
+    return parse_toml(text, errors_out);
+}
+
 // ===========================================================================
 // 便捷构造
 // ===========================================================================
@@ -1066,6 +1109,70 @@ inline bool parse_config_kv(std::string_view line, int line_no,
     return Config(ini_source(path));
 }
 
+// 从 TOML 文件构造 Config
+[[nodiscard]] inline Config from_toml(std::string_view path) {
+    return Config(toml_source(path));
+}
+
+// 从 JSON 文件内容构造 Config（非对象/数组会报错）。
+[[nodiscard]] inline Config from_json_file(std::string_view path,
+                                           std::vector<ConfigError>* errors = nullptr) {
+    auto report = [&](std::string message) {
+        if (errors) errors->push_back(ConfigError{"", message});
+        Config cfg;
+        cfg.add_error("", std::move(message));
+        return cfg;
+    };
+    std::ifstream f(std::string(path), std::ios::binary);
+    if (!f) return report("无法打开文件: " + std::string(path));
+    std::string text = mws::detail::read_file_text(f);
+    if (text.size() >= 3 &&
+        static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.erase(0, 3);
+    }
+    std::string parse_error;
+    auto dom = mws::json::try_parse(text, &parse_error);
+    if (!dom) return report("JSON 解析失败: " + parse_error);
+    Source src;
+    std::function<void(const mws::json::JsonValue&, std::string)> walk =
+        [&](const mws::json::JsonValue& node, const std::string& prefix) {
+            if (node.is_object()) {
+                for (const auto& [k, v] : node.as_object()) {
+                    std::string key = prefix.empty() ? k : prefix + "." + k;
+                    walk(v, key);
+                }
+            } else {
+                src.emplace(prefix, node.dump(-1));
+            }
+        };
+    walk(*dom, "");
+    return Config(std::move(src));
+}
+
+// 按扩展名自动选择配置格式（.env / .ini / .toml / .json）。
+[[nodiscard]] inline Config from_file(std::string_view path,
+                                      std::vector<ConfigError>* errors = nullptr) {
+    Config cfg;
+    auto dot = path.find_last_of('.');
+    std::string ext = dot == std::string_view::npos
+                          ? "" : mws::detail::to_lower(path.substr(dot + 1));
+    if (ext == "toml") cfg = from_toml(path);
+    else if (ext == "ini") cfg = from_ini(path);
+    else if (ext == "env") cfg = from_dotenv(path);
+    else if (ext == "json") cfg = from_json_file(path, errors);
+    else {
+        // 不支持的扩展名 -> 明确错误，且写入外部 errors。
+        cfg = Config();
+        cfg.add_error("", "不支持的配置文件格式: " + ext);
+    }
+    if (errors && !cfg.ok() && ext != "json") {
+        for (const auto& e : cfg.errors()) errors->push_back(e);
+    }
+    return cfg;
+}
+
 // 环境变量 + .env（环境变量优先）。
 //
 // .env 只做补充：真实环境变量已有的 key 不会被 .env 覆盖。
@@ -1084,6 +1191,150 @@ inline bool parse_config_kv(std::string_view line, int line_no,
     cfg.merge(dotenv_source(dotenv_path));
     cfg.merge(env_source());
     return cfg;
+}
+
+
+// ===========================================================================
+// 配置文件热更新 / watch
+//
+//   auto watcher = mws::config::watch_file("app.toml", [](const mws::config::Config& cfg) {
+//       // 用新配置更新运行期状态；回调在调用 poll()/watcher 线程的上下文执行。
+//   });
+//   watcher->poll();                  // 手动检查（无需后台线程）
+//   auto cfg = watcher->current();    // 线程安全读取最新配置
+//
+// 默认 250ms 检查 last_write_time + size；文件变化后安静 100ms 再加载，
+// 避免编辑器写入过程中读到半截。加载失败保留旧配置并通过错误回调通知。
+// ===========================================================================
+class FileWatcher {
+public:
+    using ReloadFn = std::function<void(const Config&)>;
+    using ErrorFn = std::function<void(const std::vector<ConfigError>&)>;
+
+    FileWatcher(std::string path, ReloadFn on_reload,
+                std::chrono::milliseconds interval = std::chrono::milliseconds{250},
+                std::chrono::milliseconds debounce = std::chrono::milliseconds{100})
+        : path_(std::move(path)), on_reload_(std::move(on_reload)),
+          interval_(interval), debounce_(debounce) {
+        Config initial = from_file(path_);
+        if (initial.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            config_ = std::move(initial);
+        } else {
+            errors_ = initial.errors();
+        }
+        stamp_ = stamp();
+    }
+
+    ~FileWatcher() { stop(); }
+    FileWatcher(const FileWatcher&) = delete;
+    FileWatcher& operator=(const FileWatcher&) = delete;
+
+    void on_error(ErrorFn fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        error_fn_ = std::move(fn);
+    }
+
+    [[nodiscard]] Config current() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return config_;
+    }
+    [[nodiscard]] uint64_t generation() const noexcept {
+        return generation_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::vector<ConfigError> last_errors() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return errors_;
+    }
+
+    // 检查一次文件；发生变化时返回 true。可由主线程或后台线程调用。
+    // mu_ 同时保护 poll 状态，避免两个线程同时 poll 造成数据竞争。
+    bool poll() {
+        std::unique_lock<std::mutex> lk(mu_);
+        // 锁内串行化：手动 poll() 与后台 poll() 不能同时跑（消除数据竞争）。
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_check_ < interval_) return false;
+        last_check_ = now;
+        auto current_stamp = stamp();
+        if (current_stamp == stamp_) return false;
+        // 文件可能正在被写入；安静 debounce 后再读。
+        std::this_thread::sleep_for(debounce_);
+        if (current_stamp != stamp()) return false;
+        stamp_ = current_stamp;
+        Config next = from_file(path_);
+        std::vector<ConfigError> errors_snapshot;
+        ErrorFn error_fn;
+        ReloadFn reload_fn;
+        Config new_config;
+        if (!next.ok()) {
+            errors_ = next.errors();
+            errors_snapshot = errors_;
+            error_fn = error_fn_;
+            lk.unlock();
+            if (error_fn) error_fn(errors_snapshot);   // 锁外回调，避免重入死锁
+            return false;
+        }
+        config_ = std::move(next);
+        errors_.clear();
+        generation_.fetch_add(1, std::memory_order_acq_rel);
+        new_config = config_;
+        reload_fn = on_reload_;
+        lk.unlock();
+        if (reload_fn) reload_fn(new_config);          // 锁外回调
+        return true;
+    }
+
+    void start() {
+        if (running_.exchange(true)) return;
+        thread_ = std::thread([this] {
+            while (running_.load(std::memory_order_acquire)) {
+                poll();
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            }
+        });
+    }
+
+    void stop() {
+        running_.store(false, std::memory_order_release);
+        // 回调里调用 stop() 时不能 join 当前线程，否则会死锁/抛异常。
+        if (!thread_.joinable()) return;
+        if (thread_.get_id() == std::this_thread::get_id()) {
+            thread_.detach();   // 自_join 保护：让线程自然退出
+            return;
+        }
+        thread_.join();
+    }
+
+private:
+    using Stamp = std::pair<std::filesystem::file_time_type, uintmax_t>;
+    Stamp stamp() const {
+        std::error_code ec;
+        auto mtime = std::filesystem::last_write_time(path_, ec);
+        auto size = std::filesystem::file_size(path_, ec);
+        if (ec) return {std::filesystem::file_time_type{}, 0};
+        return {mtime, size};
+    }
+
+    std::string path_;
+    ReloadFn on_reload_;
+    ErrorFn error_fn_;
+    std::chrono::milliseconds interval_, debounce_;
+    std::chrono::steady_clock::time_point last_check_{};
+    Stamp stamp_{};
+    Config config_;
+    std::vector<ConfigError> errors_;
+    std::atomic<uint64_t> generation_{0};
+    std::atomic<bool> running_{false};
+    mutable std::mutex mu_;
+    std::thread thread_;
+};
+
+inline std::shared_ptr<FileWatcher> watch_file(
+    std::string path, FileWatcher::ReloadFn on_reload,
+    std::chrono::milliseconds interval = std::chrono::milliseconds{250},
+    std::chrono::milliseconds debounce = std::chrono::milliseconds{100}) {
+    return std::make_shared<FileWatcher>(std::move(path), std::move(on_reload),
+                                         interval, debounce);
 }
 
 }  // namespace config

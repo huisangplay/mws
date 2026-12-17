@@ -24,11 +24,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -2254,7 +2257,7 @@ inline T from_json(const char* text) {
 
 template <typename T>
 inline T from_json(const std::string& text) {
-    return from_json<T>(std::string_view(text));
+    return detail::from_json<T>(std::string_view(text));
 }
 
 }  // namespace detail
@@ -2335,6 +2338,104 @@ inline T from_json(const std::string& text) {
 template <typename T>
 inline T from_json(const char* text) {
     return detail::from_json<T>(std::string_view(text ? text : ""));
+}
+
+namespace json_file_detail {
+
+// 读整个文件并去掉 UTF-8 BOM；失败时写 error。
+inline bool read_text_file(std::string_view path, std::string& out,
+                           std::string* error) {
+    std::ifstream f(std::string(path), std::ios::binary);
+    if (!f) {
+        if (error) *error = "无法打开文件: " + std::string(path);
+        return false;
+    }
+    out = ::mws::detail::read_file_text(f);
+    if (out.size() >= 3 &&
+        static_cast<unsigned char>(out[0]) == 0xEF &&
+        static_cast<unsigned char>(out[1]) == 0xBB &&
+        static_cast<unsigned char>(out[2]) == 0xBF) {
+        out.erase(0, 3);
+    }
+    return true;
+}
+
+}  // namespace json_file_detail
+
+// ---- 文件读写 ----
+// 统一非抛异常：文件打不开、编码非法、类型不匹配都返回 nullopt / false，
+// 详细原因写入可选的 error。
+[[nodiscard]] inline std::optional<JsonValue> parse_file(
+        std::string_view path, std::string* error = nullptr) {
+    std::string text;
+    if (!json_file_detail::read_text_file(path, text, error)) return std::nullopt;
+    return try_parse(text, error);
+}
+
+template <typename T>
+[[nodiscard]] inline std::optional<T> from_file(std::string_view path,
+                                               std::string* error = nullptr) {
+    auto dom = parse_file(path, error);
+    if (!dom) return std::nullopt;
+    try {
+        if constexpr (std::is_same_v<T, JsonValue>) {
+            return std::move(*dom);
+        } else {
+            return detail::from_json<T>(std::as_const(*dom));
+        }
+    } catch (const std::exception& e) {
+        if (error) *error = e.what();
+        return std::nullopt;
+    } catch (...) {
+        if (error) *error = "JSON 反序列化失败";
+        return std::nullopt;
+    }
+}
+
+// 先写临时文件再原子替换，失败时不留下半截文件或 .tmp。
+template <typename T>
+[[nodiscard]] bool to_file(std::string_view path, const T& value,
+                          int indent = 2, std::string* error = nullptr) {
+    std::string text;
+    try {
+        text = to_json(value);
+    } catch (const std::exception& e) {
+        if (error) *error = e.what();
+        return false;
+    } catch (...) {
+        if (error) *error = "JSON 序列化失败";
+        return false;
+    }
+    if (indent >= 0) {
+        auto dom = try_parse(text);
+        if (dom) text = dom->dump(indent);
+    }
+    std::filesystem::path target(path);
+    std::filesystem::path tmp = target;
+    tmp += ".tmp";
+    bool wrote = false;
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (f) {
+            f.write(text.data(), static_cast<std::streamsize>(text.size()));
+            wrote = static_cast<bool>(f);
+        }
+        if (!wrote && error) {
+            *error = f ? "写入文件失败: " + tmp.string()
+                       : "无法写入文件: " + tmp.string();
+        }
+    }
+    if (!wrote) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp, rm_ec);
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        if (error) *error = "替换文件失败: " + ec.message();
+    }
+    return !ec;
 }
 
 }  // namespace json

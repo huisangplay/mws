@@ -188,13 +188,19 @@ namespace detail_ws {
 // §7.2.2 要求解压时加回去（zlib 需要它才知道消息结束）。
 inline constexpr unsigned char kDeflateTail[4] = {0x00, 0x00, 0xFF, 0xFF};
 
+// 压缩/解压的临时缓冲：热路径复用，避免每帧分配。
+struct CodecBuffers {
+    std::vector<unsigned char> input;
+    std::vector<unsigned char> output;
+};
+
 
 // 压缩一条消息负载（raw deflate + Z_SYNC_FLUSH，去掉尾部标记）。
 // 失败返回 false（调用方应回退到不压缩）。
 //
 // 不压缩空字符串：zlib 对 avail_in == 0 返回 Z_BUF_ERROR，会弄坏后续状态。
 inline bool deflate_message(z_stream* zs, std::string_view in,
-                            std::string& out) {
+                            std::string& out, CodecBuffers* buffers = nullptr) {
     out.clear();
 
     if (in.empty()) {
@@ -206,7 +212,9 @@ inline bool deflate_message(z_stream* zs, std::string_view in,
     zs->avail_in = static_cast<uInt>(in.size());
 
     // 输出缓冲区（raw deflate 最坏会膨胀一点，留足余量）
-    std::vector<unsigned char> buf(in.size() + 64 + (in.size() / 8) + 128);
+    std::vector<unsigned char> local;
+    auto& buf = buffers ? buffers->output : local;
+    buf.assign(in.size() + 64 + (in.size() / 8) + 128, 0);
 
     do {
         zs->next_out = buf.data();
@@ -221,7 +229,8 @@ inline bool deflate_message(z_stream* zs, std::string_view in,
         out.append(reinterpret_cast<const char*>(buf.data()), produced);
 
         if (ret == Z_STREAM_END) break;
-        // 缓冲区满了 -> 继续（需要更大的输出空间）
+        // 缓冲区满了 -> 扩容后继续
+        if (zs->avail_out == 0) buf.resize(buf.size() * 2);
     } while (zs->avail_out == 0 || zs->avail_in > 0);
 
     // 去掉尾部空存储块 00 00 FF FF（RFC 7692 §7.2.1）。
@@ -239,22 +248,22 @@ inline bool deflate_message(z_stream* zs, std::string_view in,
 // 解压前必须把 00 00 FF FF 补回尾部（RFC 7692 §7.2.2），
 // 否则 zlib 不知道消息结束、会一直等数据。
 inline bool inflate_message(z_stream* zs, std::string_view in,
-                            std::string& out) {
+                            std::string& out, CodecBuffers* buffers = nullptr) {
     out.clear();
     if (in.empty()) return true;
 
-    // 补上尾部标记（用 assign 而不是 memcpy，避免 GCC 对
-    // string_view::size() 的边界分析误报）。
-    std::vector<unsigned char> buf;
-    buf.reserve(in.size() + 4);
+    // 补上尾部标记（复用输入缓冲，不每帧分配）。
+    std::vector<unsigned char> local;
+    auto& buf = buffers ? buffers->input : local;
     buf.assign(reinterpret_cast<const unsigned char*>(in.data()),
                reinterpret_cast<const unsigned char*>(in.data()) + in.size());
     buf.insert(buf.end(), kDeflateTail, kDeflateTail + 4);
 
     zs->next_in = buf.data();
-        zs->avail_in = static_cast<uInt>(buf.size());
+    zs->avail_in = static_cast<uInt>(buf.size());
 
-    std::vector<unsigned char> obuf(4096);
+    auto& obuf = buffers ? buffers->output : local;
+    if (&obuf == &buf || obuf.size() < 4096) obuf.assign(4096, 0);
 
     do {
         zs->next_out = obuf.data();
@@ -270,6 +279,7 @@ inline bool inflate_message(z_stream* zs, std::string_view in,
 
         if (ret == Z_STREAM_END) break;
         if (produced == 0 && zs->avail_in == 0) break;
+        if (zs->avail_out == 0 && &obuf != &buf) obuf.resize(obuf.size() * 2);
     } while (zs->avail_out == 0 || zs->avail_in > 0);
 
     return true;
@@ -611,6 +621,7 @@ public:
     ~WsClient() {
         cleanup_socket();
         cleanup_zlib();
+        cleanup_loop();
     }
 
 private:
@@ -632,7 +643,7 @@ private:
         } else if (detail::istarts_with(uv, "ws://") || detail::istarts_with(uv, "http://")) {
             normalized = std::string("http://") + std::string(uv.substr(uv.find("://") + 3));
         } else {
-            normalized = std::string("http://") + url;
+            normalized = std::string("http://") + std::string(url);
         }
         scheme_ = secure ? "wss" : "ws";
         std::string scheme, host, path;
@@ -688,6 +699,7 @@ private:
         ctx_ = us_create_socket_context(0, loop_, 0, {});
         if (!ctx_) {
             set_error("无法创建 socket 上下文");
+            cleanup_loop();
             return false;
         }
         us_socket_context_on_open(0, ctx_, on_open);
@@ -711,6 +723,19 @@ private:
         us_socket_close(0, sock_, 0, nullptr);
         sock_ = nullptr;
         connected_ = false;
+    }
+
+    // 释放 ensure_loop() 创建的 socket context / loop。
+    // 必须在 socket 关闭之后调用；uSockets 不负责代为释放。
+    void cleanup_loop() {
+        if (ctx_) {
+            us_socket_context_free(0, ctx_);
+            ctx_ = nullptr;
+        }
+        if (loop_) {
+            us_loop_free(loop_);
+            loop_ = nullptr;
+        }
     }
 
     // ---- zlib 上下文管理 ----
@@ -779,7 +804,9 @@ private:
             (opcode == detail_ws::OP_TEXT || opcode == detail_ws::OP_BINARY)) {
             // 新消息开始（服务端声明 client_no_context_takeover 时重置流）
             reset_deflate();
-            if (detail_ws::deflate_message(&deflate_zs_, payload, compressed)) {
+            detail_ws::CodecBuffers codec_bufs;
+            if (detail_ws::deflate_message(&deflate_zs_, payload, compressed,
+                                           &codec_bufs)) {
                 rsv1 = true;
                 payload = compressed;
             } else {
@@ -829,21 +856,12 @@ private:
                 static_cast<unsigned char>(frame[base + i]) ^ mask[i % 4]);
         }
 
-        // 写入（可能部分写入，循环补齐）
-        //
-        // us_socket_write 的 length 是 int：frame.size() - written 超过
-        // INT_MAX 会溢出成负数，所以夹到 INT_MAX 分块写。
-        size_t written = 0;
-        while (written < frame.size()) {
-            size_t remain = frame.size() - written;
-            if (remain > 0x7FFFFFFFu) remain = 0x7FFFFFFFu;
-            int n = us_socket_write(0, sock_, frame.data() + written,
-                                    static_cast<int>(remain), 0);
-            if (n <= 0) {
-                set_error("发送失败");
-                return false;
-            }
-            written += static_cast<size_t>(n);
+        // 写入（可能部分写入）。us_socket_write 返回 0 表示内核缓冲满，
+        // uSockets 会在可写时回调 on_writable；此时把剩余帧挂起，不能误判失败。
+        size_t written = write_all(sock_, frame.data(), frame.size());
+        if (written < frame.size()) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            pending_send_.assign(frame.data() + written, frame.size() - written);
         }
         return true;
     }
@@ -958,7 +976,9 @@ private:
                     // 都用新流，我们也要重置解压流；否则保持连续。
                     reset_inflate();
                     std::string out;
-                    if (!detail_ws::inflate_message(&inflate_zs_, payload, out)) {
+                    detail_ws::CodecBuffers codec_bufs;
+                    if (!detail_ws::inflate_message(&inflate_zs_, payload, out,
+                                                    &codec_bufs)) {
                         set_error("解压失败");
                         return;
                     }
@@ -984,7 +1004,9 @@ private:
                 // 压缩流是连续的，直接追加解压
                 if (deflate_active_) {
                     std::string out;
-                    if (!detail_ws::inflate_message(&inflate_zs_, payload, out)) {
+                    detail_ws::CodecBuffers codec_bufs;
+                    if (!detail_ws::inflate_message(&inflate_zs_, payload, out,
+                                                    &codec_bufs)) {
                         set_error("解压失败");
                         return;
                     }
@@ -1057,17 +1079,21 @@ private:
     }
 
     void dispatch_data(uint8_t opcode, std::string_view payload) {
-        if (opcode == detail_ws::OP_TEXT) {
+        bool text = opcode == detail_ws::OP_TEXT;
+        if (text) {
             if (on_text_) on_text_(payload);
-            std::lock_guard<std::mutex> lk(mtx_);
-            queue_.push_back(
-                WsMessage{std::string(payload), true, static_cast<uint8_t>(detail_ws::OP_TEXT)});
         } else {
             if (on_binary_) on_binary_(payload);
-            std::lock_guard<std::mutex> lk(mtx_);
-            queue_.push_back(
-                WsMessage{std::string(payload), false, static_cast<uint8_t>(detail_ws::OP_BINARY)});
         }
+        // 回调模式不需要队列；若同时用 recv()，仍保留一份供 poll 模式读取。
+        // 队列有硬上限，防止只注册回调却不 recv() 时无限增长。
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (queue_.size() >= kMaxQueuedMessages) {
+            queue_.pop_front();
+        }
+        queue_.push_back(WsMessage{std::string(payload), text,
+                                   static_cast<uint8_t>(text ? detail_ws::OP_TEXT
+                                                              : detail_ws::OP_BINARY)});
     }
 
     // ---- uSockets 回调 ----
@@ -1097,7 +1123,8 @@ private:
 
         std::string req = "GET " + c->path_ + " HTTP/1.1\r\n";
         std::string hostport = c->host_;
-        if (c->port_ != 80) { hostport += ':'; detail::append_int(hostport, c->port_); }
+        int default_port = c->scheme_ == "wss" ? 443 : 80;
+        if (c->port_ != default_port) { hostport += ':'; detail::append_int(hostport, c->port_); }
         req += "Host: " + hostport + "\r\n";
         req += "Upgrade: websocket\r\n";
         req += "Connection: Upgrade\r\n";
@@ -1314,7 +1341,23 @@ private:
     }
 
     static struct us_socket_t* on_writable(struct us_socket_t* s) {
-        (void)s;
+        auto* slot = static_cast<WsSlot*>(us_socket_ext(0, s));
+        if (!slot || !slot->cli) return s;
+        WsClient* c = slot->cli;
+
+        std::string pending;
+        {
+            std::lock_guard<std::mutex> lk(c->mtx_);
+            pending.swap(c->pending_send_);
+        }
+        if (pending.empty()) return s;
+
+        size_t written = write_all(s, pending.data(), pending.size());
+        if (written < pending.size()) {
+            std::lock_guard<std::mutex> lk(c->mtx_);
+            c->pending_send_.assign(pending.data() + written,
+                                    pending.size() - written);
+        }
         return s;
     }
 
@@ -1413,8 +1456,12 @@ private:
     // 取「单帧上限 + 最大帧头」，足够装下任何合法帧。
     size_t max_buffer_size_ = 64ull * 1024 * 1024 + 64;
 
+    // 回调模式队列上限：防止只注册回调却从不 recv() 时无界增长。
+    static constexpr size_t kMaxQueuedMessages = 1024;
+
     std::mutex mtx_;
     std::deque<WsMessage> queue_;
+    std::string pending_send_;
 
     OpenHandler on_open_;
     TextHandler on_text_;

@@ -177,7 +177,7 @@ function(_mws_banner out_var product desc extra)
 //     mws.hpp        本文件
 //     libmws.a       静态库
 //
-// 第三方（uWebSockets / uSockets / zlib / brotli / zstd）的**头文件内容
+// 第三方（uWebSockets / uSockets / zlib-ng / brotli / zstd）的**头文件内容
 // 已经全部内联进本文件**，它们的**实现**全部在 libmws.a 里。
 // 所以不需要任何额外的头文件目录，不需要 include 路径配置。
 //

@@ -14,6 +14,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 using namespace mws;
@@ -234,6 +236,34 @@ static void test_ini_parsing() {
 }
 
 // ---------------------------------------------------------------------------
+static void test_toml_parsing() {
+    std::printf("test_toml_parsing\n");
+    const std::string text =
+        "title = \"mws\"\n"
+        "debug = true\n"
+        "\n"
+        "[server]\n"
+        "port = 8080\n"
+        "flags = [1, 2]\n"
+        "\n"
+        "[server.tls]\n"
+        "enabled = false\n";
+
+    std::vector<ConfigError> errs;
+    Source src = parse_toml(text, &errs);
+    CHECK(errs.empty(), "TOML 无解析错误");
+    CHECK_STR(src["title"], std::string("mws"), "TOML 顶层字符串");
+    CHECK_STR(src["debug"], std::string("true"), "TOML 布尔值");
+    CHECK_STR(src["server.port"], std::string("8080"), "TOML 嵌套表");
+    CHECK_STR(src["server.flags"], std::string("1,2"), "TOML 标量数组");
+    CHECK_STR(src["server.tls.enabled"], std::string("false"), "TOML 多层嵌套表");
+
+    Config cfg(src);
+    CHECK(cfg.get_int("server.port", 0) == 8080, "Config 读取 TOML 整数");
+    CHECK(cfg.get_bool("server.tls.enabled", true) == false, "Config 读取 TOML 布尔");
+}
+
+// ---------------------------------------------------------------------------
 static void test_alias() {
     std::printf("test_alias\n");
     Source src;
@@ -399,17 +429,54 @@ static void test_env_source() {
 }
 
 // ---------------------------------------------------------------------------
+static void test_file_dispatch() {
+    std::printf("test_file_dispatch\n");
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "mws_config_from_file_test";
+    fs::create_directories(dir);
+    { std::ofstream f(dir / "c.json"); f << R"({"server":{"port":8123},"debug":true})"; }
+    { std::ofstream f(dir / "c.ini"); f << "[server]\nport=8124\n"; }
+    { std::ofstream f(dir / "c.unknown"); f << "x=1\n"; }
+    { std::ofstream f(dir / "bad.json"); f << "{oops"; }
+
+    std::vector<ConfigError> errors;
+    auto j = from_file((dir / "c.json").string(), &errors);
+    CHECK(j.ok(), "from_file: json 无错误");
+    CHECK(errors.empty(), "from_file: 成功时不写外部 errors");
+    CHECK(j.get_int("server.port", 0) == 8123, "from_file: json 嵌套键");
+    CHECK(j.get_bool("debug", false), "from_file: json bool");
+
+    auto ini = from_file((dir / "c.ini").string());
+    CHECK(ini.ok(), "from_file: ini 无错误");
+    CHECK(ini.get_int("server.port", 0) == 8124, "from_file: ini 段内键");
+
+    errors.clear();
+    auto unknown = from_file((dir / "c.unknown").string(), &errors);
+    CHECK(!unknown.ok(), "from_file: 未知扩展名报错");
+    CHECK(errors.size() == 1, "from_file: 未知扩展名写入外部 errors");
+
+    errors.clear();
+    auto bad_json = from_file((dir / "bad.json").string(), &errors);
+    CHECK(!bad_json.ok(), "from_file: 非法 JSON 报错");
+    CHECK(errors.size() == 1, "from_file: JSON 解析错误写入外部 errors");
+
+    fs::remove_all(dir);
+}
+
+// ---------------------------------------------------------------------------
 int main() {
     std::printf("=== mws_config.hpp 测试 ===\n");
     test_basic_types();
     test_error_collection();
     test_dotenv_parsing();
     test_ini_parsing();
+    test_toml_parsing();
     test_alias();
     test_merge_priority();
     test_validator();
     test_rule_types();
     test_env_source();
+    test_file_dispatch();
 
     std::printf("\n通过 %d，失败 %d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -7,7 +7,7 @@
 #                              流式 / 信号 / 日志 / HTTP 客户端 / WS 客户端）
 #
 #   单静态库：
-#     lib/libmws.a             含 uSockets + uWS(仅头) + zlib + brotli + zstd + libuv
+#     lib/libmws.a             含 uSockets + uWS(仅头) + zlib-ng/zlib + brotli + zstd + libcurl + toml++ + libuv
 #
 # 用法：
 #   cmake --build build --target release
@@ -42,6 +42,9 @@ if(NOT DEFINED MWS_HAS_BROTLI)
 endif()
 if(NOT DEFINED MWS_HAS_ZSTD)
   set(MWS_HAS_ZSTD 0)
+endif()
+if(NOT DEFINED MWS_HAS_ZLIB_NG)
+  set(MWS_HAS_ZLIB_NG 0)
 endif()
 if(NOT DEFINED MWS_HAS_FREFLECTION)
   set(MWS_HAS_FREFLECTION 0)
@@ -81,6 +84,7 @@ file(MAKE_DIRECTORY "${MWS_REL_LIB}")
 # 这些在上面的 core 里已经有了，所以追加在末尾即可，不需要重新排。
 # ---------------------------------------------------------------------------
 set(MWS_CORE_ORDER
+  mws_static_bridge.hpp
   mws_str.hpp
   mws_tls.hpp
   mws_url.hpp
@@ -90,6 +94,7 @@ set(MWS_CORE_ORDER
   mws_time.hpp
   mws_router.hpp
   mws_multipart.hpp
+  mws_crypto.hpp
 )
 
 # ---- 统一响应格式（ApiError / Result<T>）----
@@ -194,6 +199,8 @@ ${_tp}
       set(_guard "MWS_MOD_MWS")
     elseif(_name STREQUAL "mws_client.hpp")
       set(_guard "MWS_MOD_CLIENT")
+    elseif(_name STREQUAL "mws_crypto.hpp")
+      set(_guard "MWS_MOD_CRYPTO")
     else()
       string(REGEX REPLACE "^mws_?(.*)\\.hpp$" "MWS_MOD_\\1" _guard "${_name}")
       if(_guard STREQUAL "${_name}")
@@ -413,8 +420,13 @@ message(STATUS "release: 单头文件 -> ${MWS_REL_INC}")
 #    所以 libuv 必须在它**后面**。
 # ---------------------------------------------------------------------------
 set(_bundle "")
+set(_zlib_libs libzlibstatic.a)
+if(MWS_HAS_ZLIB_NG AND EXISTS "${MWS_VENDOR_LIB}/libzlibng.a")
+  set(_zlib_libs libzlibng.a)
+endif()
 foreach(_l libzstd.a libbrotlienc.a libbrotlidec.a libbrotlicommon.a
-          libzlibstatic.a libuSockets.a libuv.a)
+          libtomlplusplus.a libcurl.a libmws_bridge.a ${_zlib_libs}
+          libuSockets.a libuv.a)
   if(EXISTS "${MWS_VENDOR_LIB}/${_l}")
     list(APPEND _bundle "${MWS_VENDOR_LIB}/${_l}")
   endif()
@@ -462,9 +474,16 @@ foreach(_lib IN LISTS _bundle)
 endforeach()
 
 # ---- 3.2 重新打成一个归档 ----
+# GNU ar 的命令行参数数量有限；几百个 .o 必须走 response file。
+set(_ar_response "${MWS_OUT_DIR}/.ar_response.txt")
+file(WRITE "${_ar_response}" "")
+foreach(_obj IN LISTS _objs)
+  file(APPEND "${_ar_response}" "\"${_obj}\"\n")
+endforeach()
+
 file(REMOVE "${MWS_REL_LIB}/libmws.a")
 execute_process(
-  COMMAND "${MWS_AR}" rcs "${MWS_REL_LIB}/libmws.a" ${_objs}
+  COMMAND "${MWS_AR}" rcs "${MWS_REL_LIB}/libmws.a" "@${_ar_response}"
   RESULT_VARIABLE _rc
   OUTPUT_VARIABLE _o
   ERROR_VARIABLE _e
@@ -474,6 +493,7 @@ if(NOT _rc EQUAL 0)
 endif()
 
 file(REMOVE_RECURSE "${_stage}")
+file(REMOVE "${_ar_response}")
 
 message(STATUS "release: 单静态库 -> ${MWS_REL_LIB}/libmws.a")
 
@@ -503,7 +523,7 @@ endforeach()
 # 样例使用合并头；剥掉源码版的分模块 include，确保只依赖发布内容。
 file(REMOVE_RECURSE "${MWS_OUT_DIR}/examples")
 file(MAKE_DIRECTORY "${MWS_OUT_DIR}/examples")
-foreach(_example demo.cpp main.cpp bench_test.cpp)
+foreach(_example demo.cpp main.cpp middleware_features.cpp bench_test.cpp)
   file(READ "${MWS_ROOT}/examples/${_example}" _example_text)
   string(REGEX REPLACE "#include \"mws_[^\"]+\\.hpp\"[^\n]*\n" "" _example_text "${_example_text}")
   file(WRITE "${MWS_OUT_DIR}/examples/${_example}" "${_example_text}")
@@ -603,7 +623,7 @@ set(_smoke_libs "")
 if(WIN32)
   list(APPEND _smoke_libs
     -lws2_32 -liphlpapi -ladvapi32 -luserenv -lpsapi
-    -ldbghelp -lshell32 -lole32 -luser32)
+    -ldbghelp -lshell32 -lole32 -luser32 -lcrypt32 -lbcrypt)
 else()
   list(APPEND _smoke_libs -lpthread)
 endif()

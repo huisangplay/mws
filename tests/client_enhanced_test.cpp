@@ -14,6 +14,8 @@
 // ===========================================================================
 #include <atomic>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -101,7 +103,24 @@ static void setup_routes(Server& srv) {
 
     // 普通接口
     srv.get("/ping", [](const Req&, Res& res) { res.text("pong"); });
+
+    srv.post("/json-echo", [](const Req& req, Res& res) {
+        auto dom = req.json_value();
+        std::string text = dom ? dom->dump(-1) : "{}";
+        bool is_json = req.header("content-type").find("application/json") != std::string_view::npos;
+        mws::json::JsonValue out = mws::json::JsonValue::make_object();
+        out.set("ok", is_json);
+        out.set("body", text);
+        res.json<mws::json::JsonValue>(out);
+    });
+    srv.get("/download-bin", [](const Req&, Res& res) {
+        res.header("Content-Disposition", "attachment; filename=\"sample.txt\"");
+        res.text("download-content");
+    });
 }
+
+struct EchoRequest { std::string message; };
+struct EchoResponse { bool ok; std::string body; };
 
 // ---------------------------------------------------------------------------
 // 注意：代理测试需要一个真正的 CONNECT 代理服务器，
@@ -254,6 +273,44 @@ int main() {
                 CHECK(it->second == "1", "retry-after 值正确");
             }
         }
+    }
+
+    // =====================================================================
+    SECTION("10. JSON 客户端/服务端便捷 API");
+    {
+        Client cli("http://127.0.0.1:" + std::to_string(port));
+        auto res = cli.post_json_as<EchoRequest, EchoResponse>(
+            "/json-echo", EchoRequest{"hello"});
+        CHECK(res.has_value(), "post_json_as 返回响应");
+        if (res) {
+            CHECK(res->ok, "post_json 自动设置 JSON Content-Type");
+            CHECK(res->body.find("hello") != std::string::npos,
+                  "post_json_as 正确反序列化响应");
+        }
+    }
+
+    // =====================================================================
+    SECTION("11. 文件上传与下载便捷 API");
+    {
+        namespace fs = std::filesystem;
+        fs::path dir = fs::temp_directory_path() / "mws_client_file_test";
+        fs::create_directories(dir);
+        fs::path upload = dir / "upload.txt";
+        fs::path download = dir / "download.txt";
+        { std::ofstream f(upload); f << "upload-content"; }
+
+        Client cli("http://127.0.0.1:" + std::to_string(port));
+        auto up = cli.post_file("/json-echo", upload.string(), "text/plain");
+        CHECK(up.has_value(), "post_file 上传成功");
+
+        std::string error;
+        CHECK(cli.download("/download-bin", download.string(), &error), "download 成功");
+        std::ifstream f(download, std::ios::binary);
+        std::string text = mws::detail::read_file_text(f);
+        f.close();
+        CHECK(text == "download-content", "download 内容正确");
+        std::error_code ec;
+        fs::remove_all(dir, ec);
     }
 
     srv.stop();

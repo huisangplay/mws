@@ -42,7 +42,7 @@ add_executable(myapp main.cpp)
 target_include_directories(myapp PRIVATE mws_release/include)
 target_link_directories(myapp PRIVATE mws_release/lib)
 target_link_libraries(myapp PRIVATE mws
-    ws2_32 iphlpapi advapi32 userenv psapi dbghelp shell32 ole32 user32)
+    ws2_32 iphlpapi advapi32 userenv psapi dbghelp shell32 ole32 user32 crypt32 bcrypt)
 ```
 
 > Windows 上要链这些系统库（socket / 进程 / 目录服务）；
@@ -52,7 +52,8 @@ target_link_libraries(myapp PRIVATE mws
 
 ```bash
 g++ -std=c++26 -O2 -I mws_release/include main.cpp mws_release/lib/libmws.a -o myapp \
-    -lws2_32 -liphlpapi -ladvapi32 -luserenv -lpsapi -ldbghelp -lshell32 -lole32 -luser32
+    -lws2_32 -liphlpapi -ladvapi32 -luserenv -lpsapi -ldbghelp -lshell32 -lole32 -luser32 \
+    -lcrypt32 -lbcrypt
 ```
 
 ### 代码
@@ -170,7 +171,8 @@ auto resp = cli.get("/ping");
 ### 已验证 / 未验证
 
 **已验证：**
-- 39 个单元测试 + 负载测试 + SSE 压力测试全绿
+- 58 个测试（ctest）全部通过
+- 发布包隔离冒烟测试通过
 - 64 线程并发下 0 失败、0 崩溃、内存无持续增长
 - SSE 1000 次连接/断开循环后订阅者被正确回收
 - 优雅停机（Ctrl+C / SIGTERM）

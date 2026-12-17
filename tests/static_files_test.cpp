@@ -43,6 +43,10 @@ int main() {
         std::ofstream f(root / "hello.txt");
         f << "static-content";
     }
+    {
+        std::ofstream f(root / "data.json");
+        f << "{\"ok\":true}";
+    }
 
     Server srv;
 
@@ -52,6 +56,9 @@ int main() {
 
     // 普通路由
     srv.get("/api/hello", [](const Req&, Res& res) { res.text("api-hello"); });
+    srv.get("/api/json-file", [&root](const Req&, Res& res) {
+        res.json_file(root / "data.json");
+    });
 
     // 兜底路由
     srv.fallback([](const Req& req, Res& res) {
@@ -89,7 +96,13 @@ int main() {
               "路径穿越被拒绝（403/404）",
               r4 ? ("status=" + std::to_string(r4->status)) : "no response");
 
-        // 5. 兜底路由对 **非 GET/HEAD** 方法仍然生效
+        // 5. json_file 便捷响应
+        auto rj = cli.get("/api/json-file");
+        check(rj && rj->status == 200 && rj->body == "{\"ok\":true}",
+              "Res::json_file 返回 JSON 文件内容",
+              rj ? ("body=" + rj->body) : "no response");
+
+        // 6. 兜底路由对 **非 GET/HEAD** 方法仍然生效
         //    （GET 未命中会落到静态服务的 404 —— 这是 get("/*") 的已知代价，
         //      但兜底路由本身不能被顶掉）
         auto r5 = cli.post("/whatever", "x=1");

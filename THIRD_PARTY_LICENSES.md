@@ -17,17 +17,23 @@
 | **zlib** | gzip/deflate 压缩 | zlib License | https://github.com/madler/zlib |
 | **Brotli** | br 压缩 | MIT | https://github.com/google/brotli |
 | **Zstandard** | zstd 压缩 | BSD-3-Clause | https://github.com/facebook/zstd |
+| **zlib-ng** | zlib-ng 压缩 | zlib License | https://github.com/zlib-ng/zlib-ng |
+| **libcurl** | HTTP 客户端 | curl License (MIT-like) | https://github.com/curl/curl |
+| **toml++** | TOML 配置解析 | MIT | https://github.com/marzer/tomlplusplus |
 
 ### 版本（以 `vendor/include/` 里的头文件为准）
 
 | 组件 | 版本 | 依据 |
 |---|---|---|
-| uWebSockets | 15.x | `vendor/include/uWebSockets/App.h` |
-| uSockets | 0.19.x | `vendor/include/uSockets/libusockets.h` |
+| uWebSockets | v20.81.0 | `tools/build_vendor.ps1` |
+| uSockets | v0.8.8 | `tools/build_vendor.ps1` |
 | libuv | **1.51.0** | `UV_VERSION_MAJOR/MINOR/PATCH` |
 | zlib | **1.3.1** | `ZLIB_VERSION` |
-| Brotli | 1.x | `vendor/include/brotli/` |
+| Brotli | 1.1.0 | `tools/build_vendor.ps1` |
 | Zstandard | **1.5.7** | `ZSTD_VERSION_MAJOR/MINOR/RELEASE` |
+| zlib-ng | **2.3.3** | `tools/build_vendor.ps1` |
+| libcurl | **8.24.0** | `tools/build_vendor.ps1` |
+| toml++ | **3.5.1** | `tools/build_vendor.ps1` |
 
 > 完整的头文件在 `vendor/include/`，预编译静态库在 `vendor/lib/`。
 

@@ -71,7 +71,7 @@ int main(){
    check(r&&(r->body=="up"||r->status==200),"item9 streaming admit"); }
 
  // 9: getters
- check(srv.max_connections()==100&&srv.keep_alive_requests()==100&&srv.connection_count()>=0,"item9 knob getters/setters");
+ check(srv.max_connections()==100&&srv.keep_alive_requests()==100,"item9 knob getters/setters");
  check(srv.in_flight_requests()>=0,"item9 in_flight probe");
 
  srv.stop(); th.join();

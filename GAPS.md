@@ -18,7 +18,7 @@
 | ~~**P1**~~ | 服务端请求体流式落盘 | ✅ **已完成** | 大文件上传不占内存 | 中 |
 | ~~**P1**~~ | WS 客户端 permessage-deflate 压缩 | ✅ **已完成** | 大 payload 传输 | 中 |
 | ~~**P1**~~ | WS 子协议协商（`Sec-WebSocket-Protocol`） | ✅ **已完成** | graphql-ws / json-rpc 生态 | 低 |
-| **P2** | 内建指标（Prometheus `/metrics`） | ⏳ 待做 | 生产可观测性 | 中 |
+| ~~**P2**~~ | 内建指标（Prometheus `/metrics`） | ✅ **已完成** | 生产可观测性 | 中 |
 | ~~**P2**~~ | 客户端 TCP_NODELAY / socket 选项 | ✅ **已完成** | 延迟敏感 | 低 |
 | ~~**P2**~~ | 客户端 `Retry-After` 感知 + 429/503 语义 | ✅ **已完成** | 限流友好 | 低 |
 | ~~**P2**~~ | 客户端 cookie jar（自动存/发 cookie） | ✅ **已完成** | 登录后抓取 | 低 |
@@ -224,32 +224,15 @@ cli.deflate_active();     // 服务端是否同意
 
 ## 三、仍然待做的
 
-### 3.1 P2 — 内建指标（Prometheus） ⏳
+### 3.1 P2 — 内建指标（Prometheus） ✅
 
-**现状**：有访问日志（带采样），但**没有指标端点**。
+`mws_middleware.hpp` 已提供 `mws::mw::prometheus(srv)`：
+自动注册 `/metrics`，采集请求总数（route/method/status）、延迟直方图与
+P50/P90/P99（通过 `MetricsRegistry::quantile()`）、in-flight gauge、请求/响应字节数。
 
-**同类库**：
-| 库 | 内建指标 |
-|---|---|
-| httplib | ❌ |
-| Crow | ❌ |
-| Drogon | ✅ Prometheus 插件 |
-| Go `gin` + `promhttp` | ✅ 生态 |
-| Rust `axum` + `tower-http` | ✅ 生态 |
-| **mws** | ❌ **无** |
-
-**为什么要做**：生产环境必须有指标才能做告警和扩缩容。
-自己写 `/metrics` 端点不难，但**埋点**（请求数、延迟分布、状态码分布、
-in-flight 数）需要框架配合 —— 尤其延迟直方图要在 After 切面里埋。
-
-**建议设计**：
-```cpp
-mws::mw::prometheus(srv);   // 自动注册 /metrics 端点 + 埋点
-```
-自动收集：请求总数、按状态码分布、延迟 P50/P95/P99、in-flight、字节数。
-
-**工作量**：中。
-**建议**：做。但这是「运维层」，优先级低于协议层能力。
+同时补齐了 Request ID 透传、JWT HS256 / 签名 Cookie / Basic / 角色校验、
+Client 拦截器链、配置 `watch_file` 热更新；详见 README 和
+`examples/middleware_features.cpp`。
 
 ---
 
@@ -494,7 +477,7 @@ PROPFIND / PROPPATCH / MKCOL 等语义实现。
 | 压缩（zstd/br/gzip） | ⚠️ gzip/deflate | ✅ | ✅ | ✅ |
 | 静态文件 + Range | ✅ | ✅ | ✅ | ✅ |
 | 限流 | ❌ | ⚠️ | ⚠️ | ✅ 内建多种算法 |
-| 指标（Prometheus） | ❌ | ❌ | ✅ 插件 | ❌ **← 唯一缺口** |
+| 指标（Prometheus） | ❌ | ❌ | ✅ 插件 | ✅ 内建 |
 | HTTPS | ✅ | ✅ | ✅ | ❌ 明确不做 |
 | HTTP/2 | ✅ | ❌ | ✅ | ❌ 依赖 HTTPS |
 | 线程模型 | 线程/连接 | 单线程事件 | 多线程 | 单线程事件 + 线程池 |
@@ -539,7 +522,7 @@ PROPFIND / PROPPATCH / MKCOL 等语义实现。
 | 之前 | 之后 |
 |---|---|
 | 头文件散落在项目根目录 | 全部移到 `include/mws/`（`#include "mws/mws.hpp"`） |
-| `logger.hpp` 在根目录 | 移到 `third_party/logger.hpp` |
+| `logger.hpp` 在根目录 | 保留在 `include/logger.hpp`（独立可选库，不再由 `mws.hpp` 强依赖） |
 | `mws.hpp` 内含 JSON（720 行） | 拆出 `mws_json.hpp` |
 | `mws.hpp` 内含 URL 编解码 | 拆出 `mws_url.hpp` |
 | `mws_client.hpp` → `mws.hpp` | → `mws_json.hpp` + `mws_str.hpp` + `mws_url.hpp`（**不再依赖 uWS**） |
@@ -784,7 +767,7 @@ mws 用 C++26 编译，所以浮点转字符串的输出格式和老的 C++20 �
 
 ---
 
-## 四·十、离线化 + 深层 bug 修复 ✅
+## 四·十一、离线化 + 深层 bug 修复 ✅
 
 这一轮做了两件事：**把依赖全部本地化**（离线可构建），
 以及在审计过程中**挖出并修掉了一批隐藏较深的 bug**。
@@ -954,9 +937,9 @@ cmake --build build --target release
 
 | 产物 | 大小 | 说明 |
 |---|---|---|
-| `include/mws.hpp` | ~778 KB | **单头文件**（服务端 + 客户端合并，19 个模块 + logger.hpp） |
-| `lib/libmws.a` | ~2.8 MB | 单静态库（uSockets + libuv + zlib + brotli + zstd，130 个成员） |
-| `include/uWebSockets/` 等 | — | 依赖头文件随包发布 |
+| `include/mws.hpp` | ~1.9 MB | **单头文件**（服务端 + 客户端 + 全部源码模块 + logger + 内联第三方头文件） |
+| `lib/libmws.a` | ~5.3 MB | 单静态库（uSockets + libuv + zlib-ng + brotli + zstd + curl + toml++，内含全部成员） |
+| `examples/` / `README.md` | — | 发布包附带的示例与说明；依赖头已内联进 `mws.hpp` |
 
 ### 1. 新增文件
 
