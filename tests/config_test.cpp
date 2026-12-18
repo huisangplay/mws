@@ -178,6 +178,8 @@ static void test_dotenv_parsing() {
         "KEY6=value with spaces\n"
         "KEY7=value # 行尾注释\n"
         "KEY8=has#hash\n"
+        "KEY9=\"quoted\" # 行尾注释\n"
+        "KEY10='single' # 行尾注释\n"
         "\n"
         "   \n"
         "  SPACED  =  trimmed  \n";
@@ -194,8 +196,10 @@ static void test_dotenv_parsing() {
     CHECK_STR(src["KEY6"], std::string("value with spaces"), "KEY6 保留空格");
     CHECK_STR(src["KEY7"], std::string("value"), "KEY7 去行尾注释");
     CHECK_STR(src["KEY8"], std::string("has#hash"), "KEY8 # 不是注释");
+    CHECK_STR(src["KEY9"], std::string("quoted"), "KEY9 去引号并去行尾注释");
+    CHECK_STR(src["KEY10"], std::string("single"), "KEY10 去单引号并去行尾注释");
     CHECK_STR(src["SPACED"], std::string("trimmed"), "SPACED 去空格");
-    CHECK(src.size() == 9, "共 9 项");
+    CHECK(src.size() == 11, "共 11 项");
 
     // 非法行
     std::vector<ConfigError> errs2;

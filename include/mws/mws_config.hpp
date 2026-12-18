@@ -805,23 +805,24 @@ extern "C" char*** __p__environ(void);
 namespace detail {
 
 
-// 把一行的值部分规范化：去掉成对的单/双引号；
-// strip_comment 为 true 时再去掉引号外的行尾注释。
-//
-// 注释只在「# 前面是空白或行首」时才算 —— "KEY=a#b" 里的 '#' 是值的一部分。
+    // 先去行尾注释，再去引号。
+    //
+    // 原来先判断引号，所以 `KEY="val" # comment` 的 back() 是 't'，
+    // 引号分支不命中；去掉注释后又不再检查引号，最终值变成 `"val"`。
+    // 注释只在「# 前面是空白或行首」时才算 —— "KEY=a#b" 里的 '#' 是值的一部分。
 [[nodiscard]] inline std::string_view normalize_config_value(
         std::string_view val, bool strip_comment) {
+    if (strip_comment) {
+        size_t hash = val.find('#');
+        if (hash != std::string_view::npos &&
+            (hash == 0 || val[hash - 1] == ' ' || val[hash - 1] == '\t')) {
+            val = mws::detail::trim(val.substr(0, hash));
+        }
+    }
     if (val.size() >= 2 &&
         ((val.front() == '"' && val.back() == '"') ||
          (val.front() == '\'' && val.back() == '\''))) {
         val = val.substr(1, val.size() - 2);
-    } else if (strip_comment) {
-        size_t hash = val.find('#');
-        if (hash != std::string_view::npos) {
-            if (hash == 0 || val[hash - 1] == ' ' || val[hash - 1] == '\t') {
-                val = mws::detail::trim(val.substr(0, hash));
-            }
-        }
     }
     return val;
 }

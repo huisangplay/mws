@@ -640,12 +640,20 @@ public:
         [[nodiscard]] const char* data() const noexcept {
             return static_cast<const std::string&>(*this).data();
         }
-        void clear() { owner_->str_ref().clear(); }
+        void clear() {
+            if (std::holds_alternative<std::string>(owner_->storage_)) {
+                owner_->str_ref().clear();
+            }
+        }
         void reserve(size_t n) {
-            owner_->str_ref().reserve(n);
+            if (std::holds_alternative<std::string>(owner_->storage_)) {
+                owner_->str_ref().reserve(n);
+            }
         }
         void append(std::string_view s) {
-            owner_->str_ref().append(s);
+            if (std::holds_alternative<std::string>(owner_->storage_)) {
+                owner_->str_ref().append(s);
+            }
         }
 
         // ---- 比较运算 ----
@@ -914,20 +922,24 @@ public:
             reset_to(Type::Array);
             return std::get<Array>(storage_);
         }
-        // 类型不对 -> 返回静态空容器（不修改任何状态）
+        // 类型不对 -> 返回线程内的空白容器，并且每次都先清空。
+        // 这样即使调用方直接 `static_cast<Array&>(proxy)` 后误写，也不会污染
+        // 同一线程里其它节点的错误类型读（写方法本身已先检查类型）。
         static thread_local Array kEmpty;
+        kEmpty.clear();
         return kEmpty;
     }
     [[nodiscard]] Object& object_mut_for_proxy() {
-        if (std::holds_alternative<Object>(storage_)) {
-            return std::get<Object>(storage_);
+        if (!std::holds_alternative<Object>(storage_)) {
+            static thread_local Object kEmpty;
+            kEmpty.clear();
+            return kEmpty;
         }
         if (type_of() == Type::Null) {
             reset_to(Type::Object);
             return std::get<Object>(storage_);
         }
-        static thread_local Object kEmpty;
-        return kEmpty;
+        return std::get<Object>(storage_);
     }
 
     // ---- 对象成员查找索引（惰性）----

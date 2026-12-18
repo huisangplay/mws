@@ -2720,29 +2720,21 @@ private:
             tls_cache.erase(it);   // 池已销毁 -> 缓存作废
         }
 
-        if (!mws::tls::ctx<std::unordered_map<uint64_t, std::weak_ptr<Client>>>()
-                  .count(instance_id_)) {
-            // 该线程首次使用此池：登记一个新 Client，保证每线程一个。
-            auto c = std::make_shared<Client>(base_url_);
-            c->keep_alive(max_idle_);
-            std::lock_guard<std::mutex> lk(mtx_);
-            clients_.push_back(c);
-            tls_cache[instance_id_] = c;
-            return *c;
-        }
-        if (auto c = acquire_from_registry(false)) return *c;
+        // 该线程首次使用此池：登记一个新 Client，保证每线程一个。
+        // 绝不能从 clients_ 里“借”一个 —— 那可能是别的线程的 loop。
         auto c = std::make_shared<Client>(base_url_);
         c->keep_alive(max_idle_);
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            clients_.push_back(c);  // 隐式转 weak_ptr：池是唯一强所有者
+            clients_.push_back(c);
         }
-        tls_cache[instance_id_] = c;   // 弱引用
+        tls_cache[instance_id_] = c;
         return *c;
     }
 
     // 从池登记里找一个仍存活的 Client，绑到当前线程。
-    // bind_current=true：把找到的 Client 绑到当前线程 TLS（由 client() 调用时用 false）
+    // 仅供诊断/显式取用；client() 的请求路径不再调用，
+    // 避免把别的线程的 Client（和它的 uSockets loop）借给当前线程。
     std::shared_ptr<Client> acquire_from_registry(bool bind_current) {
         std::lock_guard<std::mutex> lk(mtx_);
         for (auto& c : clients_) {
@@ -2761,6 +2753,8 @@ private:
     mutable std::mutex mtx_;
     mutable std::vector<std::shared_ptr<Client>> clients_;
 
+    // clients_ 里的元素在当前设计下都是强引用，池销毁时统一释放。
+    // 这个钩子保留给将来改成 weak_ptr / 支持显式淘汰，避免调用点再判断。
     void prune_clients_locked() const {}
 
     // 池实例唯一 id（用于 thread_local 缓存分组）

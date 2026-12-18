@@ -258,6 +258,17 @@ static void test_object_proxy_index_invalidation() {
     CHECK_EQ(v.value("fresh", 0), 1, "proxy clear 后可继续写入并查找");
 }
 
+static void test_wrong_type_proxy_no_shared_state_leak() {
+    JsonValue v = JsonValue::make_object();
+    v["wrong"] = "string";
+    v["wrong"].array.push_back(123);
+
+    JsonValue other = JsonValue::make_object();
+    other["other"] = "string";
+    CHECK(other["other"].array.empty(), "错误类型代理写操作不污染其它节点");
+    CHECK(v.dump() == R"({"wrong":"string"})", "错误类型代理写操作不修改自身");
+}
+
 int main() {
     std::printf("=== mws::json 测试 ===\n");
     test_write();
@@ -267,6 +278,7 @@ int main() {
     test_generic_assign();
     test_file_io();
     test_object_proxy_index_invalidation();
+    test_wrong_type_proxy_no_shared_state_leak();
 
     if (g_fail == 0) {
         std::printf("\n全部通过\n");

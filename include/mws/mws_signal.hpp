@@ -135,15 +135,22 @@ inline void run_callback() {
     } running_guard;
 
     // ---- 2/3. 这一代跑过了吗 ----
-    // set() 会递增 g_generation 并清 g_ran，所以 g_ran == true
-    // 只可能是「当前这一代跑过了」。
+    // set() 会递增 g_generation 并清 g_ran，所以必须原子地检查
+    // 「generation 对应的 g_ran」；否则 set() 可能在这两步之间插入，
+    // 让新一代的回调被错误地判定为“已跑过”。
     const unsigned gen = g_generation.load(std::memory_order_acquire);
     if (g_ran.load(std::memory_order_acquire)) {
         return;
     }
+    if (g_generation.load(std::memory_order_acquire) != gen ||
+        g_ran.load(std::memory_order_acquire)) {
+        // 代次在检查期间变了：当前这一代由拿到新代次的调用方处理。
+        return;
+    }
 
-    // 标记「这一代跑过了」（在释放执行权之前，保证原子性）
-    g_ran.store(true, std::memory_order_release);
+        // 标记「这一代跑过了」。g_running 已经序列化了并发的 set()/reset()：
+        // 它们只会在没人在跑时清 g_ran；这里持执行权，所以不会和它们交错。
+        g_ran.store(true, std::memory_order_release);
 
     std::function<void()> fn;
     {
@@ -157,7 +164,6 @@ inline void run_callback() {
             // 清理失败也不能让进程崩掉
         }
     }
-    (void)gen;
 }
 
 // Windows 控制台控制处理器。

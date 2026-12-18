@@ -710,12 +710,14 @@ public:
 
     // 第一条错误信息（没有错误时返回空）
     [[nodiscard]] std::string first_error() const {
+        const_cast<Validator*>(this)->ensure_run();
         if (errors_.empty()) return {};
         return errors_.front().message;
     }
 
     // 第一条错误的字段名
     [[nodiscard]] std::string first_field() const {
+        const_cast<Validator*>(this)->ensure_run();
         if (errors_.empty()) return {};
         return errors_.front().field;
     }
