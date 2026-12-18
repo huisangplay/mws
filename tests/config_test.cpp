@@ -438,6 +438,9 @@ static void test_file_dispatch() {
     { std::ofstream f(dir / "c.ini"); f << "[server]\nport=8124\n"; }
     { std::ofstream f(dir / "c.unknown"); f << "x=1\n"; }
     { std::ofstream f(dir / "bad.json"); f << "{oops"; }
+    { std::ofstream f(dir / "bad.ini"); f << "no-equals\n"; }
+    fs::create_directories(dir / "dir.v1");
+    { std::ofstream f(dir / "dir.v1" / "noext"); f << "x=1\n"; }
 
     std::vector<ConfigError> errors;
     auto j = from_file((dir / "c.json").string(), &errors);
@@ -459,6 +462,27 @@ static void test_file_dispatch() {
     auto bad_json = from_file((dir / "bad.json").string(), &errors);
     CHECK(!bad_json.ok(), "from_file: 非法 JSON 报错");
     CHECK(errors.size() == 1, "from_file: JSON 解析错误写入外部 errors");
+
+    errors.clear();
+    auto bad_ini = from_file((dir / "bad.ini").string(), &errors);
+    CHECK(!bad_ini.ok(), "from_file: 非法 INI 报错");
+    CHECK(!errors.empty(), "from_file: INI 解析错误写入外部 errors");
+
+    errors.clear();
+    auto noext = from_file((dir / "dir.v1" / "noext").string(), &errors);
+    CHECK(!noext.ok(), "from_file: 目录名带点不应被当成扩展名");
+    CHECK(errors.size() == 1, "from_file: 无扩展名报一条外部错误");
+
+    errors.clear();
+#if defined(_WIN32)
+    _putenv_s("MWS_CONFIG_TEST_PRECEDENCE", "from_env");
+#else
+    setenv("MWS_CONFIG_TEST_PRECEDENCE", "from_env", 1);
+#endif
+    { std::ofstream f(dir / "precedence.env"); f << "MWS_CONFIG_TEST_PRECEDENCE=from_dotenv\n"; }
+    auto precedence = from_env_with_dotenv((dir / "precedence.env").string());
+    CHECK_STR(precedence.get_str("MWS_CONFIG_TEST_PRECEDENCE"),
+              std::string("from_env"), "from_env_with_dotenv: 环境变量优先于 .env");
 
     fs::remove_all(dir);
 }

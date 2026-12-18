@@ -13,6 +13,7 @@
 #ifndef MWS_MOD_CRYPTO
 #define MWS_MOD_CRYPTO
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -179,23 +180,31 @@ inline std::optional<std::vector<unsigned char>> base64_decode(std::string_view 
         if (c == '/') return 63;
         return -1;
     };
-    if (text.size() % 4 != 0) return std::nullopt;
+    if (text.empty() || text.size() % 4 != 0) return std::nullopt;
     std::vector<unsigned char> out;
     out.reserve(text.size() / 4 * 3);
     for (size_t i = 0; i < text.size(); i += 4) {
+        const bool last = i + 4 == text.size();
+        const bool pad2 = last && text[i + 2] == '=' && text[i + 3] == '=';
+        const bool pad1 = last && !pad2 && text[i + 3] == '=';
+        if ((!last && (text[i + 2] == '=' || text[i + 3] == '=')) ||
+            (pad2 && text[i + 2] == '=' && text[i + 3] != '=')) {
+            return std::nullopt;
+        }
         int a = val(text[i]), b = val(text[i + 1]);
         if (a < 0 || b < 0) return std::nullopt;
-        int c = text[i + 2] == '=' ? 0 : val(text[i + 2]);
-        int d = text[i + 3] == '=' ? 0 : val(text[i + 3]);
+        int c = pad2 ? 0 : val(text[i + 2]);
+        int d = (pad2 || pad1) ? 0 : val(text[i + 3]);
         if (c < 0 || d < 0) return std::nullopt;
+        // 规范编码要求被舍弃的低位补零，避免 QR== / YR== 等多种文本解出同一字节。
+        if (pad2 && (b & 0x0F) != 0) return std::nullopt;
+        if (pad1 && (c & 0x03) != 0) return std::nullopt;
         out.push_back(static_cast<unsigned char>((a << 2) | (b >> 4)));
-        if (text[i + 2] != '=') {
+        if (!pad2) {
             out.push_back(static_cast<unsigned char>((b << 4) | (c >> 2)));
-            if (text[i + 3] != '=') {
+            if (!pad1) {
                 out.push_back(static_cast<unsigned char>((c << 6) | d));
             }
-        } else if (text[i + 3] != '=') {
-            return std::nullopt;
         }
     }
     return out;

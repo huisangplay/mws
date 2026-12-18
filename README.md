@@ -37,7 +37,7 @@ cpp_web_demo/
 
 | 文件 | 内容 | 依赖 |
 |---|---|---|
-| `mws_crypto.hpp` | HMAC / PBKDF2 / 安全比较等加密工具 | 内部（`mws_middleware.hpp` 认证工具已内建） |
+| `mws_crypto.hpp` | SHA-256 / HMAC-SHA256 / Base64 解码（认证中间件使用；安全比较在 `mws_middleware.hpp`） | 内部（`mws_middleware.hpp` 认证工具已内建） |
 | `mws_static_bridge.hpp` | toml++ 静态库桥接（可选独立使用） | 内部（源码静态库已内建） |
 | `mws.hpp` | 核心：`Server` / `Req` / `Res` / 路由 / 中间件 / 切面 | 服务端必需 |
 | `mws_client.hpp` | HTTP 客户端：`Client` / `ConnectionPool` / 流式 / 压缩 / 重试 / 代理 | 客户端时 include |

@@ -236,6 +236,11 @@ static void test_file_io() {
     error.clear();
     CHECK(!mws::json::parse_file((dir / "missing.json").string(), &error).has_value(), "文件不存在返回 nullopt");
     CHECK(!error.empty(), "文件不存在填充错误信息");
+
+    JsonValue dom_value = JsonValue::make_object();
+    dom_value["k"] = static_cast<const char*>(nullptr);
+    CHECK(dom_value.dump() == R"({"k":null})", "空 const char* 写为 JSON null");
+
     fs::remove_all(dir);
 }
 

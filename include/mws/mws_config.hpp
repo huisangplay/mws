@@ -103,8 +103,8 @@ public:
     // 合并另一个来源。
     //
     // 语义：已有的 key 不覆盖（先到先得）——
-    // 按「优先级从低到高」依次 merge 即可：
-    //   cfg.merge(ini); cfg.merge(dotenv); cfg.merge(env);
+    // 按「优先级从高到低」依次 merge 即可：
+    //   cfg.merge(env); cfg.merge(dotenv); cfg.merge(ini);
     void merge(const Source& other) {
         for (const auto& [k, v] : other) {
             src_.emplace(k, v);   // 已存在就不动
@@ -1098,23 +1098,30 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 }
 
 // 从 .env 文件构造 Config。
-//
-// 只含 .env 的值（不含环境变量）；要「环境变量优先」用 from_env_with_dotenv()。
-[[nodiscard]] inline Config from_dotenv(std::string_view path) {
-    return Config(dotenv_source(path));
+[[nodiscard]] inline Config from_dotenv(
+        std::string_view path, std::vector<ConfigError>* errors_out = nullptr) {
+    if (!std::filesystem::exists(std::string(path))) return {};
+    std::ifstream f(std::string(path), std::ios::binary);
+    std::string text = mws::detail::read_file_text(f);
+    return Config(parse_dotenv(text, errors_out));
 }
 
 // 从 INI 文件构造 Config
-[[nodiscard]] inline Config from_ini(std::string_view path) {
-    return Config(ini_source(path));
+[[nodiscard]] inline Config from_ini(
+        std::string_view path, std::vector<ConfigError>* errors_out = nullptr) {
+    if (!std::filesystem::exists(std::string(path))) return {};
+    std::ifstream f(std::string(path), std::ios::binary);
+    std::string text = mws::detail::read_file_text(f);
+    return Config(parse_ini(text, errors_out));
 }
 
 // 从 TOML 文件构造 Config
-[[nodiscard]] inline Config from_toml(std::string_view path) {
-    return Config(toml_source(path));
+[[nodiscard]] inline Config from_toml(
+        std::string_view path, std::vector<ConfigError>* errors_out = nullptr) {
+    return Config(toml_source(path, errors_out));
 }
 
-// 从 JSON 文件内容构造 Config（非对象/数组会报错）。
+// 从 JSON 文件内容构造 Config（顶层必须是对象，否则报错）。
 [[nodiscard]] inline Config from_json_file(std::string_view path,
                                            std::vector<ConfigError>* errors = nullptr) {
     auto report = [&](std::string message) {
@@ -1155,12 +1162,30 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 [[nodiscard]] inline Config from_file(std::string_view path,
                                       std::vector<ConfigError>* errors = nullptr) {
     Config cfg;
+    // 只取最后一段路径里的扩展名，避免 "dir.v1/noext" 被误判成 ".v1/noext"
+    auto slash = path.find_last_of("/\\");
     auto dot = path.find_last_of('.');
+    if (slash != std::string_view::npos && dot != std::string_view::npos &&
+        dot < slash) {
+        dot = std::string_view::npos;
+    }
     std::string ext = dot == std::string_view::npos
                           ? "" : mws::detail::to_lower(path.substr(dot + 1));
-    if (ext == "toml") cfg = from_toml(path);
-    else if (ext == "ini") cfg = from_ini(path);
-    else if (ext == "env") cfg = from_dotenv(path);
+    if (ext == "toml") {
+        std::vector<ConfigError> parse_errors;
+        cfg = from_toml(path, &parse_errors);
+        for (const auto& e : parse_errors) cfg.add_error(e.key, e.message);
+    }
+    else if (ext == "ini") {
+        std::vector<ConfigError> parse_errors;
+        cfg = from_ini(path, &parse_errors);
+        for (const auto& e : parse_errors) cfg.add_error(e.key, e.message);
+    }
+    else if (ext == "env") {
+        std::vector<ConfigError> parse_errors;
+        cfg = from_dotenv(path, &parse_errors);
+        for (const auto& e : parse_errors) cfg.add_error(e.key, e.message);
+    }
     else if (ext == "json") cfg = from_json_file(path, errors);
     else {
         // 不支持的扩展名 -> 明确错误，且写入外部 errors。
@@ -1178,8 +1203,8 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 // .env 只做补充：真实环境变量已有的 key 不会被 .env 覆盖。
 [[nodiscard]] inline Config from_env_with_dotenv(std::string_view path) {
     Config cfg;
-    cfg.merge(dotenv_source(path));   // 低的先
-    cfg.merge(env_source());          // 高的后（不覆盖已有的）
+    cfg.merge(env_source());          // 高的先
+    cfg.merge(dotenv_source(path));   // 低的后（不覆盖已有的）
     return cfg;
 }
 
@@ -1187,9 +1212,9 @@ inline bool parse_config_kv(std::string_view line, int line_no,
 [[nodiscard]] inline Config from_all(std::string_view dotenv_path,
                        std::string_view ini_path) {
     Config cfg;
-    cfg.merge(ini_source(ini_path));
+    cfg.merge(env_source());          // 高的先
     cfg.merge(dotenv_source(dotenv_path));
-    cfg.merge(env_source());
+    cfg.merge(ini_source(ini_path));  // 低的后
     return cfg;
 }
 

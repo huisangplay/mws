@@ -133,6 +133,16 @@ int main() {
         check(one && *one == h.finish(), "chunked SHA256 matches one-shot");
     }
 
+    // ---- Base64 规范解码：拒绝非规范补位和中间填充 ----
+    {
+        auto ok = crypto::base64_decode("YWJj");
+        auto padded = crypto::base64_decode("YQ==");
+        check(ok && ok->size() == 3 && padded && padded->size() == 1,
+              "base64 canonical forms decode");
+        check(!crypto::base64_decode("QR=="), "base64 rejects non-zero pad bits");
+        check(!crypto::base64_decode("YQ==YQ=="), "base64 rejects mid-string padding");
+    }
+
     // ---- P1: JWT typ 校验 / exp 保留 ----
     {
         auto jwt_claims = json::JsonValue::make_object();

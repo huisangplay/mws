@@ -21,6 +21,7 @@
 #define MWS_MOD_CLIENT
 
 #include "mws_http.hpp"
+#include "mws_static_bridge.hpp"
 #include "mws_decompress.hpp"
 #include "mws_json.hpp"
 #include "mws_str.hpp"

@@ -191,10 +191,12 @@ inline void json_write(std::string& out, const T& v) { json_escape(out, v); }
 
 // const char* / char*（含空指针 -> null）
 inline void json_write(std::string& out, const char* v) {
-    json_escape(out, v ? std::string_view(v) : std::string_view("null"));
+    if (!v) { out += "null"; return; }
+    json_escape(out, v);
 }
 inline void json_write(std::string& out, char* v) {
-    json_escape(out, v ? std::string_view(v) : std::string_view("null"));
+    if (!v) { out += "null"; return; }
+    json_escape(out, v);
 }
 
 inline void json_write(std::string& out, std::nullptr_t) { out += "null"; }
@@ -228,7 +230,7 @@ inline void json_write(std::string& out, const std::optional<T>& v) {
     }
 }
 
-// 序列容器（vector / array / list / deque / set）
+// 序列容器（vector / array / list / deque；关联容器如 set/map 走 JsonMap/不支持）
 template <typename T>
     requires JsonSequence<T> && (!JsonOptional<T>)
 inline void json_write(std::string& out, const T& v) {
@@ -960,7 +962,7 @@ public:
     // 所以 from_json 需要精确匹配的 std::string 重载（见文件末尾）。
     JsonValue(std::string v) : storage_(std::move(v)) {}
     JsonValue(std::string_view v) : storage_(std::string(v)) {}
-    JsonValue(const char* v) : storage_(std::string(v ? v : "null")) {}
+    JsonValue(const char* v) : storage_(v ? Storage(std::string(v)) : Storage(std::monostate{})) {}
 
     // 赋值运算符：`j["k"] = "v"` 需要单独的 operator=。
     // 赋值替换整个 variant，旧类型的残留数据自动消失。
@@ -976,7 +978,12 @@ public:
         invalidate_object_index();
         return *this;
     }
-    JsonValue& operator=(const char* v) { return *this = std::string_view(v ? v : "null"); }
+    JsonValue& operator=(const char* v) {
+        if (v) return *this = std::string_view(v);
+        storage_ = std::monostate{};
+        invalidate_object_index();
+        return *this;
+    }
     JsonValue& operator=(bool v) {
         storage_ = v;
         invalidate_object_index();
@@ -1567,7 +1574,7 @@ private:
     static void newline_indent(std::string& out, int indent, int depth) {
         if (indent < 0) return;
         out += '\n';
-        out.append(static_cast<size_t>(indent * depth), ' ');
+        out.append(static_cast<size_t>(indent) * static_cast<size_t>(depth), ' ');
     }
 
     // 数字输出：用最短往返表示（和 nlohmann 一致）
@@ -1643,7 +1650,7 @@ JsonValue to_dom(T&& v) {
 }
 
 inline JsonValue to_dom(const char* v) {
-    return JsonValue(std::string_view(v ? v : "null"));
+    return v ? JsonValue(std::string_view(v)) : JsonValue();
 }
 
 // ---- 序列容器（vector of 标量 / of 可序列化类型）----
@@ -2092,13 +2099,7 @@ inline void json_read(const JsonValue& j, T& out) {
     }
 }
 
-template <typename T>
-    requires std::is_same_v<std::remove_cvref_t<T>, std::string_view>
-inline void json_read(const JsonValue& j, T& out) {
-    std::string tmp;
-    json_read(j, tmp);
-    out = tmp;
-}
+inline void json_read(const JsonValue& j, std::string_view& out) = delete;
 
 // 算术类型（含 bool）
 template <typename T>
@@ -2409,7 +2410,11 @@ template <typename T>
                           int indent = 2, std::string* error = nullptr) {
     std::string text;
     try {
-        text = to_json(value);
+        if constexpr (std::is_same_v<std::remove_cvref_t<T>, JsonValue>) {
+            text = value.dump(indent >= 0 ? indent : -1);
+        } else {
+            text = mws::json::to_json(value);
+        }
     } catch (const std::exception& e) {
         if (error) *error = e.what();
         return false;
