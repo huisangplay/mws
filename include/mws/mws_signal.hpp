@@ -74,12 +74,13 @@ inline std::atomic<int> g_signo{0};
 // 同一代只跑一次，新注册的下一代可以再跑；正在跑的那一代不会被
 // 并发重入（由 g_running 保护）。
 //
-// 「正在跑」的标记必须独立于「跑过」的标记：g_ran（这一代跑过了吗）
-// 和 g_running（现在有人正在跑吗）。
+// 「正在跑」的标记独立于「已经跑过哪一代」：g_ran_generation 保存最近一次
+// 真正执行过回调的代次；g_running 保护同一时刻只有一个线程执行回调。
 inline std::atomic<unsigned> g_generation{0};
 inline std::atomic<bool> g_running{false};
-// 这一代是否已经跑过（只关心 g_generation 的那一位）
-inline std::atomic<bool> g_ran{false};
+// 已经执行过回调的代次。0 表示任何一代都还没执行；用代次值而不是 bool，
+// 避免 set() 递增代次时清 bool 的竞态让同一个信号跑两次。
+inline std::atomic<unsigned> g_ran_generation{0};
 
 // ---- 注册序号 ----
 //
@@ -117,10 +118,9 @@ inline void handler(int signo) {
 //
 // 三步协议：
 //   1. g_running 用 compare_exchange 抢执行权（已有别人在跑就返回）
-//   2. 这一代跑过了就释放执行权并返回
-//   3. 标记这一代跑过了，执行回调
-// g_ran 的判断和标记都在持有 g_running 时做，释放放在最后，
-// 否则两个线程可能都通过检查。
+//   2. 当前代已经跑过就释放执行权并返回
+//   3. 记录这一代已跑，执行回调
+// 代次检查与记录在持有 g_running 时完成，避免两个线程都通过检查。
 inline void run_callback() {
     // ---- 1. 抢执行权（防并发）----
     bool expected = false;
@@ -134,23 +134,21 @@ inline void run_callback() {
         ~RunningGuard() { g_running.store(false, std::memory_order_release); }
     } running_guard;
 
-    // ---- 2/3. 这一代跑过了吗 ----
-    // set() 会递增 g_generation 并清 g_ran，所以必须原子地检查
-    // 「generation 对应的 g_ran」；否则 set() 可能在这两步之间插入，
-    // 让新一代的回调被错误地判定为“已跑过”。
+    // ---- 2/3. 当前代跑过了吗 ----
+    // g_ran_generation == 当前代 表示这一代已经执行过；新的 set()/reset()
+    // 会递增 g_generation，因此新一代自然可以再执行一次。
     const unsigned gen = g_generation.load(std::memory_order_acquire);
-    if (g_ran.load(std::memory_order_acquire)) {
+    if (g_ran_generation.load(std::memory_order_acquire) == gen) {
         return;
     }
     if (g_generation.load(std::memory_order_acquire) != gen ||
-        g_ran.load(std::memory_order_acquire)) {
+        g_ran_generation.load(std::memory_order_acquire) == gen) {
         // 代次在检查期间变了：当前这一代由拿到新代次的调用方处理。
         return;
     }
 
-        // 标记「这一代跑过了」。g_running 已经序列化了并发的 set()/reset()：
-        // 它们只会在没人在跑时清 g_ran；这里持执行权，所以不会和它们交错。
-        g_ran.store(true, std::memory_order_release);
+    // 标记「这一代跑过了」。g_running 保证此时没有 set()/reset() 并发修改代次。
+    g_ran_generation.store(gen, std::memory_order_release);
 
     std::function<void()> fn;
     {
@@ -247,17 +245,9 @@ public:
         // 记住「我注册的是哪一次」，析构时据此判断该不该注销
         my_seq_ = detail::g_reg_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
 
-        // 递增代次，允许新注册的回调再执行一次（否则第一次触发之后，
-        // 后续 set() 注册的回调永远不会跑）。
-        //
-        // 递增代次和清 g_ran 必须原子地做，否则会和正在跑的回调打架
-        // （另一个线程清掉 g_ran 后，第三个线程的 run_callback 会再跑一次）。
-        // 所以用 g_running 保护：有回调正在跑就不清 g_ran，保守但安全
-        // （最坏是「新回调要等下一次 set() 才生效」，不会并发跑两次）。
+        // 递增代次以允许新注册的回调再执行一次。是否“已跑”由
+        // g_ran_generation 记录，无需在这里清零：旧代次的值不会等于新代次。
         detail::g_generation.fetch_add(1, std::memory_order_acq_rel);
-        if (!detail::g_running.load(std::memory_order_acquire)) {
-            detail::g_ran.store(false, std::memory_order_release);
-        }
 
         // 平台信号注册只有一份实现（在 detail::install_signal_handlers）
         detail::install_signal_handlers();
@@ -294,7 +284,7 @@ public:
             detail::g_callback = nullptr;
         }
         // 递增代次，让之后 set() 注册的新回调能正常跑一次。
-        // 不清 g_ran：有回调正在跑时清了会打开「并发跑两次」的口子。
+        // 不清“已跑代次”：旧代次的值不会等于新代次。
         detail::g_generation.fetch_add(1, std::memory_order_acq_rel);
     }
 
@@ -335,9 +325,6 @@ private:
     }
     detail::g_reg_seq.fetch_add(1, std::memory_order_acq_rel);
     detail::g_generation.fetch_add(1, std::memory_order_acq_rel);
-    if (!detail::g_running.load(std::memory_order_acquire)) {
-        detail::g_ran.store(false, std::memory_order_release);
-    }
 
     // 平台信号注册只有一份实现（和 ShutdownGuard::set() 共用）
     detail::install_signal_handlers();

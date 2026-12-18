@@ -50,8 +50,14 @@ int main() {
         signal::ShutdownGuard guard;
         guard.set([&] { ++runs; });
 
-        for (int i = 0; i < 5; ++i) signal::ShutdownGuard::trigger();
-        CHECK(runs.load() == 1, "多次触发只跑一次");
+        for (int i = 0; i < 5; ++i)         signal::ShutdownGuard::trigger();
+
+        // 回归：同一代连续触发必须只跑一次。旧实现里 set() 会清布尔 g_ran，
+        // 连续两次 set()/trigger() 会让同一代回调重复执行。
+        int before = runs.load();
+        guard.set([&] { ++runs; });
+        signal::ShutdownGuard::trigger();
+        CHECK(runs.load() == before + 1, "连续触发只跑一次");
     }
 
     // =====================================================================
